@@ -1,0 +1,28 @@
+services:
+  - type: web
+    name: nuvio-account-manager-pro
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /api/health
+    autoDeploy: true
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: PORT
+        value: "3000"
+      - key: DATABASE_PATH
+        value: /app/data/nuvio.db
+      - key: ADDON_PUBLIC_URL
+        sync: false
+      - key: ADMIN_USERNAME
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+    # Dla trwałej bazy SQLite na płatnym planie Render (Starter+) odkomentuj poniższy blok:
+    # disk:
+    #   name: nuvio-data
+    #   mountPath: /app/data
+    #   sizeGB: 1
