@@ -203,6 +203,86 @@ export const iptvChannels = pgTable(
   ],
 );
 
+export const vodLibraries = pgTable(
+  'vod_libraries',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    sourceType: text('source_type').notNull(), // 'm3u_url' | 'manual'
+    sourceUrl: text('source_url'),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    movieCount: integer('movie_count').notNull().default(0),
+    seriesCount: integer('series_count').notNull().default(0),
+    episodeCount: integer('episode_count').notNull().default(0),
+    lastSyncedAt: text('last_synced_at'),
+    lastSyncError: text('last_sync_error'),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('idx_vod_libraries_enabled').on(table.isEnabled, table.createdAt)],
+);
+
+export const vodItems = pgTable(
+  'vod_items',
+  {
+    id: text('id').primaryKey(),
+    libraryId: text('library_id')
+      .notNull()
+      .references(() => vodLibraries.id, { onDelete: 'cascade' }),
+    externalKey: text('external_key').notNull(),
+    type: text('type').notNull(), // 'movie' | 'series'
+    title: text('title').notNull(),
+    groupTitle: text('group_title').notNull().default('Inne'),
+    genres: text('genres').notNull().default(''),
+    description: text('description').notNull().default(''),
+    posterUrl: text('poster_url').notNull().default(''),
+    year: text('year').notNull().default(''),
+    rating: text('rating').notNull().default(''),
+    imdbId: text('imdb_id').notNull().default(''),
+    tmdbId: text('tmdb_id').notNull().default(''),
+    director: text('director').notNull().default(''),
+    castList: text('cast_list').notNull().default(''),
+    audioInfo: text('audio_info').notNull().default(''),
+    videoInfo: text('video_info').notNull().default(''),
+    durationSec: integer('duration_sec').notNull().default(0),
+    streamUrl: text('stream_url').notNull().default(''), // used for movies
+    episodeCount: integer('episode_count').notNull().default(0),
+    addedTs: integer('added_ts').notNull().default(0),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_vod_items_library_type').on(table.libraryId, table.type),
+    index('idx_vod_items_type_group').on(table.type, table.groupTitle),
+    index('idx_vod_items_title').on(table.title),
+  ],
+);
+
+export const vodEpisodes = pgTable(
+  'vod_episodes',
+  {
+    id: text('id').primaryKey(),
+    libraryId: text('library_id')
+      .notNull()
+      .references(() => vodLibraries.id, { onDelete: 'cascade' }),
+    seriesItemId: text('series_item_id')
+      .notNull()
+      .references(() => vodItems.id, { onDelete: 'cascade' }),
+    season: integer('season').notNull().default(1),
+    episode: integer('episode').notNull().default(1),
+    title: text('title').notNull(),
+    thumbnailUrl: text('thumbnail_url').notNull().default(''),
+    durationSec: integer('duration_sec').notNull().default(0),
+    streamUrl: text('stream_url').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_vod_episodes_series_order').on(table.seriesItemId, table.season, table.episode),
+    index('idx_vod_episodes_library').on(table.libraryId),
+  ],
+);
+
 export type UserRecord = typeof users.$inferSelect;
 export type AccountRecord = typeof accounts.$inferSelect;
 export type SubscriptionHistoryRecord = typeof subscriptionHistory.$inferSelect;
@@ -215,3 +295,6 @@ export type ProxiedAddonRecord = typeof proxiedAddons.$inferSelect;
 export type AppSettingsRecord = typeof appSettings.$inferSelect;
 export type IptvPlaylistRecord = typeof iptvPlaylists.$inferSelect;
 export type IptvChannelRecord = typeof iptvChannels.$inferSelect;
+export type VodLibraryRecord = typeof vodLibraries.$inferSelect;
+export type VodItemRecord = typeof vodItems.$inferSelect;
+export type VodEpisodeRecord = typeof vodEpisodes.$inferSelect;

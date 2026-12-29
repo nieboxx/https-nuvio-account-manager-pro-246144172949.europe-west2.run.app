@@ -6,6 +6,9 @@ import type {
   NotificationRecord,
   ProxiedAddonRecord,
   SubscriptionHistoryRecord,
+  VodEpisodeRecord,
+  VodItemRecord,
+  VodLibraryRecord,
 } from '../src/db/schema.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -147,6 +150,73 @@ export function sanitizeIptvChannel(row: IptvChannelRecord) {
     streamUrl: row.streamUrl,
     sortOrder: row.sortOrder,
     isEnabled: row.isEnabled,
+    createdAt: row.createdAt,
+  };
+}
+
+export function sanitizeVodLibrary(row: VodLibraryRecord) {
+  let sourceHost = '';
+  if (row.sourceUrl) {
+    try {
+      sourceHost = new URL(row.sourceUrl).host;
+    } catch {
+      sourceHost = '';
+    }
+  }
+  return {
+    id: row.id,
+    name: row.name,
+    sourceType: row.sourceType as 'm3u_url' | 'manual',
+    sourceUrl: row.sourceUrl,
+    sourceHost,
+    isEnabled: row.isEnabled,
+    movieCount: row.movieCount,
+    seriesCount: row.seriesCount,
+    episodeCount: row.episodeCount,
+    lastSyncedAt: row.lastSyncedAt,
+    lastSyncError: row.lastSyncError,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+export function sanitizeVodItem(row: VodItemRecord) {
+  return {
+    id: row.id,
+    libraryId: row.libraryId,
+    type: row.type as 'movie' | 'series',
+    title: row.title,
+    groupTitle: row.groupTitle,
+    genres: row.genres,
+    description: row.description,
+    posterUrl: row.posterUrl,
+    year: row.year,
+    rating: row.rating,
+    imdbId: row.imdbId,
+    tmdbId: row.tmdbId,
+    director: row.director,
+    castList: row.castList,
+    audioInfo: row.audioInfo,
+    videoInfo: row.videoInfo,
+    durationSec: row.durationSec,
+    streamUrl: row.streamUrl,
+    episodeCount: row.episodeCount,
+    isEnabled: row.isEnabled,
+    createdAt: row.createdAt,
+  };
+}
+
+export function sanitizeVodEpisode(row: VodEpisodeRecord) {
+  return {
+    id: row.id,
+    seriesItemId: row.seriesItemId,
+    season: row.season,
+    episode: row.episode,
+    title: row.title,
+    thumbnailUrl: row.thumbnailUrl,
+    durationSec: row.durationSec,
+    streamUrl: row.streamUrl,
     createdAt: row.createdAt,
   };
 }

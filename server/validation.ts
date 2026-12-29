@@ -358,6 +358,60 @@ export const updateIptvChannelSchema = z.object({
   isEnabled: z.boolean().optional(),
 });
 
+export const createVodLibrarySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Nazwa biblioteki VOD musi mieć co najmniej 2 znaki.')
+    .max(80, 'Nazwa biblioteki VOD może mieć maksymalnie 80 znaków.'),
+  sourceType: z.enum(['m3u_url', 'manual']),
+  sourceUrl: z.string().trim().max(1500, 'Adres URL biblioteki VOD jest zbyt długi.').optional().default(''),
+  isEnabled: z.boolean().optional().default(true),
+});
+
+export const updateVodLibrarySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Nazwa biblioteki VOD musi mieć co najmniej 2 znaki.')
+    .max(80, 'Nazwa biblioteki VOD może mieć maksymalnie 80 znaków.')
+    .optional(),
+  sourceUrl: z.string().trim().max(1500, 'Adres URL biblioteki VOD jest zbyt długi.').optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+export const createVodMovieSchema = z.object({
+  title: z
+    .string()
+    .trim()
+    .min(1, 'Podaj tytuł filmu.')
+    .max(200, 'Tytuł może mieć maksymalnie 200 znaków.'),
+  groupTitle: z.string().trim().max(80).optional().default('Inne'),
+  genres: z.string().trim().max(240).optional().default(''),
+  year: z.string().trim().max(4).optional().default(''),
+  rating: z.string().trim().max(10).optional().default(''),
+  description: z.string().trim().max(2000).optional().default(''),
+  posterUrl: z.string().trim().max(1500).optional().default(''),
+  streamUrl: z
+    .string()
+    .trim()
+    .min(8, 'Podaj pełny adres strumienia filmu (http:// lub https://).')
+    .max(2048, 'Adres strumienia jest zbyt długi.'),
+  isEnabled: z.boolean().optional().default(true),
+});
+
+export const updateVodItemSchema = z.object({
+  title: z.string().trim().min(1).max(200).optional(),
+  groupTitle: z.string().trim().max(80).optional(),
+  genres: z.string().trim().max(240).optional(),
+  year: z.string().trim().max(4).optional(),
+  rating: z.string().trim().max(10).optional(),
+  description: z.string().trim().max(2000).optional(),
+  posterUrl: z.string().trim().max(1500).optional(),
+  streamUrl: z.string().trim().max(2048).optional(),
+  isEnabled: z.boolean().optional(),
+});
+
 export function formatZodError(error: z.ZodError): string {
   const first = error.issues[0];
   return first?.message || 'Nieprawidłowe dane wejściowe.';

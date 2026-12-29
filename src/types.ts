@@ -223,12 +223,66 @@ export interface IptvSummary {
   groups: Array<{ name: string; count: number }>;
 }
 
+export interface VodLibrary {
+  id: string;
+  name: string;
+  sourceType: 'm3u_url' | 'manual';
+  sourceUrl: string | null;
+  sourceHost: string;
+  isEnabled: boolean;
+  movieCount: number;
+  seriesCount: number;
+  episodeCount: number;
+  lastSyncedAt: string | null;
+  lastSyncError: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface VodItem {
+  id: string;
+  libraryId: string;
+  type: 'movie' | 'series';
+  title: string;
+  groupTitle: string;
+  genres: string;
+  description: string;
+  posterUrl: string;
+  year: string;
+  rating: string;
+  imdbId: string;
+  tmdbId: string;
+  director: string;
+  castList: string;
+  audioInfo: string;
+  videoInfo: string;
+  durationSec: number;
+  streamUrl: string;
+  episodeCount: number;
+  isEnabled: boolean;
+  createdAt: string;
+}
+
+export interface VodSummary {
+  totalLibraries: number;
+  enabledLibraries: number;
+  totalMovies: number;
+  totalSeries: number;
+  totalEpisodes: number;
+  enabledMovies: number;
+  enabledSeries: number;
+  movieGroups: Array<{ name: string; count: number }>;
+  seriesGroups: Array<{ name: string; count: number }>;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
   | 'history'
   | 'notifications'
   | 'iptv'
+  | 'vod'
   | 'api'
   | 'addon'
   | 'integration'

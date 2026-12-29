@@ -1,6 +1,6 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import { and, asc, eq, ilike, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, ilike, sql } from 'drizzle-orm';
 import type { AppDatabase } from '../../src/db/index.ts';
 import {
   accounts,
@@ -9,8 +9,17 @@ import {
   iptvChannels,
   iptvPlaylists,
   proxiedAddons,
+  vodEpisodes,
+  vodItems,
+  vodLibraries,
 } from '../../src/db/schema.ts';
-import type { AccountRecord, AddonTokenRecord, IptvChannelRecord, ProxiedAddonRecord } from '../../src/db/schema.ts';
+import type {
+  AccountRecord,
+  AddonTokenRecord,
+  IptvChannelRecord,
+  ProxiedAddonRecord,
+  VodItemRecord,
+} from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
 import { SlidingWindowRateLimiter, hashApiKey, validateExternalHttpsUrl } from '../security.ts';
 import { processExpiredAccounts } from '../services/expirationService.ts';
@@ -485,6 +494,143 @@ function buildIptvChannelMeta(
         ].join('\n')
       : `${channel.groupTitle || 'Ogólne'} · Na żywo`,
     ...(includeDetails ? { behaviorHints: { defaultVideoId: metaId } } : {}),
+  };
+}
+
+export function buildVodManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+  movieGenres: string[],
+  seriesGenres: string[],
+  movieCount: number,
+  seriesCount: number,
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'vod';
+  const cleanMovieGenres = Array.from(new Set(movieGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
+  const cleanSeriesGenres = Array.from(new Set(seriesGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
+
+  if (account) {
+    const isSuspended = account.status === 'suspended';
+    const isActive = account.status === 'active' && Date.parse(account.endDate) > Date.now();
+    if (!isActive) {
+      return {
+        id: `pro.nuvio.vod.${safeIdSuffix}.blocked`,
+        version: '1.0.0',
+        name: isSuspended ? '[ZABLOKOWANE] Nuvio VOD' : '[WYGASŁO] Nuvio VOD',
+        description: isSuspended
+          ? 'Dostęp do biblioteki filmów i seriali VOD został zablokowany przez administratora.'
+          : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby oglądać filmy i seriale VOD.`,
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: ['catalog', 'meta', 'stream'],
+        types: ['movie', 'series'],
+        idPrefixes: ['nvod:'],
+        catalogs: [
+          {
+            type: 'movie',
+            id: 'nvod-movies',
+            name: isSuspended ? 'VOD zablokowane' : 'VOD wygasłe',
+          },
+        ],
+      };
+    }
+  }
+
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  const fullRemaining = account ? formatRemainingPl(account.endDate, account.status) : 'Aktywny podgląd';
+  const catalogs: Array<Record<string, unknown>> = [];
+
+  if (movieCount > 0 || !account || seriesCount === 0) {
+    catalogs.push({
+      type: 'movie',
+      id: 'nvod-movies',
+      name: 'Filmy VOD',
+      extra: [
+        { name: 'search', isRequired: false },
+        { name: 'skip', isRequired: false },
+        ...(cleanMovieGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanMovieGenres }] : []),
+      ],
+    });
+  }
+  if (seriesCount > 0 || !account) {
+    catalogs.push({
+      type: 'series',
+      id: 'nvod-series',
+      name: 'Seriale VOD',
+      extra: [
+        { name: 'search', isRequired: false },
+        { name: 'skip', isRequired: false },
+        ...(cleanSeriesGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanSeriesGenres }] : []),
+      ],
+    });
+  }
+
+  return {
+    id: `pro.nuvio.vod.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio VOD • ${shortRemaining}`,
+    description: account
+      ? `Filmy (${movieCount}) i seriale (${seriesCount}) VOD. Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`
+      : `Biblioteka VOD (${movieCount} filmów, ${seriesCount} seriali) dla aplikacji Nuvio TV.`,
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog', 'meta', 'stream'],
+    types: ['movie', 'series'],
+    idPrefixes: ['nvod:'],
+    catalogs,
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
+}
+
+function buildVodMetaSummary(
+  item: Pick<
+    VodItemRecord,
+    | 'id'
+    | 'type'
+    | 'title'
+    | 'groupTitle'
+    | 'genres'
+    | 'description'
+    | 'posterUrl'
+    | 'year'
+    | 'rating'
+    | 'imdbId'
+    | 'director'
+    | 'castList'
+    | 'audioInfo'
+    | 'videoInfo'
+    | 'durationSec'
+  >,
+  baseUrl: string,
+) {
+  const isSeries = item.type === 'series';
+  const metaId = isSeries ? `nvod:s:${item.id}` : `nvod:m:${item.id}`;
+  const poster = item.posterUrl || `${baseUrl}/addon/poster-active.png`;
+  const genres = item.genres
+    ? item.genres
+        .split(',')
+        .map((g) => g.trim())
+        .filter(Boolean)
+    : item.groupTitle
+      ? [item.groupTitle]
+      : [];
+
+  return {
+    id: metaId,
+    type: isSeries ? 'series' : 'movie',
+    name: item.title,
+    poster,
+    posterShape: 'poster',
+    background: poster,
+    genres,
+    releaseInfo: item.year || undefined,
+    imdbRating: item.rating || undefined,
+    description: item.description || `${item.groupTitle || 'VOD'}${item.year ? ` (${item.year})` : ''}`,
+    runtime: item.durationSec > 0 ? `${Math.round(item.durationSec / 60)} min` : undefined,
   };
 }
 
@@ -1343,6 +1489,385 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
       res.setHeader('Content-Disposition', 'inline; filename="nuvio-iptv.m3u"');
       res.send(buildM3uExport(rows, summary.epgUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================
+  // Subscription-gated VOD Addon (Movies & Series) for Nuvio
+  // =========================================================
+  async function getEnabledVodSummary() {
+    const rows = await db
+      .select({
+        type: vodItems.type,
+        groupTitle: vodItems.groupTitle,
+        cnt: sql<number>`count(*)::int`,
+      })
+      .from(vodItems)
+      .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+      .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true)))
+      .groupBy(vodItems.type, vodItems.groupTitle)
+      .orderBy(asc(vodItems.groupTitle));
+
+    const movieGenres: string[] = [];
+    const seriesGenres: string[] = [];
+    let movieCount = 0;
+    let seriesCount = 0;
+
+    for (const r of rows) {
+      const cnt = Number(r.cnt || 0);
+      if (r.type === 'movie') {
+        movieCount += cnt;
+        if (r.groupTitle) movieGenres.push(r.groupTitle);
+      } else if (r.type === 'series') {
+        seriesCount += cnt;
+        if (r.groupTitle) seriesGenres.push(r.groupTitle);
+      }
+    }
+
+    return { movieGenres, seriesGenres, movieCount, seriesCount };
+  }
+
+  router.get('/:token/vod/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const [savedPublicUrl, summary] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        getEnabledVodSummary(),
+      ]);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(
+        buildVodManifest(
+          req.addonAccount!,
+          baseUrl,
+          req.addonToken!.tokenPrefix,
+          summary.movieGenres,
+          summary.seriesGenres,
+          summary.movieCount,
+          summary.seriesCount,
+        ),
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleVodCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const type = String(req.params.type || '');
+      const catalogId = String(req.params.id || '');
+      if (type !== 'movie' && type !== 'series') {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ metas: [buildBlockedProxyMeta(account, 'Nuvio VOD', baseUrl, type)] });
+        return;
+      }
+
+      if ((type === 'movie' && catalogId !== 'nvod-movies') || (type === 'series' && catalogId !== 'nvod-series')) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const extra = parseStremioExtra(String(req.params.extra || ''));
+      const pageSize = 60;
+      const conditions = [
+        eq(vodLibraries.isEnabled, true),
+        eq(vodItems.isEnabled, true),
+        eq(vodItems.type, type),
+      ];
+      if (extra.genre) {
+        conditions.push(eq(vodItems.groupTitle, extra.genre));
+      }
+      if (extra.search) {
+        conditions.push(ilike(vodItems.title, `%${extra.search}%`));
+      }
+
+      const rows = await db
+        .select({
+          id: vodItems.id,
+          type: vodItems.type,
+          title: vodItems.title,
+          groupTitle: vodItems.groupTitle,
+          genres: vodItems.genres,
+          description: vodItems.description,
+          posterUrl: vodItems.posterUrl,
+          year: vodItems.year,
+          rating: vodItems.rating,
+          imdbId: vodItems.imdbId,
+          director: vodItems.director,
+          castList: vodItems.castList,
+          audioInfo: vodItems.audioInfo,
+          videoInfo: vodItems.videoInfo,
+          durationSec: vodItems.durationSec,
+        })
+        .from(vodItems)
+        .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+        .where(and(...conditions))
+        .orderBy(desc(vodItems.addedTs), asc(vodItems.title))
+        .limit(pageSize)
+        .offset(extra.skip);
+
+      res.json({
+        metas: rows.map((row) => buildVodMetaSummary(row, baseUrl)),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/vod/catalog/:type/:id.json', resolveAddonToken, handleVodCatalog);
+  router.get('/:token/vod/catalog/:type/:id/:extra.json', resolveAddonToken, handleVodCatalog);
+
+  router.get('/:token/vod/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const type = String(req.params.type || '');
+      const rawId = String(req.params.id || '');
+      if (type !== 'movie' && type !== 'series') {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ meta: buildBlockedProxyMeta(account, 'Nuvio VOD', baseUrl, type) });
+        return;
+      }
+
+      const expectedPrefix = type === 'series' ? 'nvod:s:' : 'nvod:m:';
+      if (!rawId.startsWith(expectedPrefix)) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      const itemId = rawId.slice(expectedPrefix.length);
+
+      const rows = await db
+        .select({
+          id: vodItems.id,
+          type: vodItems.type,
+          title: vodItems.title,
+          groupTitle: vodItems.groupTitle,
+          genres: vodItems.genres,
+          description: vodItems.description,
+          posterUrl: vodItems.posterUrl,
+          year: vodItems.year,
+          rating: vodItems.rating,
+          imdbId: vodItems.imdbId,
+          director: vodItems.director,
+          castList: vodItems.castList,
+          audioInfo: vodItems.audioInfo,
+          videoInfo: vodItems.videoInfo,
+          durationSec: vodItems.durationSec,
+        })
+        .from(vodItems)
+        .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+        .where(
+          and(
+            eq(vodItems.id, itemId),
+            eq(vodItems.type, type),
+            eq(vodItems.isEnabled, true),
+            eq(vodLibraries.isEnabled, true),
+          ),
+        )
+        .limit(1);
+
+      const item = rows[0];
+      if (!item) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const summary = buildVodMetaSummary(item, baseUrl);
+      const directors = item.director
+        ? item.director.split(',').map((d) => d.trim()).filter(Boolean)
+        : undefined;
+      const cast = item.castList
+        ? item.castList.split(',').map((c) => c.trim()).filter(Boolean).slice(0, 15)
+        : undefined;
+      const techNotes = [item.audioInfo, item.videoInfo].filter(Boolean).join(' · ');
+      const fullDescription = [summary.description, techNotes ? `\nJakość / Audio: ${techNotes}` : '']
+        .filter(Boolean)
+        .join('');
+
+      if (type === 'movie') {
+        res.json({
+          meta: {
+            ...summary,
+            description: fullDescription,
+            director: directors,
+            cast,
+            behaviorHints: { defaultVideoId: summary.id },
+          },
+        });
+        return;
+      }
+
+      const episodes = await db
+        .select({
+          id: vodEpisodes.id,
+          season: vodEpisodes.season,
+          episode: vodEpisodes.episode,
+          title: vodEpisodes.title,
+          thumbnailUrl: vodEpisodes.thumbnailUrl,
+          durationSec: vodEpisodes.durationSec,
+        })
+        .from(vodEpisodes)
+        .where(eq(vodEpisodes.seriesItemId, item.id))
+        .orderBy(asc(vodEpisodes.season), asc(vodEpisodes.episode));
+
+      res.json({
+        meta: {
+          ...summary,
+          description: fullDescription,
+          director: directors,
+          cast,
+          videos: episodes.map((ep) => ({
+            id: `nvod:e:${ep.id}`,
+            title: ep.title,
+            season: ep.season,
+            episode: ep.episode,
+            thumbnail: ep.thumbnailUrl || summary.poster,
+            overview:
+              ep.durationSec > 0 ? `Czas trwania: ${Math.round(ep.durationSec / 60)} min` : undefined,
+          })),
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:token/vod/stream/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const type = String(req.params.type || '');
+      const rawId = String(req.params.id || '');
+      if (type !== 'movie' && type !== 'series') {
+        res.json({ streams: [] });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({
+          streams: [
+            {
+              name: 'NUVIO VOD',
+              title:
+                account.status === 'suspended'
+                  ? 'Konto zablokowane przez administratora'
+                  : `Abonament wygasł (${formatDatePl(account.endDate)}) — odnów dostęp`,
+              externalUrl: `${baseUrl}/addon`,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (rawId.startsWith('nvod:m:')) {
+        const movieId = rawId.slice('nvod:m:'.length);
+        const rows = await db
+          .select({
+            id: vodItems.id,
+            title: vodItems.title,
+            audioInfo: vodItems.audioInfo,
+            videoInfo: vodItems.videoInfo,
+            streamUrl: vodItems.streamUrl,
+          })
+          .from(vodItems)
+          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+          .where(
+            and(
+              eq(vodItems.id, movieId),
+              eq(vodItems.type, 'movie'),
+              eq(vodItems.isEnabled, true),
+              eq(vodLibraries.isEnabled, true),
+            ),
+          )
+          .limit(1);
+        const movie = rows[0];
+        if (!movie || !movie.streamUrl) {
+          res.json({ streams: [] });
+          return;
+        }
+        const label = [movie.title, movie.videoInfo, movie.audioInfo].filter(Boolean).join('\n');
+        res.json({
+          streams: [
+            {
+              name: 'NUVIO VOD',
+              title: label,
+              description: label,
+              url: movie.streamUrl,
+              behaviorHints: { notWebReady: true },
+            },
+          ],
+        });
+        return;
+      }
+
+      if (rawId.startsWith('nvod:e:')) {
+        const epId = rawId.slice('nvod:e:'.length);
+        const rows = await db
+          .select({
+            id: vodEpisodes.id,
+            season: vodEpisodes.season,
+            episode: vodEpisodes.episode,
+            epTitle: vodEpisodes.title,
+            streamUrl: vodEpisodes.streamUrl,
+            seriesTitle: vodItems.title,
+            audioInfo: vodItems.audioInfo,
+            videoInfo: vodItems.videoInfo,
+          })
+          .from(vodEpisodes)
+          .innerJoin(vodItems, eq(vodEpisodes.seriesItemId, vodItems.id))
+          .innerJoin(vodLibraries, eq(vodEpisodes.libraryId, vodLibraries.id))
+          .where(
+            and(
+              eq(vodEpisodes.id, epId),
+              eq(vodItems.isEnabled, true),
+              eq(vodLibraries.isEnabled, true),
+            ),
+          )
+          .limit(1);
+        const ep = rows[0];
+        if (!ep || !ep.streamUrl) {
+          res.json({ streams: [] });
+          return;
+        }
+        const epCode = `S${String(ep.season).padStart(2, '0')}E${String(ep.episode).padStart(2, '0')}`;
+        const label = [`${ep.seriesTitle} ${epCode} · ${ep.epTitle}`, ep.videoInfo, ep.audioInfo]
+          .filter(Boolean)
+          .join('\n');
+        res.json({
+          streams: [
+            {
+              name: 'NUVIO VOD',
+              title: label,
+              description: label,
+              url: ep.streamUrl,
+              behaviorHints: { notWebReady: true },
+            },
+          ],
+        });
+        return;
+      }
+
+      res.json({ streams: [] });
     } catch (err) {
       next(err);
     }

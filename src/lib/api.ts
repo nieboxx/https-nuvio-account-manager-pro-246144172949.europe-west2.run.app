@@ -16,6 +16,9 @@ import type {
   ProxiedAddon,
   ProxyAddonLink,
   SubscriptionHistoryItem,
+  VodItem,
+  VodLibrary,
+  VodSummary,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
 
@@ -353,6 +356,7 @@ export const api = {
       manifestUrl: string;
       iptvManifestUrl?: string;
       iptvM3uUrl?: string;
+      vodManifestUrl?: string;
       proxyLinks: ProxyAddonLink[];
       effectiveBaseUrl: string;
       isPrivatePreviewHost: boolean;
@@ -538,4 +542,147 @@ export const api = {
       effectiveBaseUrl: string;
       totalChannels: number;
     }>('/api/iptv/preview'),
+
+  getVodLibraries: () =>
+    request<{ libraries: VodLibrary[]; summary: VodSummary; serverTime: string }>('/api/vod/libraries'),
+
+  detectVodFromIptv: () =>
+    request<{ detected: Array<{ playlistId: string; playlistName: string; vodUrl: string }> }>(
+      '/api/vod/libraries/detect',
+      { method: 'POST' },
+    ),
+
+  createVodLibrary: (payload: {
+    name: string;
+    sourceType: 'm3u_url' | 'manual';
+    sourceUrl?: string;
+    isEnabled?: boolean;
+  }) =>
+    request<{
+      library: VodLibrary;
+      importedMovies: number;
+      importedSeries: number;
+      importedEpisodes: number;
+      serverTime: string;
+    }>('/api/vod/libraries', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateVodLibrary: (
+    id: string,
+    payload: { name?: string; sourceUrl?: string; isEnabled?: boolean },
+  ) =>
+    request<{ library: VodLibrary; serverTime: string }>(
+      `/api/vod/libraries/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  syncVodLibrary: (id: string) =>
+    request<{
+      library: VodLibrary;
+      syncedMovies: number;
+      syncedSeries: number;
+      syncedEpisodes: number;
+      latencyMs: number;
+      serverTime: string;
+    }>(`/api/vod/libraries/${encodeURIComponent(id)}/sync`, { method: 'POST' }),
+
+  deleteVodLibrary: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/vod/libraries/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  getVodItems: (
+    libraryId: string,
+    params: { type?: 'all' | 'movie' | 'series'; search?: string; group?: string; limit?: number; offset?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.type && params.type !== 'all') qs.set('type', params.type);
+    if (params.search) qs.set('search', params.search);
+    if (params.group && params.group !== 'all') qs.set('group', params.group);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      items: VodItem[];
+      total: number;
+      groups: Array<{ name: string; count: number }>;
+      limit: number;
+      offset: number;
+      serverTime: string;
+    }>(`/api/vod/libraries/${encodeURIComponent(libraryId)}/items${suffix}`);
+  },
+
+  createVodMovie: (
+    libraryId: string,
+    payload: {
+      title: string;
+      groupTitle?: string;
+      genres?: string;
+      year?: string;
+      rating?: string;
+      description?: string;
+      posterUrl?: string;
+      streamUrl: string;
+      isEnabled?: boolean;
+    },
+  ) =>
+    request<{ item: VodItem; serverTime: string }>(
+      `/api/vod/libraries/${encodeURIComponent(libraryId)}/movies`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  updateVodItem: (
+    itemId: string,
+    payload: {
+      title?: string;
+      groupTitle?: string;
+      genres?: string;
+      year?: string;
+      rating?: string;
+      description?: string;
+      posterUrl?: string;
+      streamUrl?: string;
+      isEnabled?: boolean;
+    },
+  ) =>
+    request<{ item: VodItem; serverTime: string }>(
+      `/api/vod/items/${encodeURIComponent(itemId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteVodItem: (itemId: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/vod/items/${encodeURIComponent(itemId)}`,
+      { method: 'DELETE' },
+    ),
+
+  previewVodManifest: () =>
+    request<{
+      manifest: Record<string, unknown>;
+      sampleItems: Array<{
+        id: string;
+        type: 'movie' | 'series';
+        title: string;
+        groupTitle: string;
+        posterUrl: string;
+        year: string;
+        rating: string;
+        episodeCount: number;
+      }>;
+      effectiveBaseUrl: string;
+      movieCount: number;
+      seriesCount: number;
+    }>('/api/vod/preview'),
 };

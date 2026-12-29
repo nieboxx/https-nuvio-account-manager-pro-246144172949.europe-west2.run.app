@@ -18,6 +18,9 @@ import {
   notifications,
   proxiedAddons,
   subscriptionHistory,
+  vodEpisodes,
+  vodItems,
+  vodLibraries,
 } from './src/db/schema.ts';
 import type { ApiKeyRecord } from './src/db/schema.ts';
 import { requireAdmin, type AuthRequest } from './src/middleware/auth.ts';
@@ -30,6 +33,8 @@ import {
   sanitizeNotification,
   sanitizeProxiedAddon,
   sanitizeSubscriptionHistory,
+  sanitizeVodItem,
+  sanitizeVodLibrary,
 } from './server/db-mappers.ts';
 import { createNuvioAdapter } from './server/integrations/nuvioAdapter.ts';
 import {
@@ -37,6 +42,7 @@ import {
   buildAddonBaseUrl,
   buildIptvManifest,
   buildStatusCardMeta,
+  buildVodManifest,
   createAddonRouter,
   fetchUpstreamJson,
   isPrivateOrAuthGatedBaseUrl,
@@ -61,6 +67,11 @@ import {
 } from './server/services/expirationService.ts';
 import { fetchM3uContent, parseM3uPlaylist, sanitizeLogoUrl } from './server/services/iptvParser.ts';
 import {
+  detectVodLibraryFromIptvUrl,
+  fetchVodM3uContent,
+  parseVodM3u,
+} from './server/services/vodParser.ts';
+import {
   changeAccountStatusSchema,
   computeDurationMs,
   createAccountSchema,
@@ -68,6 +79,8 @@ import {
   createIptvChannelSchema,
   createIptvPlaylistSchema,
   createProxiedAddonSchema,
+  createVodLibrarySchema,
+  createVodMovieSchema,
   durationToStoredDays,
   formatDurationPl,
   formatZodError,
@@ -77,6 +90,8 @@ import {
   updateIptvPlaylistSchema,
   updateNuvioIntegrationSchema,
   updateProxiedAddonSchema,
+  updateVodItemSchema,
+  updateVodLibrarySchema,
 } from './server/validation.ts';
 
 dotenv.config();
@@ -1802,6 +1817,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       manifestUrl: `${baseUrl}/addon/${rawToken}/manifest.json`,
       iptvManifestUrl: `${baseUrl}/addon/${rawToken}/iptv/manifest.json`,
       iptvM3uUrl: `${baseUrl}/addon/${rawToken}/iptv/playlist.m3u`,
+      vodManifestUrl: `${baseUrl}/addon/${rawToken}/vod/manifest.json`,
       proxyLinks: enabledProxies.map((proxy) => ({
         proxyId: proxy.id,
         name: proxy.name,
@@ -2681,6 +2697,654 @@ app.get('/api/iptv/preview', requireAdmin, async (req: AuthRequest, res, next) =
       sampleChannels,
       effectiveBaseUrl: baseUrl,
       totalChannels,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin VOD Library Management (Movies & Series)
+// =========================================================
+async function batchInsertVodLibrary(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  libraryId: string,
+  parsed: ReturnType<typeof parseVodM3u>,
+  nowIso: string,
+) {
+  const movieRows = parsed.movies.map((m) => ({
+    id: crypto.randomUUID(),
+    libraryId,
+    externalKey: m.externalKey,
+    type: 'movie',
+    title: m.title,
+    groupTitle: m.groupTitle,
+    genres: m.genres,
+    description: m.description,
+    posterUrl: m.posterUrl,
+    year: m.year,
+    rating: m.rating,
+    imdbId: m.imdbId,
+    tmdbId: m.tmdbId,
+    director: m.director,
+    castList: m.castList,
+    audioInfo: m.audioInfo,
+    videoInfo: m.videoInfo,
+    durationSec: m.durationSec,
+    streamUrl: m.streamUrl,
+    episodeCount: 0,
+    addedTs: m.addedTs,
+    isEnabled: true,
+    createdAt: nowIso,
+  }));
+
+  for (let i = 0; i < movieRows.length; i += 200) {
+    await tx.insert(vodItems).values(movieRows.slice(i, i + 200));
+  }
+
+  const seriesRows: Array<typeof vodItems.$inferInsert> = [];
+  const episodeRows: Array<typeof vodEpisodes.$inferInsert> = [];
+
+  for (const s of parsed.series) {
+    const seriesId = crypto.randomUUID();
+    seriesRows.push({
+      id: seriesId,
+      libraryId,
+      externalKey: s.externalKey,
+      type: 'series',
+      title: s.title,
+      groupTitle: s.groupTitle,
+      genres: s.genres,
+      description: s.description,
+      posterUrl: s.posterUrl,
+      year: s.year,
+      rating: s.rating,
+      imdbId: s.imdbId,
+      tmdbId: s.tmdbId,
+      director: s.director,
+      castList: s.castList,
+      audioInfo: s.audioInfo,
+      videoInfo: s.videoInfo,
+      durationSec: 0,
+      streamUrl: '',
+      episodeCount: s.episodes.length,
+      addedTs: s.addedTs,
+      isEnabled: true,
+      createdAt: nowIso,
+    });
+    for (const ep of s.episodes) {
+      episodeRows.push({
+        id: crypto.randomUUID(),
+        libraryId,
+        seriesItemId: seriesId,
+        season: ep.season,
+        episode: ep.episode,
+        title: ep.title,
+        thumbnailUrl: ep.thumbnailUrl,
+        durationSec: ep.durationSec,
+        streamUrl: ep.streamUrl,
+        createdAt: nowIso,
+      });
+    }
+  }
+
+  for (let i = 0; i < seriesRows.length; i += 200) {
+    await tx.insert(vodItems).values(seriesRows.slice(i, i + 200));
+  }
+  for (let i = 0; i < episodeRows.length; i += 300) {
+    await tx.insert(vodEpisodes).values(episodeRows.slice(i, i + 300));
+  }
+}
+
+async function computeVodSummary() {
+  const libs = await db.select().from(vodLibraries).orderBy(asc(vodLibraries.createdAt));
+  const groupRows = await db
+    .select({
+      type: vodItems.type,
+      groupTitle: vodItems.groupTitle,
+      cnt: sql<number>`count(*)::int`,
+    })
+    .from(vodItems)
+    .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+    .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true)))
+    .groupBy(vodItems.type, vodItems.groupTitle)
+    .orderBy(asc(vodItems.groupTitle));
+
+  let enabledMovies = 0;
+  let enabledSeries = 0;
+  const movieGroups: Array<{ name: string; count: number }> = [];
+  const seriesGroups: Array<{ name: string; count: number }> = [];
+
+  for (const r of groupRows) {
+    const cnt = Number(r.cnt || 0);
+    if (r.type === 'movie') {
+      enabledMovies += cnt;
+      if (r.groupTitle) movieGroups.push({ name: r.groupTitle, count: cnt });
+    } else {
+      enabledSeries += cnt;
+      if (r.groupTitle) seriesGroups.push({ name: r.groupTitle, count: cnt });
+    }
+  }
+
+  return {
+    libraries: libs.map(sanitizeVodLibrary),
+    summary: {
+      totalLibraries: libs.length,
+      enabledLibraries: libs.filter((l) => l.isEnabled).length,
+      totalMovies: libs.reduce((s, l) => s + l.movieCount, 0),
+      totalSeries: libs.reduce((s, l) => s + l.seriesCount, 0),
+      totalEpisodes: libs.reduce((s, l) => s + l.episodeCount, 0),
+      enabledMovies,
+      enabledSeries,
+      movieGroups,
+      seriesGroups,
+    },
+  };
+}
+
+app.get('/api/vod/libraries', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const data = await computeVodSummary();
+    res.json({ ...data, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/vod/libraries/detect', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const playlists = await db
+      .select({ id: iptvPlaylists.id, name: iptvPlaylists.name, sourceUrl: iptvPlaylists.sourceUrl })
+      .from(iptvPlaylists)
+      .where(eq(iptvPlaylists.isEnabled, true));
+
+    const detected: Array<{ playlistId: string; playlistName: string; vodUrl: string }> = [];
+    for (const pl of playlists) {
+      if (!pl.sourceUrl) continue;
+      const vodUrl = await detectVodLibraryFromIptvUrl(pl.sourceUrl);
+      if (vodUrl) {
+        detected.push({ playlistId: pl.id, playlistName: pl.name, vodUrl });
+      }
+    }
+    res.json({ detected });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/vod/libraries', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const parsed = createVodLibrarySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    const { name, sourceType, isEnabled } = parsed.data;
+    const nowIso = new Date().toISOString();
+    let sourceUrl: string | null = null;
+    let parsedVod = { movies: [], series: [], totalEpisodes: 0 } as ReturnType<typeof parseVodM3u>;
+    let lastSyncedAt: string | null = null;
+
+    if (sourceType === 'm3u_url') {
+      const urlCheck = validateExternalMediaUrl(parsed.data.sourceUrl);
+      if (!urlCheck.valid || !urlCheck.url) {
+        res.status(400).json({ error: urlCheck.reason || 'Podaj poprawny publiczny adres biblioteki VOD.' });
+        return;
+      }
+      sourceUrl = urlCheck.url.toString();
+      const fetched = await fetchVodM3uContent(sourceUrl, 30_000);
+      if (!fetched.ok || !fetched.content) {
+        res.status(400).json({ error: fetched.error || 'Nie udało się pobrać biblioteki VOD.' });
+        return;
+      }
+      parsedVod = parseVodM3u(fetched.content);
+      if (parsedVod.movies.length === 0 && parsedVod.series.length === 0) {
+        res.status(400).json({ error: 'Podany plik M3U VOD nie zawiera filmów ani seriali.' });
+        return;
+      }
+      lastSyncedAt = nowIso;
+    }
+
+    const id = crypto.randomUUID();
+    const actor = getActor(req);
+
+    const created = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(vodLibraries)
+        .values({
+          id,
+          name,
+          sourceType,
+          sourceUrl,
+          isEnabled,
+          movieCount: parsedVod.movies.length,
+          seriesCount: parsedVod.series.length,
+          episodeCount: parsedVod.totalEpisodes,
+          lastSyncedAt,
+          lastSyncError: null,
+          createdBy: actor,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .returning();
+
+      if (parsedVod.movies.length > 0 || parsedVod.series.length > 0) {
+        await batchInsertVodLibrary(tx, id, parsedVod, nowIso);
+      }
+
+      await createAuditLog(tx, {
+        eventType: 'VOD_LIBRARY_CREATED',
+        actor,
+        summary: `Utworzono bibliotekę VOD „${name}” (${parsedVod.movies.length} filmów, ${parsedVod.series.length} seriali).`,
+        details: {
+          libraryId: id,
+          sourceType,
+          movieCount: parsedVod.movies.length,
+          seriesCount: parsedVod.series.length,
+          episodeCount: parsedVod.totalEpisodes,
+        },
+      });
+
+      return inserted!;
+    });
+
+    res.status(201).json({
+      library: sanitizeVodLibrary(created),
+      importedMovies: parsedVod.movies.length,
+      importedSeries: parsedVod.series.length,
+      importedEpisodes: parsedVod.totalEpisodes,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/vod/libraries/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(vodLibraries).where(eq(vodLibraries.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej biblioteki VOD.' });
+      return;
+    }
+
+    const parsed = updateVodLibrarySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    let nextSourceUrl = existing.sourceUrl;
+    if (parsed.data.sourceUrl !== undefined) {
+      const trimmed = parsed.data.sourceUrl.trim();
+      if (!trimmed) {
+        nextSourceUrl = null;
+      } else {
+        const check = validateExternalMediaUrl(trimmed);
+        if (!check.valid || !check.url) {
+          res.status(400).json({ error: check.reason || 'Nieprawidłowy adres URL VOD.' });
+          return;
+        }
+        nextSourceUrl = check.url.toString();
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const [updated] = await db
+      .update(vodLibraries)
+      .set({
+        name: parsed.data.name ?? existing.name,
+        sourceUrl: nextSourceUrl,
+        isEnabled: parsed.data.isEnabled ?? existing.isEnabled,
+        updatedAt: nowIso,
+      })
+      .where(eq(vodLibraries.id, targetId))
+      .returning();
+
+    res.json({ library: sanitizeVodLibrary(updated!), serverTime: nowIso });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/vod/libraries/:id/sync', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(vodLibraries).where(eq(vodLibraries.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej biblioteki VOD.' });
+      return;
+    }
+    if (!existing.sourceUrl) {
+      res.status(400).json({ error: 'Ta biblioteka VOD nie ma przypisanego adresu źródłowego M3U.' });
+      return;
+    }
+
+    const fetched = await fetchVodM3uContent(existing.sourceUrl, 30_000);
+    const nowIso = new Date().toISOString();
+    if (!fetched.ok || !fetched.content) {
+      await db
+        .update(vodLibraries)
+        .set({ lastSyncError: fetched.error || 'Błąd pobierania VOD.', updatedAt: nowIso })
+        .where(eq(vodLibraries.id, targetId));
+      res.status(502).json({ error: fetched.error || 'Nie udało się odświeżyć biblioteki VOD.' });
+      return;
+    }
+
+    const parsedVod = parseVodM3u(fetched.content);
+    if (parsedVod.movies.length === 0 && parsedVod.series.length === 0) {
+      await db
+        .update(vodLibraries)
+        .set({ lastSyncError: 'Brak prawidłowych filmów lub seriali w pliku M3U VOD.', updatedAt: nowIso })
+        .where(eq(vodLibraries.id, targetId));
+      res.status(400).json({ error: 'Pobrany plik M3U VOD nie zawiera filmów ani seriali.' });
+      return;
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      await tx.delete(vodEpisodes).where(eq(vodEpisodes.libraryId, targetId));
+      await tx.delete(vodItems).where(eq(vodItems.libraryId, targetId));
+      await batchInsertVodLibrary(tx, targetId, parsedVod, nowIso);
+      const [row] = await tx
+        .update(vodLibraries)
+        .set({
+          movieCount: parsedVod.movies.length,
+          seriesCount: parsedVod.series.length,
+          episodeCount: parsedVod.totalEpisodes,
+          lastSyncedAt: nowIso,
+          lastSyncError: null,
+          updatedAt: nowIso,
+        })
+        .where(eq(vodLibraries.id, targetId))
+        .returning();
+      return row!;
+    });
+
+    res.json({
+      library: sanitizeVodLibrary(updated),
+      syncedMovies: parsedVod.movies.length,
+      syncedSeries: parsedVod.series.length,
+      syncedEpisodes: parsedVod.totalEpisodes,
+      latencyMs: fetched.latencyMs,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/vod/libraries/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(vodLibraries).where(eq(vodLibraries.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej biblioteki VOD.' });
+      return;
+    }
+    await db.delete(vodLibraries).where(eq(vodLibraries.id, targetId));
+    await createAuditLog(db, {
+      eventType: 'VOD_LIBRARY_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto bibliotekę VOD „${existing.name}”.`,
+      details: { libraryId: targetId },
+    });
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/vod/libraries/:id/items', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const libraryId = String(req.params.id || '');
+    const typeFilter = String(req.query.type || 'all');
+    const search = String(req.query.search || '').trim();
+    const group = String(req.query.group || '').trim();
+    const limit = Math.min(100, Math.max(10, Number.parseInt(String(req.query.limit || '40'), 10) || 40));
+    const offset = Math.max(0, Number.parseInt(String(req.query.offset || '0'), 10) || 0);
+
+    const conditions = [eq(vodItems.libraryId, libraryId)];
+    if (typeFilter === 'movie' || typeFilter === 'series') {
+      conditions.push(eq(vodItems.type, typeFilter));
+    }
+    if (group && group !== 'all') {
+      conditions.push(eq(vodItems.groupTitle, group));
+    }
+    if (search) {
+      conditions.push(ilike(vodItems.title, `%${search}%`));
+    }
+
+    const [rows, countRows, groupRows] = await Promise.all([
+      db
+        .select()
+        .from(vodItems)
+        .where(and(...conditions))
+        .orderBy(desc(vodItems.addedTs), asc(vodItems.title))
+        .limit(limit)
+        .offset(offset),
+      db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(vodItems)
+        .where(and(...conditions)),
+      db
+        .select({ name: vodItems.groupTitle, count: sql<number>`count(*)::int` })
+        .from(vodItems)
+        .where(
+          typeFilter === 'movie' || typeFilter === 'series'
+            ? and(eq(vodItems.libraryId, libraryId), eq(vodItems.type, typeFilter))
+            : eq(vodItems.libraryId, libraryId),
+        )
+        .groupBy(vodItems.groupTitle)
+        .orderBy(asc(vodItems.groupTitle)),
+    ]);
+
+    res.json({
+      items: rows.map(sanitizeVodItem),
+      total: Number(countRows[0]?.total || 0),
+      groups: groupRows.map((g) => ({ name: g.name, count: Number(g.count || 0) })),
+      limit,
+      offset,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/vod/libraries/:id/movies', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const libraryId = String(req.params.id || '');
+    const libRows = await db.select().from(vodLibraries).where(eq(vodLibraries.id, libraryId)).limit(1);
+    const lib = libRows[0];
+    if (!lib) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej biblioteki VOD.' });
+      return;
+    }
+
+    const parsed = createVodMovieSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    const streamCheck = validateExternalMediaUrl(parsed.data.streamUrl);
+    if (!streamCheck.valid || !streamCheck.url) {
+      res.status(400).json({ error: streamCheck.reason || 'Nieprawidłowy adres strumienia.' });
+      return;
+    }
+
+    const posterUrl = sanitizeLogoUrl(parsed.data.posterUrl);
+    const nowIso = new Date().toISOString();
+    const movieId = crypto.randomUUID();
+
+    const inserted = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .insert(vodItems)
+        .values({
+          id: movieId,
+          libraryId,
+          externalKey: `manual:${movieId}`,
+          type: 'movie',
+          title: parsed.data.title,
+          groupTitle: parsed.data.groupTitle || 'Inne',
+          genres: parsed.data.genres || parsed.data.groupTitle || 'Inne',
+          description: parsed.data.description || '',
+          posterUrl,
+          year: parsed.data.year.replace(/[^0-9]/g, '').slice(0, 4),
+          rating: parsed.data.rating.slice(0, 10),
+          streamUrl: streamCheck.url!.toString(),
+          addedTs: Math.floor(Date.now() / 1000),
+          isEnabled: parsed.data.isEnabled,
+          createdAt: nowIso,
+        })
+        .returning();
+
+      await tx
+        .update(vodLibraries)
+        .set({ movieCount: sql`${vodLibraries.movieCount} + 1`, updatedAt: nowIso })
+        .where(eq(vodLibraries.id, libraryId));
+
+      return row!;
+    });
+
+    res.status(201).json({ item: sanitizeVodItem(inserted), serverTime: nowIso });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/vod/items/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const itemId = String(req.params.id || '');
+    const existingRows = await db.select().from(vodItems).where(eq(vodItems.id, itemId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej pozycji VOD.' });
+      return;
+    }
+
+    const parsed = updateVodItemSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    let nextStreamUrl = existing.streamUrl;
+    if (parsed.data.streamUrl !== undefined && existing.type === 'movie') {
+      const check = validateExternalMediaUrl(parsed.data.streamUrl);
+      if (!check.valid || !check.url) {
+        res.status(400).json({ error: check.reason || 'Nieprawidłowy adres strumienia.' });
+        return;
+      }
+      nextStreamUrl = check.url.toString();
+    }
+
+    const [updated] = await db
+      .update(vodItems)
+      .set({
+        title: parsed.data.title ?? existing.title,
+        groupTitle: parsed.data.groupTitle ?? existing.groupTitle,
+        genres: parsed.data.genres ?? existing.genres,
+        year: parsed.data.year !== undefined ? parsed.data.year.replace(/[^0-9]/g, '').slice(0, 4) : existing.year,
+        rating: parsed.data.rating ?? existing.rating,
+        description: parsed.data.description ?? existing.description,
+        posterUrl: parsed.data.posterUrl !== undefined ? sanitizeLogoUrl(parsed.data.posterUrl) : existing.posterUrl,
+        streamUrl: nextStreamUrl,
+        isEnabled: parsed.data.isEnabled ?? existing.isEnabled,
+      })
+      .where(eq(vodItems.id, itemId))
+      .returning();
+
+    res.json({ item: sanitizeVodItem(updated!), serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/vod/items/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const itemId = String(req.params.id || '');
+    const existingRows = await db.select().from(vodItems).where(eq(vodItems.id, itemId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej pozycji VOD.' });
+      return;
+    }
+
+    await db.transaction(async (tx) => {
+      await tx.delete(vodItems).where(eq(vodItems.id, itemId));
+      const counterRows = await tx
+        .select({
+          movies: sql<number>`count(*) filter (where ${vodItems.type} = 'movie')::int`,
+          series: sql<number>`count(*) filter (where ${vodItems.type} = 'series')::int`,
+        })
+        .from(vodItems)
+        .where(eq(vodItems.libraryId, existing.libraryId));
+      const epRows = await tx
+        .select({ episodes: sql<number>`count(*)::int` })
+        .from(vodEpisodes)
+        .where(eq(vodEpisodes.libraryId, existing.libraryId));
+
+      await tx
+        .update(vodLibraries)
+        .set({
+          movieCount: Number(counterRows[0]?.movies || 0),
+          seriesCount: Number(counterRows[0]?.series || 0),
+          episodeCount: Number(epRows[0]?.episodes || 0),
+          updatedAt: new Date().toISOString(),
+        })
+        .where(eq(vodLibraries.id, existing.libraryId));
+    });
+
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/vod/preview', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const [savedPublicUrl, vodData, sampleItems] = await Promise.all([
+      resolveSavedAddonPublicUrl(db),
+      computeVodSummary(),
+      db
+        .select({
+          id: vodItems.id,
+          type: vodItems.type,
+          title: vodItems.title,
+          groupTitle: vodItems.groupTitle,
+          posterUrl: vodItems.posterUrl,
+          year: vodItems.year,
+          rating: vodItems.rating,
+          episodeCount: vodItems.episodeCount,
+        })
+        .from(vodItems)
+        .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+        .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true)))
+        .orderBy(desc(vodItems.addedTs), asc(vodItems.title))
+        .limit(12),
+    ]);
+
+    const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+    res.json({
+      manifest: buildVodManifest(
+        null,
+        baseUrl,
+        'preview',
+        vodData.summary.movieGroups.map((g) => g.name),
+        vodData.summary.seriesGroups.map((g) => g.name),
+        vodData.summary.enabledMovies,
+        vodData.summary.enabledSeries,
+      ),
+      sampleItems,
+      effectiveBaseUrl: baseUrl,
+      movieCount: vodData.summary.enabledMovies,
+      seriesCount: vodData.summary.enabledSeries,
     });
   } catch (err) {
     next(err);
