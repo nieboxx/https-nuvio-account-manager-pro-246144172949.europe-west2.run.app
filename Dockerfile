@@ -19,6 +19,7 @@ COPY --from=builder /app/server ./server
 COPY --from=builder /app/src/db ./src/db
 COPY --from=builder /app/src/middleware ./src/middleware
 COPY --from=builder /app/src/lib ./src/lib
+COPY --from=builder /app/firebase-applet-config.json ./firebase-applet-config.json
 
 RUN chown -R node:node /app
 USER node
