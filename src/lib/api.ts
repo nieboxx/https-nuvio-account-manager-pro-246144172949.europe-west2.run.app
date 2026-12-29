@@ -356,7 +356,15 @@ export const api = {
       manifestUrl: string;
       iptvManifestUrl?: string;
       iptvM3uUrl?: string;
+      iptvEpgUrl?: string;
       vodManifestUrl?: string;
+      xtream?: {
+        serverUrl: string;
+        username: string;
+        password: string;
+        xmltvUrl: string;
+        m3uUrl: string;
+      };
       proxyLinks: ProxyAddonLink[];
       effectiveBaseUrl: string;
       isPrivatePreviewHost: boolean;
@@ -487,9 +495,46 @@ export const api = {
       groups: Array<{ name: string; count: number }>;
       limit: number;
       offset: number;
+      epgConfigured?: boolean;
       serverTime: string;
     }>(`/api/iptv/playlists/${encodeURIComponent(playlistId)}/channels${suffix}`);
   },
+
+  getIptvEpgStatus: () =>
+    request<{
+      statuses: Array<{
+        playlistId: string;
+        playlistName: string;
+        isEnabled: boolean;
+        epgUrl: string;
+        loaded: boolean;
+        lastUpdatedAt: string | null;
+        lastError: string | null;
+        channelCount: number;
+        programmeCount: number;
+        fetching: boolean;
+      }>;
+      serverTime: string;
+    }>('/api/iptv/epg/status'),
+
+  syncIptvEpg: (playlistId: string) =>
+    request<{
+      ok: boolean;
+      matchedChannels: number;
+      totalChannels: number;
+      status: {
+        epgUrl: string;
+        loaded: boolean;
+        lastUpdatedAt: string | null;
+        lastError: string | null;
+        channelCount: number;
+        programmeCount: number;
+        fetching: boolean;
+      };
+      serverTime: string;
+    }>(`/api/iptv/playlists/${encodeURIComponent(playlistId)}/epg/sync`, {
+      method: 'POST',
+    }),
 
   createIptvChannel: (
     playlistId: string,

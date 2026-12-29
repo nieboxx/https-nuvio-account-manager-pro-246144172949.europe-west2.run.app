@@ -24,6 +24,13 @@ import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
 import { SlidingWindowRateLimiter, hashApiKey, validateExternalHttpsUrl } from '../security.ts';
 import { processExpiredAccounts } from '../services/expirationService.ts';
 import { buildM3uExport } from '../services/iptvParser.ts';
+import {
+  formatEpgFullDescription,
+  formatEpgShortSummary,
+  getEpgScheduleMap,
+  getRawXmltv,
+  type ChannelEpgSchedule,
+} from '../services/epgService.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -472,10 +479,14 @@ function buildIptvChannelMeta(
   channel: Pick<IptvChannelRecord, 'id' | 'name' | 'groupTitle' | 'logoUrl' | 'tvgId'>,
   baseUrl: string,
   includeDetails = false,
+  epgSchedule?: ChannelEpgSchedule | null,
 ) {
   const metaId = `niptv:${channel.id}`;
   const poster = channel.logoUrl || `${baseUrl}/addon/poster-active.png`;
   const logo = channel.logoUrl || `${baseUrl}/addon/logo.png`;
+  const epgSummary = includeDetails
+    ? formatEpgFullDescription(epgSchedule)
+    : formatEpgShortSummary(epgSchedule);
   return {
     id: metaId,
     type: 'tv',
@@ -487,12 +498,15 @@ function buildIptvChannelMeta(
     genres: [channel.groupTitle || 'Ogólne'],
     description: includeDetails
       ? [
+          ...(epgSummary ? [epgSummary, ''] : []),
           `Kanał na żywo: ${channel.name}`,
           `Kategoria: ${channel.groupTitle || 'Ogólne'}`,
           ...(channel.tvgId ? [`ID EPG: ${channel.tvgId}`] : []),
           'Kliknij Odtwórz, aby uruchomić transmisję.',
         ].join('\n')
-      : `${channel.groupTitle || 'Ogólne'} · Na żywo`,
+      : epgSummary
+        ? `${channel.groupTitle || 'Ogólne'} · Na żywo\n${epgSummary}`
+        : `${channel.groupTitle || 'Ogólne'} · Na żywo`,
     ...(includeDetails ? { behaviorHints: { defaultVideoId: metaId } } : {}),
   };
 }
@@ -1212,7 +1226,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   // =========================================================
   // Subscription-gated IPTV Addon for Nuvio TV / Stremio v3
   // =========================================================
-  async function getEnabledIptvGroupsAndCount(): Promise<{ groups: string[]; totalChannels: number; epgUrl: string | null }> {
+  async function getEnabledIptvGroupsAndCount(): Promise<{ groups: string[]; totalChannels: number; epgUrl: string | null; epgUrls: string[] }> {
     const groupRows = await db
       .select({
         groupTitle: iptvChannels.groupTitle,
@@ -1232,8 +1246,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
     const groups = groupRows.map((r) => r.groupTitle).filter(Boolean);
     const totalChannels = groupRows.reduce((acc, r) => acc + Number(r.cnt || 0), 0);
-    const epgUrl = epgRows.find((r) => Boolean(r.epgUrl))?.epgUrl ?? null;
-    return { groups, totalChannels, epgUrl };
+    const epgUrls = Array.from(new Set(epgRows.map((r) => (r.epgUrl || '').trim()).filter(Boolean)));
+    const epgUrl = epgUrls[0] ?? null;
+    return { groups, totalChannels, epgUrl, epgUrls };
   }
 
   router.get('/:token/iptv/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
@@ -1317,8 +1332,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         .limit(pageSize)
         .offset(extra.skip);
 
+      const summary = await getEnabledIptvGroupsAndCount();
+      const epgMap = await getEpgScheduleMap(summary.epgUrls, rows, false);
+
       res.json({
-        metas: rows.map((ch) => buildIptvChannelMeta(ch, baseUrl, false)),
+        metas: rows.map((ch) => buildIptvChannelMeta(ch, baseUrl, false, epgMap.get(ch.id))),
       });
     } catch (err) {
       next(err);
@@ -1376,7 +1394,10 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
-      res.json({ meta: buildIptvChannelMeta(channel, baseUrl, true) });
+      const summary = await getEnabledIptvGroupsAndCount();
+      const epgMap = await getEpgScheduleMap(summary.epgUrls, [channel], false);
+
+      res.json({ meta: buildIptvChannelMeta(channel, baseUrl, true, epgMap.get(channel.id)) });
     } catch (err) {
       next(err);
     }
@@ -1440,13 +1461,36 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
-      const streamLabel = `${channel.name} · ${channel.groupTitle || 'Na żywo'}`;
+      const channelRowsFull = await db
+        .select({
+          id: iptvChannels.id,
+          name: iptvChannels.name,
+          tvgId: iptvChannels.tvgId,
+        })
+        .from(iptvChannels)
+        .where(eq(iptvChannels.id, channel.id))
+        .limit(1);
+      const summary = await getEnabledIptvGroupsAndCount();
+      const epgMap = await getEpgScheduleMap(summary.epgUrls, channelRowsFull, false);
+      const sched = epgMap.get(channel.id);
+      const nowLine = sched?.current
+        ? `Teraz (${sched.current.startLabel}–${sched.current.stopLabel}): ${sched.current.title}`
+        : '';
+      const streamTitle = nowLine
+        ? `${channel.name} · ${nowLine}`
+        : `${channel.name} · ${channel.groupTitle || 'Na żywo'}`;
+      const streamDescription = [
+        `${channel.name} · ${channel.groupTitle || 'Na żywo'}`,
+        ...(nowLine ? [nowLine] : []),
+        ...(sched?.next ? [`Za chwilę (${sched.next.startLabel}): ${sched.next.title}`] : []),
+      ].join('\n');
+
       res.json({
         streams: [
           {
             name: 'NUVIO IPTV',
-            title: streamLabel,
-            description: streamLabel,
+            title: streamTitle,
+            description: streamDescription,
             url: channel.streamUrl,
             behaviorHints: {
               notWebReady: true,
@@ -1486,9 +1530,47 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         getEnabledIptvGroupsAndCount(),
       ]);
 
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const rawToken = String(req.params.token || '').trim();
+      const exportEpgUrl = summary.epgUrl
+        ? `${baseUrl}/addon/${rawToken}/iptv/epg.xml`
+        : null;
+
       res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
       res.setHeader('Content-Disposition', 'inline; filename="nuvio-iptv.m3u"');
-      res.send(buildM3uExport(rows, summary.epgUrl));
+      res.send(buildM3uExport(rows, exportEpgUrl));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Subscription-gated XMLTV EPG feed for TiviMate / VLC / IPTV Smarters
+  router.get('/:token/iptv/epg.xml', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).type('text/plain; charset=utf-8').send('Abonament wygasł lub konto jest zablokowane.');
+        return;
+      }
+
+      const summary = await getEnabledIptvGroupsAndCount();
+      if (!summary.epgUrl) {
+        res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+        res.send('<?xml version="1.0" encoding="UTF-8"?><tv></tv>');
+        return;
+      }
+
+      const raw = await getRawXmltv(summary.epgUrl);
+      if (!raw.ok || !raw.xml) {
+        res.status(502).type('text/plain; charset=utf-8').send(raw.error || 'Nie udało się pobrać pliku EPG.');
+        return;
+      }
+
+      res.setHeader('Content-Type', 'application/xml; charset=utf-8');
+      res.setHeader('Content-Disposition', 'inline; filename="nuvio-epg.xml"');
+      res.send(raw.xml);
     } catch (err) {
       next(err);
     }

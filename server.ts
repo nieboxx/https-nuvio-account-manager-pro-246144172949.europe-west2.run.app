@@ -51,6 +51,12 @@ import {
   validateUpstreamManifestUrl,
 } from './server/routes/addon.ts';
 import { createApiV1Router } from './server/routes/apiV1.ts';
+import { createXtreamRouter } from './server/routes/xtream.ts';
+import {
+  ensureEpgCached,
+  getCachedEpgStatus,
+  getEpgScheduleMap,
+} from './server/services/epgService.ts';
 import {
   generateAddonToken,
   generateApiKey,
@@ -1855,7 +1861,15 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       manifestUrl: `${baseUrl}/addon/${rawToken}/manifest.json`,
       iptvManifestUrl: `${baseUrl}/addon/${rawToken}/iptv/manifest.json`,
       iptvM3uUrl: `${baseUrl}/addon/${rawToken}/iptv/playlist.m3u`,
+      iptvEpgUrl: `${baseUrl}/addon/${rawToken}/iptv/epg.xml`,
       vodManifestUrl: `${baseUrl}/addon/${rawToken}/vod/manifest.json`,
+      xtream: {
+        serverUrl: baseUrl,
+        username: 'nuvio',
+        password: rawToken,
+        xmltvUrl: `${baseUrl}/xmltv.php?username=nuvio&password=${encodeURIComponent(rawToken)}`,
+        m3uUrl: `${baseUrl}/get.php?username=nuvio&password=${encodeURIComponent(rawToken)}&type=m3u_plus`,
+      },
       proxyLinks: enabledProxies.map((proxy) => ({
         proxyId: proxy.id,
         name: proxy.name,
@@ -2501,6 +2515,69 @@ app.post('/api/iptv/playlists/:id/sync', requireAdmin, async (req: AuthRequest, 
   }
 });
 
+app.get('/api/iptv/epg/status', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const pls = await db
+      .select({ id: iptvPlaylists.id, name: iptvPlaylists.name, epgUrl: iptvPlaylists.epgUrl, isEnabled: iptvPlaylists.isEnabled })
+      .from(iptvPlaylists)
+      .orderBy(asc(iptvPlaylists.createdAt));
+
+    const statuses = pls
+      .filter((p) => Boolean(p.epgUrl))
+      .map((p) => ({
+        playlistId: p.id,
+        playlistName: p.name,
+        isEnabled: p.isEnabled,
+        ...getCachedEpgStatus(p.epgUrl!),
+      }));
+
+    res.json({ statuses, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/iptv/playlists/:id/epg/sync', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const plRows = await db.select().from(iptvPlaylists).where(eq(iptvPlaylists.id, targetId)).limit(1);
+    const playlist = plRows[0];
+    if (!playlist) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej playlisty IPTV.' });
+      return;
+    }
+    if (!playlist.epgUrl) {
+      res.status(400).json({ error: 'Ta playlista nie ma ustawionego adresu EPG (XMLTV). Wklej adres EPG i zapisz.' });
+      return;
+    }
+
+    const cached = await ensureEpgCached(playlist.epgUrl, true);
+    if (cached.lastError && !cached.lastUpdatedAt) {
+      res.status(502).json({
+        error: cached.lastError,
+        status: getCachedEpgStatus(playlist.epgUrl),
+      });
+      return;
+    }
+
+    const chRows = await db
+      .select({ id: iptvChannels.id, tvgId: iptvChannels.tvgId, name: iptvChannels.name })
+      .from(iptvChannels)
+      .where(eq(iptvChannels.playlistId, playlist.id));
+    const epgMap = await getEpgScheduleMap([playlist.epgUrl], chRows, false);
+
+    res.json({
+      ok: true,
+      matchedChannels: epgMap.size,
+      totalChannels: chRows.length,
+      status: getCachedEpgStatus(playlist.epgUrl),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
 app.delete('/api/iptv/playlists/:id', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     const targetId = String(req.params.id || '');
@@ -2564,12 +2641,34 @@ app.get('/api/iptv/playlists/:id/channels', requireAdmin, async (req: AuthReques
         .orderBy(asc(iptvChannels.groupTitle)),
     ]);
 
+    const playlistRows = await db
+      .select({ epgUrl: iptvPlaylists.epgUrl })
+      .from(iptvPlaylists)
+      .where(eq(iptvPlaylists.id, playlistId))
+      .limit(1);
+    const playlistEpgUrl = playlistRows[0]?.epgUrl?.trim() || '';
+    const epgMap = playlistEpgUrl
+      ? await getEpgScheduleMap([playlistEpgUrl], rows, false)
+      : new Map();
+
     res.json({
-      channels: rows.map(sanitizeIptvChannel),
+      channels: rows.map((row) => {
+        const sched = epgMap.get(row.id);
+        return {
+          ...sanitizeIptvChannel(row),
+          epgNow: sched?.current
+            ? { title: sched.current.title, start: sched.current.startLabel, stop: sched.current.stopLabel }
+            : null,
+          epgNext: sched?.next
+            ? { title: sched.next.title, start: sched.next.startLabel, stop: sched.next.stopLabel }
+            : null,
+        };
+      }),
       total: Number(countRows[0]?.total || 0),
       groups: groupRows.map((g) => ({ name: g.name, count: Number(g.count || 0) })),
       limit,
       offset,
+      epgConfigured: Boolean(playlistEpgUrl),
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -3389,6 +3488,9 @@ app.get('/api/vod/preview', requireAdmin, async (req: AuthRequest, res, next) =>
 
 // Mount public Stremio/Nuvio-compatible addon router
 app.use('/addon', createAddonRouter({ db, nuvioAdapter }));
+
+// Mount subscription-gated Xtream Codes API router (TiviMate / IPTV Smarters / XCIPTV)
+app.use(createXtreamRouter({ db, nuvioAdapter }));
 
 // Mount external REST API v1
 app.use(

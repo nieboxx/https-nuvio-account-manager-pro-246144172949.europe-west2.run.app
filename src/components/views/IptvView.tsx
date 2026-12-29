@@ -18,7 +18,7 @@ import {
   Tv,
   X,
 } from 'lucide-react';
-import type { AddonLinkInfo, IptvChannel, IptvPlaylist, IptvSummary } from '../../types';
+import type { AddonLinkInfo, IptvChannel, IptvEpgStatus, IptvPlaylist, IptvSummary } from '../../types';
 import { api, ApiError } from '../../lib/api';
 import { formatDateTimePl } from '../../lib/format';
 import { StatusText } from '../StatusText';
@@ -122,13 +122,27 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
+  const [epgStatuses, setEpgStatuses] = useState<IptvEpgStatus[]>([]);
+  const [epgModalPlaylist, setEpgModalPlaylist] = useState<IptvPlaylist | null>(null);
+  const [epgInputUrl, setEpgInputUrl] = useState('');
+  const [savingEpg, setSavingEpg] = useState(false);
+  const [syncingEpgId, setSyncingEpgId] = useState<string | null>(null);
+
   const [generatedModal, setGeneratedModal] = useState<{
     login: string;
     accountId: string;
     iptvManifestUrl: string;
     iptvM3uUrl: string;
+    iptvEpgUrl: string;
     vodManifestUrl: string;
     statusManifestUrl: string;
+    xtream?: {
+      serverUrl: string;
+      username: string;
+      password: string;
+      xmltvUrl: string;
+      m3uUrl: string;
+    };
     isPrivatePreviewHost: boolean;
   } | null>(null);
 
@@ -145,12 +159,14 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
     setLoading(true);
     setError('');
     try {
-      const [iptvRes, linksRes] = await Promise.all([
+      const [iptvRes, linksRes, epgRes] = await Promise.all([
         api.getIptvPlaylists(),
         api.getAddonLinks(),
+        api.getIptvEpgStatus().catch(() => ({ statuses: [], serverTime: '' })),
       ]);
       setPlaylists(iptvRes.playlists);
       setSummary(iptvRes.summary);
+      setEpgStatuses(epgRes.statuses);
       setLinks(linksRes.links);
       setEffectiveBaseUrl(linksRes.effectiveBaseUrl);
       setSavedPublicUrl(linksRes.savedPublicUrl ?? linksRes.envPublicUrl ?? null);
@@ -403,14 +419,17 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
       const base = res.effectiveBaseUrl.replace(/\/+$/, '');
       const fallbackIptv = res.manifestUrl.replace(/\/manifest\.json$/, '/iptv/manifest.json');
       const fallbackM3u = res.manifestUrl.replace(/\/manifest\.json$/, '/iptv/playlist.m3u');
+      const fallbackEpg = res.manifestUrl.replace(/\/manifest\.json$/, '/iptv/epg.xml');
       const fallbackVod = res.manifestUrl.replace(/\/manifest\.json$/, '/vod/manifest.json');
       setGeneratedModal({
         login: res.accountLogin,
         accountId: res.accountId,
         iptvManifestUrl: res.iptvManifestUrl || (fallbackIptv.startsWith('http') ? fallbackIptv : `${base}/addon/iptv/manifest.json`),
         iptvM3uUrl: res.iptvM3uUrl || (fallbackM3u.startsWith('http') ? fallbackM3u : `${base}/addon/iptv/playlist.m3u`),
+        iptvEpgUrl: res.iptvEpgUrl || (fallbackEpg.startsWith('http') ? fallbackEpg : `${base}/addon/iptv/epg.xml`),
         vodManifestUrl: res.vodManifestUrl || (fallbackVod.startsWith('http') ? fallbackVod : `${base}/addon/vod/manifest.json`),
         statusManifestUrl: res.manifestUrl,
+        xtream: res.xtream,
         isPrivatePreviewHost: res.isPrivatePreviewHost,
       });
       setCopiedUrl(null);
@@ -419,6 +438,56 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
       onToast(err instanceof ApiError ? err.message : 'Nie udało się wygenerować linku IPTV.', 'error');
     } finally {
       setBusyAccountId(null);
+    }
+  }
+
+  async function handleSaveEpg(event: FormEvent) {
+    event.preventDefault();
+    if (!epgModalPlaylist) return;
+    setSavingEpg(true);
+    try {
+      const trimmed = epgInputUrl.trim();
+      await api.updateIptvPlaylist(epgModalPlaylist.id, { epgUrl: trimmed });
+      setEpgModalPlaylist(null);
+      await loadData();
+      if (trimmed) {
+        onToast('Zapisano adres EPG. Trwa pobieranie programu TV...', 'info');
+        setSyncingEpgId(epgModalPlaylist.id);
+        try {
+          const synced = await api.syncIptvEpg(epgModalPlaylist.id);
+          onToast(`EPG gotowe: dopasowano ${synced.matchedChannels} / ${synced.totalChannels} kanałów.`, 'info');
+          await loadData();
+          if (selectedPlaylistId === epgModalPlaylist.id) {
+            await loadChannels(selectedPlaylistId, channelSearch, channelGroup, channelOffset);
+          }
+        } catch (syncErr) {
+          onToast(syncErr instanceof ApiError ? syncErr.message : 'Nie udało się pobrać pliku EPG.', 'error');
+        } finally {
+          setSyncingEpgId(null);
+        }
+      } else {
+        onToast('Usunięto adres EPG dla tej playlisty.', 'info');
+      }
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się zapisać adresu EPG.', 'error');
+    } finally {
+      setSavingEpg(false);
+    }
+  }
+
+  async function handleSyncEpg(pl: IptvPlaylist) {
+    setSyncingEpgId(pl.id);
+    try {
+      const synced = await api.syncIptvEpg(pl.id);
+      onToast(`Odświeżono EPG: dopasowano ${synced.matchedChannels} / ${synced.totalChannels} kanałów.`, 'info');
+      await loadData();
+      if (selectedPlaylistId === pl.id) {
+        await loadChannels(selectedPlaylistId, channelSearch, channelGroup, channelOffset);
+      }
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się odświeżyć EPG.', 'error');
+    } finally {
+      setSyncingEpgId(null);
     }
   }
 
@@ -715,6 +784,21 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
                         <span>{pl.lastSyncError}</span>
                       </div>
                     )}
+                    {(() => {
+                      const epgSt = epgStatuses.find((s) => s.playlistId === pl.id);
+                      if (!pl.epgUrl) return null;
+                      return (
+                        <div className="text-[11px] flex flex-wrap items-center gap-x-2 gap-y-0.5 text-slate-400">
+                          <span className={epgSt?.loaded ? 'text-emerald-400 font-medium' : epgSt?.lastError ? 'text-red-400' : 'text-amber-300'}>
+                            {epgSt?.loaded
+                              ? `EPG aktywne (${epgSt.programmeCount} programów)`
+                              : epgSt?.lastError
+                                ? `EPG błąd: ${epgSt.lastError}`
+                                : 'EPG ustawione — kliknij „Odśwież EPG”'}
+                          </span>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -734,6 +818,30 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
                     >
                       <Tv className="w-3.5 h-3.5" />
                       Kanały
+                    </button>
+
+                    {pl.epgUrl && (
+                      <button
+                        type="button"
+                        disabled={syncingEpgId === pl.id}
+                        onClick={() => void handleSyncEpg(pl)}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs font-medium text-emerald-300 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${syncingEpgId === pl.id ? 'animate-spin' : ''}`} />
+                        Odśwież EPG
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEpgModalPlaylist(pl);
+                        setEpgInputUrl(pl.epgUrl || '');
+                      }}
+                      className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs font-medium text-[#93C5FD] flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      {pl.epgUrl ? 'EPG' : 'Dodaj EPG'}
                     </button>
 
                     {pl.sourceUrl && (
@@ -950,6 +1058,17 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
                       <div className="font-mono text-[11px] text-slate-500 truncate max-w-md mt-0.5">
                         {ch.streamUrl}
                       </div>
+                      {ch.epgNow && (
+                        <div className="text-[11px] text-emerald-300/90 mt-0.5 truncate max-w-lg">
+                          <span className="font-mono text-emerald-400">{ch.epgNow.start}–{ch.epgNow.stop}</span>{' '}
+                          <span className="font-medium">{ch.epgNow.title}</span>
+                          {ch.epgNext && (
+                            <span className="text-slate-400">
+                              {' '}· Za chwilę ({ch.epgNext.start}): {ch.epgNext.title}
+                            </span>
+                          )}
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -1298,6 +1417,54 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
               <div className="pt-2 border-t border-[#1D2E4E] space-y-2.5">
                 <div>
                   <div className="text-[11px] font-medium text-slate-300 mb-1.5">
+                    Program TV — EPG (XMLTV dla TiviMate / IPTV Smarters)
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                    <code className="flex-1 min-w-0 font-mono text-[11px] text-[#93C5FD] break-all select-all">
+                      {generatedModal.iptvEpgUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyUrl(generatedModal.iptvEpgUrl, 'link EPG (XMLTV)')}
+                      className="min-h-[34px] px-3 py-1 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      {copiedUrl === generatedModal.iptvEpgUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedUrl === generatedModal.iptvEpgUrl ? 'Skopiowano' : 'Kopiuj'}
+                    </button>
+                  </div>
+                </div>
+
+                {generatedModal.xtream && (
+                  <div className="rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3 space-y-2">
+                    <div className="text-[11px] font-semibold text-[#E6ECF5]">
+                      Dane logowania Xtream Codes (TiviMate / IPTV Smarters / XCIPTV)
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5 text-[11px]">
+                      {[
+                        { label: 'Serwer', val: generatedModal.xtream.serverUrl },
+                        { label: 'Login', val: generatedModal.xtream.username },
+                        { label: 'Hasło', val: generatedModal.xtream.password },
+                      ].map((row) => (
+                        <div key={row.label} className="flex items-center gap-2">
+                          <span className="text-slate-400 w-14 shrink-0">{row.label}:</span>
+                          <code className="flex-1 min-w-0 font-mono text-[#93C5FD] truncate select-all">
+                            {row.val}
+                          </code>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyUrl(row.val, `${row.label} Xtream Codes`)}
+                            className="px-2 py-0.5 rounded border border-[#1D2E4E] hover:bg-[#101A2E] text-[10px] font-medium text-slate-200 shrink-0"
+                          >
+                            {copiedUrl === row.val ? 'OK' : 'Kopiuj'}
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <div className="text-[11px] font-medium text-slate-300 mb-1.5">
                     Dodatek VOD — Filmy i Seriale (ten sam token)
                   </div>
                   <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
@@ -1436,6 +1603,68 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {epgModalPlaylist && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/80 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="iptv-epg-title"
+        >
+          <form
+            onSubmit={(e) => void handleSaveEpg(e)}
+            className="w-full max-w-lg bg-[#0B1323] border border-[#1D2E4E] rounded-xl p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <h3 id="iptv-epg-title" className="text-base font-semibold text-[#E6ECF5]">
+                Program TV (EPG): {epgModalPlaylist.name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setEpgModalPlaylist(null)}
+                aria-label="Zamknij"
+                className="w-8 h-8 rounded-lg flex items-center justify-center text-slate-400 hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <label htmlFor="modal-epg-url" className="block text-xs font-medium text-slate-300">
+                Adres XMLTV EPG (obsługuje <span className="font-mono">.xml</span> oraz <span className="font-mono">.xml.gz</span>)
+              </label>
+              <input
+                id="modal-epg-url"
+                type="url"
+                value={epgInputUrl}
+                onChange={(e) => setEpgInputUrl(e.target.value)}
+                placeholder="https://example.com/epg.xml.gz"
+                className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+              />
+              <p className="text-[11px] text-slate-400 leading-relaxed">
+                Kanały są dopasowywane automatycznie po <span className="font-mono">tvg-id</span> (np. <span className="font-mono">TVP1.pl</span>) oraz po nazwie. Po zapisaniu program TV pojawi się w opisach kanałów w Nuvio TV, w pliku <span className="font-mono">epg.xml</span> i w API Xtream Codes. Zostaw puste pole, aby usunąć EPG.
+              </p>
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-[#1D2E4E]">
+              <button
+                type="button"
+                onClick={() => setEpgModalPlaylist(null)}
+                className="min-h-[38px] px-4 rounded-lg border border-[#1D2E4E] text-xs font-medium text-slate-200 hover:bg-[#101A2E]"
+              >
+                Anuluj
+              </button>
+              <button
+                type="submit"
+                disabled={savingEpg}
+                className="min-h-[38px] px-4 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-xs font-semibold text-white"
+              >
+                {savingEpg ? 'Zapisywanie...' : 'Zapisz i pobierz EPG'}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

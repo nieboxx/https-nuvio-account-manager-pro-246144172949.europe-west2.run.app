@@ -202,6 +202,25 @@ export interface IptvPlaylist {
   updatedAt: string;
 }
 
+export interface IptvEpgProgramme {
+  title: string;
+  start: string;
+  stop: string;
+}
+
+export interface IptvEpgStatus {
+  playlistId: string;
+  playlistName: string;
+  isEnabled: boolean;
+  epgUrl: string;
+  loaded: boolean;
+  lastUpdatedAt: string | null;
+  lastError: string | null;
+  channelCount: number;
+  programmeCount: number;
+  fetching: boolean;
+}
+
 export interface IptvChannel {
   id: string;
   playlistId: string;
@@ -213,6 +232,8 @@ export interface IptvChannel {
   sortOrder: number;
   isEnabled: boolean;
   createdAt: string;
+  epgNow?: IptvEpgProgramme | null;
+  epgNext?: IptvEpgProgramme | null;
 }
 
 export interface IptvSummary {
