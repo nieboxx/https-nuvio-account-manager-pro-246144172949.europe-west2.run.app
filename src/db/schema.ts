@@ -1,0 +1,217 @@
+import {
+  boolean,
+  index,
+  integer,
+  pgTable,
+  serial,
+  text,
+  timestamp,
+} from 'drizzle-orm/pg-core';
+
+export const users = pgTable('users', {
+  id: serial('id').primaryKey(),
+  uid: text('uid').notNull().unique(),
+  email: text('email').notNull(),
+  role: text('role').notNull().default('admin'),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+});
+
+export const accounts = pgTable(
+  'accounts',
+  {
+    id: text('id').primaryKey(),
+    login: text('login').notNull().unique(),
+    accountId: text('account_id').notNull().unique(),
+    passwordHash: text('password_hash'),
+    startDate: text('start_date').notNull(),
+    endDate: text('end_date').notNull(),
+    durationDays: integer('duration_days').notNull(),
+    status: text('status').notNull().default('active'), // 'active' | 'expired' | 'suspended'
+    notes: text('notes').notNull().default(''),
+    integrationStatus: text('integration_status').notNull().default('not_configured'),
+    lastIntegrationSync: text('last_integration_sync'),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_accounts_status').on(table.status),
+    index('idx_accounts_end_date').on(table.endDate),
+  ],
+);
+
+export const subscriptionHistory = pgTable(
+  'subscription_history',
+  {
+    id: text('id').primaryKey(),
+    accountRefId: text('account_ref_id').references(() => accounts.id, { onDelete: 'set null' }),
+    accountLogin: text('account_login').notNull(),
+    accountCode: text('account_code').notNull(),
+    action: text('action').notNull(),
+    durationDays: integer('duration_days'),
+    previousEndDate: text('previous_end_date'),
+    newEndDate: text('new_end_date'),
+    performedBy: text('performed_by').notNull(),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_subscription_history_created_at').on(table.createdAt)],
+);
+
+export const auditLogs = pgTable(
+  'audit_logs',
+  {
+    id: text('id').primaryKey(),
+    eventType: text('event_type').notNull(),
+    actor: text('actor').notNull(),
+    accountRefId: text('account_ref_id').references(() => accounts.id, { onDelete: 'set null' }),
+    accountLogin: text('account_login'),
+    summary: text('summary').notNull(),
+    detailsJson: text('details_json').notNull().default('{}'),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_audit_logs_created_at').on(table.createdAt)],
+);
+
+export const notifications = pgTable(
+  'notifications',
+  {
+    id: text('id').primaryKey(),
+    type: text('type').notNull(), // 'warning' | 'expired' | 'info' | 'integration'
+    title: text('title').notNull(),
+    message: text('message').notNull(),
+    accountRefId: text('account_ref_id').references(() => accounts.id, { onDelete: 'set null' }),
+    accountLogin: text('account_login'),
+    isRead: boolean('is_read').notNull().default(false),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [index('idx_notifications_unread').on(table.isRead, table.createdAt)],
+);
+
+export const apiKeys = pgTable(
+  'api_keys',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    keyPrefix: text('key_prefix').notNull(),
+    keyHash: text('key_hash').notNull().unique(),
+    scopesJson: text('scopes_json').notNull(),
+    isActive: boolean('is_active').notNull().default(true),
+    expiresAt: text('expires_at'),
+    lastUsedAt: text('last_used_at'),
+    lastUsedIp: text('last_used_ip'),
+    requestCount: integer('request_count').notNull().default(0),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    revokedAt: text('revoked_at'),
+  },
+  (table) => [index('idx_api_keys_active').on(table.isActive, table.createdAt)],
+);
+
+export const integrationSettings = pgTable('integration_settings', {
+  id: text('id').primaryKey(), // 'nuvio'
+  mode: text('mode').notNull().default('disabled'), // 'disabled' | 'supabase_admin' | 'custom_http'
+  baseUrl: text('base_url').notNull().default(''),
+  apiKey: text('api_key').notNull().default(''),
+  webhookSecret: text('webhook_secret').notNull().default(''),
+  timeoutMs: integer('timeout_ms').notNull().default(8000),
+  blockOnExpire: boolean('block_on_expire').notNull().default(true),
+  unblockOnRenew: boolean('unblock_on_renew').notNull().default(true),
+  rotatePasswordOnExpire: boolean('rotate_password_on_expire').notNull().default(false),
+  revokeAddonOnExpire: boolean('revoke_addon_on_expire').notNull().default(false),
+  updatedBy: text('updated_by').notNull().default(''),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const addonTokens = pgTable('addon_tokens', {
+  id: text('id').primaryKey(),
+  accountRefId: text('account_ref_id')
+    .notNull()
+    .unique()
+    .references(() => accounts.id, { onDelete: 'cascade' }),
+  tokenPrefix: text('token_prefix').notNull(),
+  tokenHash: text('token_hash').notNull().unique(),
+  isActive: boolean('is_active').notNull().default(true),
+  lastAccessedAt: text('last_accessed_at'),
+  accessCount: integer('access_count').notNull().default(0),
+  createdBy: text('created_by').notNull(),
+  createdAt: text('created_at').notNull(),
+  revokedAt: text('revoked_at'),
+});
+
+export const proxiedAddons = pgTable(
+  'proxied_addons',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    upstreamManifestUrl: text('upstream_manifest_url').notNull(),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    lastStatus: text('last_status'), // 'ok' | 'error' | null
+    lastCheckedAt: text('last_checked_at'),
+    lastError: text('last_error'),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('idx_proxied_addons_enabled').on(table.isEnabled, table.createdAt)],
+);
+
+export const appSettings = pgTable('app_settings', {
+  id: text('id').primaryKey(), // 'default'
+  addonPublicUrl: text('addon_public_url').notNull().default(''),
+  updatedBy: text('updated_by').notNull().default(''),
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const iptvPlaylists = pgTable(
+  'iptv_playlists',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    sourceType: text('source_type').notNull(), // 'm3u_url' | 'm3u_text' | 'manual'
+    sourceUrl: text('source_url'),
+    epgUrl: text('epg_url'),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    channelCount: integer('channel_count').notNull().default(0),
+    lastSyncedAt: text('last_synced_at'),
+    lastSyncError: text('last_sync_error'),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('idx_iptv_playlists_enabled').on(table.isEnabled, table.createdAt)],
+);
+
+export const iptvChannels = pgTable(
+  'iptv_channels',
+  {
+    id: text('id').primaryKey(),
+    playlistId: text('playlist_id')
+      .notNull()
+      .references(() => iptvPlaylists.id, { onDelete: 'cascade' }),
+    name: text('name').notNull(),
+    groupTitle: text('group_title').notNull().default('Ogólne'),
+    logoUrl: text('logo_url').notNull().default(''),
+    tvgId: text('tvg_id').notNull().default(''),
+    streamUrl: text('stream_url').notNull(),
+    sortOrder: integer('sort_order').notNull().default(0),
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    createdAt: text('created_at').notNull(),
+  },
+  (table) => [
+    index('idx_iptv_channels_playlist_order').on(table.playlistId, table.sortOrder),
+    index('idx_iptv_channels_group').on(table.groupTitle),
+  ],
+);
+
+export type UserRecord = typeof users.$inferSelect;
+export type AccountRecord = typeof accounts.$inferSelect;
+export type SubscriptionHistoryRecord = typeof subscriptionHistory.$inferSelect;
+export type AuditLogRecord = typeof auditLogs.$inferSelect;
+export type NotificationRecord = typeof notifications.$inferSelect;
+export type ApiKeyRecord = typeof apiKeys.$inferSelect;
+export type IntegrationSettingsRecord = typeof integrationSettings.$inferSelect;
+export type AddonTokenRecord = typeof addonTokens.$inferSelect;
+export type ProxiedAddonRecord = typeof proxiedAddons.$inferSelect;
+export type AppSettingsRecord = typeof appSettings.$inferSelect;
+export type IptvPlaylistRecord = typeof iptvPlaylists.$inferSelect;
+export type IptvChannelRecord = typeof iptvChannels.$inferSelect;

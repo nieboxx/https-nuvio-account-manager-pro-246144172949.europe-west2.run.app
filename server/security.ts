@@ -149,6 +149,25 @@ export function validateExternalHttpsUrl(rawUrl: string): { valid: boolean; reas
   }
 }
 
+export function validateExternalMediaUrl(rawUrl: string): { valid: boolean; reason?: string; url?: URL } {
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.length > 2048) {
+    return { valid: false, reason: 'Podaj poprawny adres URL (HTTP lub HTTPS).' };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return { valid: false, reason: 'Dozwolone są wyłącznie adresy HTTP lub HTTPS.' };
+    }
+    if (isPrivateOrLoopbackHost(parsed.hostname)) {
+      return { valid: false, reason: 'Adres nie może wskazywać na host lokalny ani sieć prywatną.' };
+    }
+    return { valid: true, url: parsed };
+  } catch {
+    return { valid: false, reason: 'Nieprawidłowy format adresu URL.' };
+  }
+}
+
 interface RateLimitEntry {
   count: number;
   resetAt: number;

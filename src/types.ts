@@ -4,11 +4,13 @@ export type IntegrationStatus = 'not_configured' | 'synced' | 'pending_manual' |
 export interface AdminUser {
   id: string;
   username: string;
+  email?: string;
   role: 'admin';
-  authMode: 'env' | 'database';
+  authMode: 'firebase' | 'env' | 'database';
 }
 
 export interface AuthStatus {
+  authMode?: 'firebase';
   needsSetup: boolean;
   envManaged: boolean;
   serverTime: string;
@@ -91,6 +93,8 @@ export interface NuvioAdapterInfo {
   timeoutMs: number;
   blockOnExpire: boolean;
   unblockOnRenew: boolean;
+  rotatePasswordOnExpire: boolean;
+  revokeAddonOnExpire: boolean;
   statusLabel: string;
   description: string;
   capabilities: {
@@ -98,6 +102,7 @@ export interface NuvioAdapterInfo {
     unblockAccount: boolean;
     syncAccount: boolean;
     healthCheck: boolean;
+    rotatePassword: boolean;
   };
   requiredEnvVars: Array<{
     name: string;
@@ -113,6 +118,7 @@ export interface DashboardResponse {
   stats: DashboardStats;
   expiringAccounts: Account[];
   activeCountdowns?: Account[];
+  latestExpiredAccount?: Account | null;
   recentLogs: AuditLog[];
   recentSubscriptions: SubscriptionHistoryItem[];
   integration: NuvioAdapterInfo;
@@ -160,11 +166,69 @@ export interface AddonLinkInfo {
   revokedAt: string | null;
 }
 
+export interface ProxiedAddon {
+  id: string;
+  name: string;
+  upstreamManifestUrl: string;
+  upstreamHost: string;
+  isEnabled: boolean;
+  lastStatus: 'ok' | 'error' | null;
+  lastCheckedAt: string | null;
+  lastError: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProxyAddonLink {
+  proxyId: string;
+  name: string;
+  manifestUrl: string;
+}
+
+export interface IptvPlaylist {
+  id: string;
+  name: string;
+  sourceType: 'm3u_url' | 'm3u_text' | 'manual';
+  sourceUrl: string | null;
+  sourceHost: string;
+  epgUrl: string | null;
+  isEnabled: boolean;
+  channelCount: number;
+  lastSyncedAt: string | null;
+  lastSyncError: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface IptvChannel {
+  id: string;
+  playlistId: string;
+  name: string;
+  groupTitle: string;
+  logoUrl: string;
+  tvgId: string;
+  streamUrl: string;
+  sortOrder: number;
+  isEnabled: boolean;
+  createdAt: string;
+}
+
+export interface IptvSummary {
+  totalPlaylists: number;
+  enabledPlaylists: number;
+  totalChannels: number;
+  enabledChannels: number;
+  groups: Array<{ name: string; count: number }>;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
   | 'history'
   | 'notifications'
+  | 'iptv'
   | 'api'
   | 'addon'
   | 'integration'

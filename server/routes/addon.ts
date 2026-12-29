@@ -1,13 +1,170 @@
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import type { AccountRow, AddonTokenRow } from '../db.ts';
+import { and, asc, eq, ilike, sql } from 'drizzle-orm';
+import type { AppDatabase } from '../../src/db/index.ts';
+import {
+  accounts,
+  addonTokens,
+  appSettings,
+  iptvChannels,
+  iptvPlaylists,
+  proxiedAddons,
+} from '../../src/db/schema.ts';
+import type { AccountRecord, AddonTokenRecord, IptvChannelRecord, ProxiedAddonRecord } from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
-import { SlidingWindowRateLimiter, hashApiKey } from '../security.ts';
+import { SlidingWindowRateLimiter, hashApiKey, validateExternalHttpsUrl } from '../security.ts';
 import { processExpiredAccounts } from '../services/expirationService.ts';
+import { buildM3uExport } from '../services/iptvParser.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const MAX_PROXY_RESPONSE_BYTES = 5 * 1024 * 1024;
+const ALLOWED_PROXY_RESOURCES = new Set(['catalog', 'meta', 'stream', 'subtitles', 'addon_catalog']);
+
+export function validateUpstreamManifestUrl(rawUrl: string): {
+  valid: boolean;
+  reason?: string;
+  manifestUrl?: string;
+  upstreamBaseUrl?: string;
+  host?: string;
+} {
+  const trimmed = rawUrl.trim();
+  if (trimmed.includes('..') || trimmed.includes('\\')) {
+    return { valid: false, reason: 'Ścieżka adresu dodatku zawiera niedozwolone znaki.' };
+  }
+  const check = validateExternalHttpsUrl(trimmed);
+  if (!check.valid || !check.url) {
+    return { valid: false, reason: check.reason || 'Podaj poprawny publiczny adres HTTPS.' };
+  }
+  const parsed = check.url;
+  if (parsed.username || parsed.password || parsed.hash) {
+    return { valid: false, reason: 'Adres dodatku nie może zawierać danych logowania ani fragmentu #.' };
+  }
+  if (!parsed.pathname.endsWith('/manifest.json')) {
+    return { valid: false, reason: 'Adres dodatku musi kończyć się na /manifest.json.' };
+  }
+  const manifestUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
+  const basePath = parsed.pathname.slice(0, -'/manifest.json'.length).replace(/\/+$/, '');
+  const upstreamBaseUrl = `${parsed.protocol}//${parsed.host}${basePath}`;
+  return {
+    valid: true,
+    manifestUrl,
+    upstreamBaseUrl,
+    host: parsed.hostname,
+  };
+}
+
+export async function fetchUpstreamJson(
+  url: string,
+  timeoutMs = 10_000,
+): Promise<{
+  ok: boolean;
+  status?: number;
+  data?: unknown;
+  error?: string;
+  latencyMs: number;
+}> {
+  const started = Date.now();
+  try {
+    const response = await fetch(url, {
+      method: 'GET',
+      headers: {
+        Accept: 'application/json',
+        'User-Agent': 'Nuvio-Account-Manager-Proxy/1.0',
+      },
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const latencyMs = Date.now() - started;
+
+    if (!response.ok) {
+      return {
+        ok: false,
+        status: response.status,
+        latencyMs,
+        error: `Serwer źródłowy odpowiedział kodem HTTP ${response.status}.`,
+      };
+    }
+
+    const contentLength = Number.parseInt(response.headers.get('content-length') || '0', 10);
+    if (Number.isFinite(contentLength) && contentLength > MAX_PROXY_RESPONSE_BYTES) {
+      return {
+        ok: false,
+        status: 502,
+        latencyMs,
+        error: 'Odpowiedź serwera źródłowego przekracza limit 5 MB.',
+      };
+    }
+
+    const reader = response.body?.getReader();
+    if (!reader) {
+      return { ok: false, status: 502, latencyMs, error: 'Brak treści w odpowiedzi serwera źródłowego.' };
+    }
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_PROXY_RESPONSE_BYTES) {
+          await reader.cancel();
+          return {
+            ok: false,
+            status: 502,
+            latencyMs,
+            error: 'Odpowiedź serwera źródłowego przekracza limit 5 MB.',
+          };
+        }
+        chunks.push(value);
+      }
+    }
+
+    const text = Buffer.concat(chunks).toString('utf8');
+    let data: unknown;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      return {
+        ok: false,
+        status: 502,
+        latencyMs,
+        error: 'Serwer źródłowy nie zwrócił poprawnego JSON.',
+      };
+    }
+
+    return { ok: true, status: response.status, data, latencyMs };
+  } catch (err) {
+    const latencyMs = Date.now() - started;
+    if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
+      return { ok: false, status: 504, latencyMs, error: 'Przekroczono limit czasu odpowiedzi serwera źródłowego.' };
+    }
+    return { ok: false, status: 502, latencyMs, error: 'Nie udało się połączyć z serwerem źródłowym dodatku.' };
+  }
+}
+
+function isSafePathSegment(segment: string): boolean {
+  if (!segment || segment.length > 300) return false;
+  if (segment.includes('..') || segment.includes('\\') || segment.includes('\0') || segment.startsWith('/')) {
+    return false;
+  }
+  return true;
+}
+
+export async function resolveSavedAddonPublicUrl(db: AppDatabase): Promise<string | null> {
+  try {
+    const rows = await db
+      .select({ addonPublicUrl: appSettings.addonPublicUrl })
+      .from(appSettings)
+      .where(eq(appSettings.id, 'default'))
+      .limit(1);
+    const saved = normalizePublicBaseUrl(rows[0]?.addonPublicUrl);
+    if (saved) return saved;
+  } catch (err) {
+    console.error('[Nuvio] Nie udało się odczytać zapisanego adresu publicznego:', err);
+  }
+  return normalizePublicBaseUrl(process.env.ADDON_PUBLIC_URL);
+}
 
 export function normalizePublicBaseUrl(raw: string | undefined | null): string | null {
   if (!raw) return null;
@@ -42,22 +199,49 @@ export function isPrivateOrAuthGatedBaseUrl(baseUrl: string): boolean {
   return false;
 }
 
-export function buildAddonBaseUrl(req: Request, overrideBaseUrl?: string | null): string {
+export function buildAddonBaseUrl(
+  req: Request,
+  overrideBaseUrl?: string | null,
+  savedPublicUrl?: string | null,
+): string {
   const normalizedOverride = normalizePublicBaseUrl(overrideBaseUrl);
   if (normalizedOverride) return normalizedOverride;
+
+  const normalizedSaved = normalizePublicBaseUrl(savedPublicUrl);
+  if (normalizedSaved) return normalizedSaved;
 
   const envPublic = normalizePublicBaseUrl(process.env.ADDON_PUBLIC_URL);
   if (envPublic) return envPublic;
 
   const protoHeader = req.headers['x-forwarded-proto'];
-  const proto = typeof protoHeader === 'string' && protoHeader.split(',')[0]?.trim()
-    ? protoHeader.split(',')[0]!.trim()
-    : req.protocol;
+  const proto =
+    typeof protoHeader === 'string' && protoHeader.split(',')[0]?.trim()
+      ? protoHeader.split(',')[0]!.trim()
+      : req.protocol;
   const host = req.get('host') || 'localhost:3000';
   return `${proto}://${host}`;
 }
 
-function formatRemainingPl(endDateIso: string, status: AccountRow['status']): string {
+function buildBlockedProxyMeta(account: AccountRecord, proxyName: string, baseUrl: string, type: string) {
+  const isSuspended = account.status === 'suspended';
+  const title = isSuspended ? `Konto zablokowane — ${proxyName}` : `Abonament wygasł — ${proxyName}`;
+  const poster = isSuspended ? `${baseUrl}/addon/poster-blocked.png` : `${baseUrl}/addon/poster-expired.png`;
+  const description = isSuspended
+    ? `Dostęp do dodatku „${proxyName}” został zablokowany przez administratora.`
+    : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Dostęp do dodatku „${proxyName}” został automatycznie wstrzymany — odnów abonament, aby przywrócić odtwarzanie.`;
+  return {
+    id: `nmp-blocked-${account.status}`,
+    type: type || 'movie',
+    name: title,
+    poster,
+    posterShape: 'poster',
+    background: `${baseUrl}/addon/banner.png`,
+    description,
+    releaseInfo: isSuspended ? 'ZABLOKOWANE' : 'WYGASŁO',
+  };
+}
+
+function formatRemainingPl(endDateIso: string, status: string): string {
   if (status === 'suspended') return 'Konto zablokowane przez administratora';
   const diffMs = Date.parse(endDateIso) - Date.now();
   if (status === 'expired' || !Number.isFinite(diffMs) || diffMs <= 0) {
@@ -71,7 +255,7 @@ function formatRemainingPl(endDateIso: string, status: AccountRow['status']): st
   return `${days} ${dayWord}, ${hours} godz., ${minutes} min.`;
 }
 
-function formatRemainingShortPl(endDateIso: string, status: AccountRow['status']): string {
+function formatRemainingShortPl(endDateIso: string, status: string): string {
   if (status === 'suspended') return 'ZABLOKOWANE';
   const diffMs = Date.parse(endDateIso) - Date.now();
   if (status === 'expired' || !Number.isFinite(diffMs) || diffMs <= 0) {
@@ -104,25 +288,25 @@ function formatDatePl(iso: string): string {
   }).format(d);
 }
 
-function statusTitlePl(account: AccountRow): string {
+function statusTitlePl(account: AccountRecord): string {
   if (account.status === 'suspended') return 'ZABLOKOWANE';
-  const diffMs = Date.parse(account.end_date) - Date.now();
+  const diffMs = Date.parse(account.endDate) - Date.now();
   if (account.status === 'expired' || diffMs <= 0) return 'WYGASŁE';
   if (diffMs <= 7 * DAY_MS) return 'KOŃCZY SIĘ';
   return 'AKTYWNE';
 }
 
-export function buildAccountManifest(account: AccountRow, baseUrl: string, tokenPrefix: string) {
+export function buildAccountManifest(account: AccountRecord, baseUrl: string, tokenPrefix: string) {
   const statusLabel = statusTitlePl(account);
-  const remaining = formatRemainingPl(account.end_date, account.status);
-  const shortRemaining = formatRemainingShortPl(account.end_date, account.status);
+  const remaining = formatRemainingPl(account.endDate, account.status);
+  const shortRemaining = formatRemainingShortPl(account.endDate, account.status);
   const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'user';
 
   return {
     id: `pro.nuvio.manager.${safeIdSuffix}`,
     version: '1.0.0',
     name: `Nuvio (${shortRemaining})`,
-    description: `Konto: ${account.login} · ID: ${account.account_id} · Status: ${statusLabel} · Pozostało: ${remaining} · Koniec: ${formatDatePl(account.end_date)}`,
+    description: `Konto: ${account.login} · ID: ${account.accountId} · Status: ${statusLabel} · Pozostało: ${remaining} · Koniec: ${formatDatePl(account.endDate)}`,
     logo: `${baseUrl}/addon/logo.png`,
     background: `${baseUrl}/addon/banner.png`,
     resources: ['catalog', 'meta'],
@@ -133,7 +317,7 @@ export function buildAccountManifest(account: AccountRow, baseUrl: string, token
         type: 'movie',
         id: 'nmp-status',
         name:
-          account.status === 'active' && Date.parse(account.end_date) > Date.now()
+          account.status === 'active' && Date.parse(account.endDate) > Date.now()
             ? `Pozostały czas: ${shortRemaining}`
             : `Status abonamentu: ${statusLabel}`,
       },
@@ -145,15 +329,15 @@ export function buildAccountManifest(account: AccountRow, baseUrl: string, token
   };
 }
 
-export function buildStatusCardMeta(account: AccountRow, baseUrl: string) {
+export function buildStatusCardMeta(account: AccountRecord, baseUrl: string) {
   const statusLabel = statusTitlePl(account);
-  const remaining = formatRemainingPl(account.end_date, account.status);
-  const shortRemaining = formatRemainingShortPl(account.end_date, account.status);
-  const endText = formatDatePl(account.end_date);
-  const startText = formatDatePl(account.start_date);
+  const remaining = formatRemainingPl(account.endDate, account.status);
+  const shortRemaining = formatRemainingShortPl(account.endDate, account.status);
+  const endText = formatDatePl(account.endDate);
+  const startText = formatDatePl(account.startDate);
   const metaId = `nmp:status:${account.id}`;
 
-  const diffMs = Date.parse(account.end_date) - Date.now();
+  const diffMs = Date.parse(account.endDate) - Date.now();
   const isLiveActive = account.status === 'active' && Number.isFinite(diffMs) && diffMs > 0;
   const posterPng =
     account.status === 'suspended'
@@ -175,7 +359,7 @@ export function buildStatusCardMeta(account: AccountRow, baseUrl: string) {
     background: `${baseUrl}/addon/banner.png`,
     description: [
       `Login: ${account.login}`,
-      `Identyfikator konta: ${account.account_id}`,
+      `Identyfikator konta: ${account.accountId}`,
       `Status: ${statusLabel}`,
       `Pozostały czas: ${remaining}`,
       `Data rozpoczęcia: ${startText}`,
@@ -186,12 +370,146 @@ export function buildStatusCardMeta(account: AccountRow, baseUrl: string) {
           ? 'Twoje konto zostało tymczasowo zablokowane przez administratora.'
           : 'Twój abonament jest aktywny.',
     ].join('\n'),
-    releaseInfo: `${account.account_id}`,
+    releaseInfo: `${account.accountId}`,
     genres: [statusLabel, 'Nuvio Manager PRO'],
     behaviorHints: {
       defaultVideoId: metaId,
     },
   };
+}
+
+export function buildIptvManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+  groups: string[],
+  totalChannels: number,
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'iptv';
+  const cleanGroups = Array.from(new Set(groups.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
+
+  if (account) {
+    const isSuspended = account.status === 'suspended';
+    const isActive = account.status === 'active' && Date.parse(account.endDate) > Date.now();
+    if (!isActive) {
+      return {
+        id: `pro.nuvio.iptv.${safeIdSuffix}.blocked`,
+        version: '1.0.0',
+        name: isSuspended ? '[ZABLOKOWANE] Nuvio IPTV' : '[WYGASŁO] Nuvio IPTV',
+        description: isSuspended
+          ? 'Dostęp do telewizji IPTV został zablokowany przez administratora.'
+          : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby przywrócić kanały na żywo.`,
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: ['catalog', 'meta', 'stream'],
+        types: ['tv'],
+        idPrefixes: ['niptv:'],
+        catalogs: [
+          {
+            type: 'tv',
+            id: 'niptv-all',
+            name: isSuspended ? 'IPTV zablokowane' : 'IPTV wygasłe',
+          },
+        ],
+      };
+    }
+  }
+
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  const fullRemaining = account ? formatRemainingPl(account.endDate, account.status) : 'Aktywny podgląd';
+  const extraDefs = [
+    { name: 'search', isRequired: false },
+    { name: 'skip', isRequired: false },
+    ...(cleanGroups.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanGroups }] : []),
+  ];
+
+  return {
+    id: `pro.nuvio.iptv.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio IPTV • ${shortRemaining}`,
+    description: account
+      ? `Telewizja na żywo (${totalChannels} kanałów). Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`
+      : `Telewizja na żywo (${totalChannels} kanałów) dla aplikacji Nuvio TV.`,
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog', 'meta', 'stream'],
+    types: ['tv'],
+    idPrefixes: ['niptv:'],
+    catalogs: [
+      {
+        type: 'tv',
+        id: 'niptv-all',
+        name: 'Wszystkie kanały IPTV',
+        extra: extraDefs,
+      },
+      ...cleanGroups.slice(0, 12).map((group, idx) => ({
+        type: 'tv',
+        id: `niptv-g-${idx}`,
+        name: group,
+        extra: [
+          { name: 'search', isRequired: false },
+          { name: 'skip', isRequired: false },
+        ],
+      })),
+    ],
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
+}
+
+function buildIptvChannelMeta(
+  channel: Pick<IptvChannelRecord, 'id' | 'name' | 'groupTitle' | 'logoUrl' | 'tvgId'>,
+  baseUrl: string,
+  includeDetails = false,
+) {
+  const metaId = `niptv:${channel.id}`;
+  const poster = channel.logoUrl || `${baseUrl}/addon/poster-active.png`;
+  const logo = channel.logoUrl || `${baseUrl}/addon/logo.png`;
+  return {
+    id: metaId,
+    type: 'tv',
+    name: channel.name,
+    poster,
+    logo,
+    posterShape: 'square',
+    background: `${baseUrl}/addon/banner.png`,
+    genres: [channel.groupTitle || 'Ogólne'],
+    description: includeDetails
+      ? [
+          `Kanał na żywo: ${channel.name}`,
+          `Kategoria: ${channel.groupTitle || 'Ogólne'}`,
+          ...(channel.tvgId ? [`ID EPG: ${channel.tvgId}`] : []),
+          'Kliknij Odtwórz, aby uruchomić transmisję.',
+        ].join('\n')
+      : `${channel.groupTitle || 'Ogólne'} · Na żywo`,
+    ...(includeDetails ? { behaviorHints: { defaultVideoId: metaId } } : {}),
+  };
+}
+
+function parseStremioExtra(extraRaw: string): { search: string; genre: string; skip: number } {
+  const out = { search: '', genre: '', skip: 0 };
+  if (!extraRaw) return out;
+  for (const part of extraRaw.split('&')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx);
+    const val = part.slice(eqIdx + 1);
+    let decoded = val;
+    try {
+      decoded = decodeURIComponent(val.replaceAll('+', ' '));
+    } catch {
+      decoded = val;
+    }
+    if (key === 'search') out.search = decoded.trim().slice(0, 80);
+    else if (key === 'genre') out.genre = decoded.trim().slice(0, 80);
+    else if (key === 'skip') {
+      const n = Number.parseInt(decoded, 10);
+      if (Number.isFinite(n) && n > 0) out.skip = n;
+    }
+  }
+  return out;
 }
 
 const LOGO_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
@@ -234,11 +552,11 @@ function buildPosterSvg(headline: string, subtitle: string, accent: string): str
 }
 
 interface AddonRouterDeps {
-  db: DatabaseSync;
+  db: AppDatabase;
   nuvioAdapter: NuvioTVAdapter;
 }
 
-type AddonRequest = Request & { addonAccount?: AccountRow; addonToken?: AddonTokenRow };
+type AddonRequest = Request & { addonAccount?: AccountRecord; addonToken?: AddonTokenRecord };
 
 export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   const router = express.Router();
@@ -335,13 +653,15 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   }
 
   // Public landing page confirming the addon server is online
-  router.get('/', (req, res) => {
-    const baseUrl = buildAddonBaseUrl(req);
-    const safeInstall = escapeHtml(`${baseUrl}/addon/<TOKEN_KONTA>/manifest.json`);
-    const safeRootManifest = escapeHtml(`${baseUrl}/addon/manifest.json`);
-    res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('Cache-Control', 'no-store');
-    res.send(`<!doctype html>
+  router.get('/', async (req, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const safeInstall = escapeHtml(`${baseUrl}/addon/<TOKEN_KONTA>/manifest.json`);
+      const safeRootManifest = escapeHtml(`${baseUrl}/addon/manifest.json`);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(`<!doctype html>
 <html lang="pl">
   <head>
     <meta charset="utf-8" />
@@ -385,6 +705,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     </main>
   </body>
 </html>`);
+    } catch (err) {
+      next(err);
+    }
   });
 
   router.get('/configure', (_req, res) => {
@@ -392,39 +715,51 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   });
 
   // Public configurable root manifest (no account data exposed)
-  router.get('/manifest.json', (req, res) => {
-    const baseUrl = buildAddonBaseUrl(req);
-    res.setHeader('Cache-Control', 'public, max-age=300');
-    res.json({
-      id: 'pro.nuvio.manager.hub',
-      version: '1.0.0',
-      name: 'Nuvio Account Manager PRO',
-      description: 'Aby zobaczyć status swojego abonamentu, wygeneruj osobisty link /addon/<TOKEN>/manifest.json w panelu administratora.',
-      logo: `${baseUrl}/addon/logo.png`,
-      background: `${baseUrl}/addon/banner.png`,
-      resources: [],
-      types: ['movie'],
-      catalogs: [],
-      behaviorHints: {
-        configurable: true,
-        configurationRequired: true,
-      },
-    });
+  router.get('/manifest.json', async (req, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'public, max-age=300');
+      res.json({
+        id: 'pro.nuvio.manager.hub',
+        version: '1.0.0',
+        name: 'Nuvio Account Manager PRO',
+        description:
+          'Aby zobaczyć status swojego abonamentu, wygeneruj osobisty link /addon/<TOKEN>/manifest.json w panelu administratora.',
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: [],
+        types: ['movie'],
+        catalogs: [],
+        behaviorHints: {
+          configurable: true,
+          configurationRequired: true,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
-  router.get('/info', (req, res) => {
-    const baseUrl = buildAddonBaseUrl(req);
-    res.json({
-      protocol: 'stremio-nuvio-addon-v3',
-      status: 'ok',
-      description: 'Personalizowany dodatek Nuvio Account Manager PRO wyświetlający status abonamentu w aplikacji Nuvio.',
-      installFormat: `${baseUrl}/addon/<TOKEN_KONTA>/manifest.json`,
-      howToInstall: [
-        'Wygeneruj osobisty link dodatku dla konta w panelu administratora (zakładka Dodatek Nuvio).',
-        'Skopiuj adres zakończony na /manifest.json.',
-        'W aplikacji Nuvio otwórz Ustawienia -> Dodatki (Addons) -> Dodaj dodatek i wklej link.',
-      ],
-    });
+  router.get('/info', async (req, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.json({
+        protocol: 'stremio-nuvio-addon-v3',
+        status: 'ok',
+        description:
+          'Personalizowany dodatek Nuvio Account Manager PRO wyświetlający status abonamentu w aplikacji Nuvio.',
+        installFormat: `${baseUrl}/addon/<TOKEN_KONTA>/manifest.json`,
+        howToInstall: [
+          'Wygeneruj osobisty link dodatku dla konta w panelu administratora (zakładka Dodatek Nuvio).',
+          'Skopiuj adres zakończony na /manifest.json.',
+          'W aplikacji Nuvio otwórz Ustawienia -> Dodatki (Addons) -> Dodaj dodatek i wklej link.',
+        ],
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   async function resolveAddonToken(req: AddonRequest, res: Response, next: NextFunction) {
@@ -435,7 +770,10 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
-      const ip = (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
+      const ip =
+        (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
+        req.socket.remoteAddress ||
+        'unknown';
       const rateKey = `${ip}:${rawToken.slice(0, 12)}`;
       const check = limiter.check(rateKey);
       if (!check.allowed) {
@@ -446,31 +784,39 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       limiter.recordFailure(rateKey);
 
       const tokenHash = hashApiKey(rawToken);
-      const tokenRow = db
-        .prepare('SELECT * FROM addon_tokens WHERE token_hash = ? LIMIT 1')
-        .get(tokenHash) as unknown as AddonTokenRow | undefined;
+      const tokenRows = await db
+        .select()
+        .from(addonTokens)
+        .where(eq(addonTokens.tokenHash, tokenHash))
+        .limit(1);
+      const tokenRow = tokenRows[0];
 
-      if (!tokenRow || tokenRow.is_active !== 1 || tokenRow.revoked_at) {
+      if (!tokenRow || !tokenRow.isActive || tokenRow.revokedAt) {
         res.status(404).json({ error: 'Link dodatku został unieważniony lub nie istnieje.' });
         return;
       }
 
       await processExpiredAccounts(db, nuvioAdapter, 'addon-sync');
 
-      const account = db
-        .prepare('SELECT * FROM accounts WHERE id = ? LIMIT 1')
-        .get(tokenRow.account_ref_id) as unknown as AccountRow | undefined;
+      const accountRows = await db
+        .select()
+        .from(accounts)
+        .where(eq(accounts.id, tokenRow.accountRefId))
+        .limit(1);
+      const account = accountRows[0];
 
       if (!account) {
         res.status(404).json({ error: 'Powiązane konto nie istnieje.' });
         return;
       }
 
-      db.prepare(`
-        UPDATE addon_tokens
-        SET last_accessed_at = ?, access_count = access_count + 1
-        WHERE id = ?
-      `).run(new Date().toISOString(), tokenRow.id);
+      await db
+        .update(addonTokens)
+        .set({
+          lastAccessedAt: new Date().toISOString(),
+          accessCount: sql`${addonTokens.accessCount} + 1`,
+        })
+        .where(eq(addonTokens.id, tokenRow.id));
 
       req.addonToken = tokenRow;
       req.addonAccount = account;
@@ -481,44 +827,525 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   }
 
   // Installable Stremio/Nuvio manifest.json
-  router.get('/:token/manifest.json', resolveAddonToken, (req: AddonRequest, res) => {
-    const baseUrl = buildAddonBaseUrl(req);
-    res.setHeader('Cache-Control', 'no-store');
-    res.json(buildAccountManifest(req.addonAccount!, baseUrl, req.addonToken!.token_prefix));
+  router.get('/:token/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildAccountManifest(req.addonAccount!, baseUrl, req.addonToken!.tokenPrefix));
+    } catch (err) {
+      next(err);
+    }
   });
 
-  // Live catalog endpoint showing user's subscription card (supports optional Stremio/Nuvio extras like /skip=0.json)
-  function handleCatalog(req: AddonRequest, res: Response) {
-    const baseUrl = buildAddonBaseUrl(req);
-    res.setHeader('Cache-Control', 'no-store');
-    if (req.params.type !== 'movie' || req.params.id !== 'nmp-status') {
-      res.json({ metas: [] });
-      return;
+  // Live catalog endpoint showing user's subscription card
+  async function handleCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.params.type !== 'movie' || req.params.id !== 'nmp-status') {
+        res.json({ metas: [] });
+        return;
+      }
+      const extraRaw = String(req.params.extra || '');
+      const skipMatch = extraRaw.match(/(?:^|&)skip=(\d+)/);
+      if (skipMatch && Number.parseInt(skipMatch[1]!, 10) > 0) {
+        res.json({ metas: [] });
+        return;
+      }
+      res.json({
+        metas: [buildStatusCardMeta(req.addonAccount!, baseUrl)],
+      });
+    } catch (err) {
+      next(err);
     }
-    const extraRaw = String(req.params.extra || '');
-    const skipMatch = extraRaw.match(/(?:^|&)skip=(\d+)/);
-    if (skipMatch && Number.parseInt(skipMatch[1]!, 10) > 0) {
-      res.json({ metas: [] });
-      return;
-    }
-    res.json({
-      metas: [buildStatusCardMeta(req.addonAccount!, baseUrl)],
-    });
   }
 
   router.get('/:token/catalog/:type/:id.json', resolveAddonToken, handleCatalog);
   router.get('/:token/catalog/:type/:id/:extra.json', resolveAddonToken, handleCatalog);
 
   // Detailed meta endpoint
-  router.get('/:token/meta/:type/:id.json', resolveAddonToken, (req: AddonRequest, res) => {
-    const baseUrl = buildAddonBaseUrl(req);
-    const meta = buildStatusCardMeta(req.addonAccount!, baseUrl);
-    res.setHeader('Cache-Control', 'no-store');
-    if (req.params.type !== 'movie' || req.params.id !== meta.id) {
-      res.status(404).json({ meta: null });
-      return;
+  router.get('/:token/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const meta = buildStatusCardMeta(req.addonAccount!, baseUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      if (req.params.type !== 'movie' || req.params.id !== meta.id) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      res.json({ meta });
+    } catch (err) {
+      next(err);
     }
-    res.json({ meta });
+  });
+
+  function isAccountActive(account: AccountRecord): boolean {
+    return account.status === 'active' && Date.parse(account.endDate) > Date.now();
+  }
+
+  async function loadEnabledProxy(proxyId: string, res: Response): Promise<ProxiedAddonRecord | null> {
+    if (!/^[a-zA-Z0-9_-]{6,64}$/.test(proxyId)) {
+      res.status(404).json({ error: 'Nieprawidłowy identyfikator bramki proxy.' });
+      return null;
+    }
+    const rows = await db
+      .select()
+      .from(proxiedAddons)
+      .where(and(eq(proxiedAddons.id, proxyId), eq(proxiedAddons.isEnabled, true)))
+      .limit(1);
+    const row = rows[0];
+    if (!row) {
+      res.status(404).json({ error: 'Ta bramka proxy jest wyłączona lub nie istnieje.' });
+      return null;
+    }
+    return row;
+  }
+
+  // Proxied addon manifest (automatically cuts off upstream and shows WYGASŁO when expired)
+  router.get('/:token/p/:proxyId/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const proxyRow = await loadEnabledProxy(String(req.params.proxyId || ''), res);
+      if (!proxyRow) return;
+
+      const account = req.addonAccount!;
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+
+      if (!isAccountActive(account)) {
+        const isSuspended = account.status === 'suspended';
+        res.json({
+          id: `pro.nuvio.proxy.${proxyRow.id.slice(0, 12)}.blocked`,
+          version: '1.0.0',
+          name: `${isSuspended ? '[ZABLOKOWANE]' : '[WYGASŁO]'} ${proxyRow.name}`,
+          description: isSuspended
+            ? `Dostęp do dodatku „${proxyRow.name}” został zablokowany przez administratora.`
+            : `Abonament konta ${account.login} wygasł. Dostęp do dodatku „${proxyRow.name}” został automatycznie wstrzymany — odnów abonament, aby przywrócić działanie.`,
+          logo: `${baseUrl}/addon/logo.png`,
+          background: `${baseUrl}/addon/banner.png`,
+          resources: ['catalog', 'meta', 'stream'],
+          types: ['movie', 'series'],
+          catalogs: [
+            {
+              type: 'movie',
+              id: 'nmp-gate-status',
+              name: isSuspended ? 'Konto zablokowane' : 'Abonament wygasł',
+            },
+          ],
+        });
+        return;
+      }
+
+      const upstreamCheck = validateUpstreamManifestUrl(proxyRow.upstreamManifestUrl);
+      if (!upstreamCheck.valid || !upstreamCheck.manifestUrl) {
+        res.status(502).json({ error: 'Konfiguracja adresu źródłowego jest nieprawidłowa.' });
+        return;
+      }
+
+      const upstream = await fetchUpstreamJson(upstreamCheck.manifestUrl, 10_000);
+      if (!upstream.ok || !upstream.data || typeof upstream.data !== 'object' || Array.isArray(upstream.data)) {
+        res
+          .status(upstream.status || 502)
+          .json({ error: upstream.error || 'Nie udało się pobrać manifestu źródłowego.' });
+        return;
+      }
+
+      const manifest = { ...(upstream.data as Record<string, unknown>) };
+      const origId = typeof manifest.id === 'string' && manifest.id.trim() ? manifest.id.trim() : proxyRow.id;
+      const origName =
+        typeof manifest.name === 'string' && manifest.name.trim() ? manifest.name.trim() : proxyRow.name;
+      const origDesc = typeof manifest.description === 'string' ? manifest.description : '';
+      const shortRemaining = formatRemainingShortPl(account.endDate, account.status);
+      const fullRemaining = formatRemainingPl(account.endDate, account.status);
+
+      manifest.id = `${origId}.nmp.${proxyRow.id.slice(0, 8)}`;
+      manifest.name = `${origName} • ${shortRemaining}`;
+      manifest.description = `Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}). ${origDesc}`.trim();
+
+      res.json(manifest);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Proxied addon resources: catalog, meta, stream, subtitles, addon_catalog
+  async function handleProxiedResource(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const proxyRow = await loadEnabledProxy(String(req.params.proxyId || ''), res);
+      if (!proxyRow) return;
+
+      const resource = String(req.params.resource || '').trim();
+      const type = String(req.params.type || '').trim();
+      const itemId = String(req.params.id || '').trim();
+      const extra = req.params.extra !== undefined ? String(req.params.extra) : null;
+
+      if (!ALLOWED_PROXY_RESOURCES.has(resource)) {
+        res.status(404).json({ error: 'Nieobsługiwany zasób dodatku.' });
+        return;
+      }
+      if (!isSafePathSegment(type) || !isSafePathSegment(itemId) || (extra !== null && !isSafePathSegment(extra))) {
+        res.status(400).json({ error: 'Nieprawidłowe parametry żądania.' });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+
+      // Gate immediately when expired or suspended — never call upstream server
+      if (!isAccountActive(account)) {
+        const blockedMeta = buildBlockedProxyMeta(account, proxyRow.name, baseUrl, type);
+        if (resource === 'catalog') {
+          res.json({ metas: [blockedMeta] });
+          return;
+        }
+        if (resource === 'meta') {
+          res.json({ meta: blockedMeta });
+          return;
+        }
+        if (resource === 'stream') {
+          res.json({
+            streams: [
+              {
+                name: 'NUVIO',
+                title:
+                  account.status === 'suspended'
+                    ? 'Konto zablokowane przez administratora'
+                    : `Abonament wygasł (${formatDatePl(account.endDate)}) — odnów dostęp`,
+                externalUrl: `${baseUrl}/addon`,
+              },
+            ],
+          });
+          return;
+        }
+        if (resource === 'subtitles') {
+          res.json({ subtitles: [] });
+          return;
+        }
+        res.json({ addons: [] });
+        return;
+      }
+
+      const upstreamCheck = validateUpstreamManifestUrl(proxyRow.upstreamManifestUrl);
+      if (!upstreamCheck.valid || !upstreamCheck.upstreamBaseUrl) {
+        res.status(502).json({ error: 'Konfiguracja adresu źródłowego jest nieprawidłowa.' });
+        return;
+      }
+
+      const encodedParts = [encodeURIComponent(resource), encodeURIComponent(type), encodeURIComponent(itemId)];
+      if (extra !== null) {
+        encodedParts.push(encodeURIComponent(extra));
+      }
+      const targetUrl = `${upstreamCheck.upstreamBaseUrl}/${encodedParts.join('/')}.json`;
+
+      if (!targetUrl.startsWith(`${upstreamCheck.upstreamBaseUrl}/`)) {
+        res.status(400).json({ error: 'Nieprawidłowa ścieżka źródłowa.' });
+        return;
+      }
+
+      const upstream = await fetchUpstreamJson(targetUrl, 10_000);
+      if (!upstream.ok || upstream.data === undefined) {
+        res
+          .status(upstream.status || 502)
+          .json({ error: upstream.error || 'Błąd komunikacji z dodatkiem źródłowym.' });
+        return;
+      }
+      res.json(upstream.data);
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/p/:proxyId/:resource/:type/:id.json', resolveAddonToken, handleProxiedResource);
+  router.get('/:token/p/:proxyId/:resource/:type/:id/:extra.json', resolveAddonToken, handleProxiedResource);
+
+  // =========================================================
+  // Subscription-gated IPTV Addon for Nuvio TV / Stremio v3
+  // =========================================================
+  async function getEnabledIptvGroupsAndCount(): Promise<{ groups: string[]; totalChannels: number; epgUrl: string | null }> {
+    const groupRows = await db
+      .select({
+        groupTitle: iptvChannels.groupTitle,
+        cnt: sql<number>`count(*)::int`,
+      })
+      .from(iptvChannels)
+      .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+      .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+      .groupBy(iptvChannels.groupTitle)
+      .orderBy(asc(iptvChannels.groupTitle));
+
+    const epgRows = await db
+      .select({ epgUrl: iptvPlaylists.epgUrl })
+      .from(iptvPlaylists)
+      .where(eq(iptvPlaylists.isEnabled, true))
+      .orderBy(asc(iptvPlaylists.createdAt));
+
+    const groups = groupRows.map((r) => r.groupTitle).filter(Boolean);
+    const totalChannels = groupRows.reduce((acc, r) => acc + Number(r.cnt || 0), 0);
+    const epgUrl = epgRows.find((r) => Boolean(r.epgUrl))?.epgUrl ?? null;
+    return { groups, totalChannels, epgUrl };
+  }
+
+  router.get('/:token/iptv/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const [savedPublicUrl, summary] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        getEnabledIptvGroupsAndCount(),
+      ]);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(
+        buildIptvManifest(
+          req.addonAccount!,
+          baseUrl,
+          req.addonToken!.tokenPrefix,
+          summary.groups,
+          summary.totalChannels,
+        ),
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleIptvCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (req.params.type !== 'tv') {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        const blockedMeta = buildBlockedProxyMeta(account, 'Nuvio IPTV', baseUrl, 'tv');
+        res.json({ metas: [blockedMeta] });
+        return;
+      }
+
+      const catalogId = String(req.params.id || '');
+      const extra = parseStremioExtra(String(req.params.extra || ''));
+      const pageSize = 100;
+
+      let targetGroup = extra.genre;
+      if (catalogId.startsWith('niptv-g-')) {
+        const idx = Number.parseInt(catalogId.slice('niptv-g-'.length), 10);
+        const { groups } = await getEnabledIptvGroupsAndCount();
+        if (!Number.isFinite(idx) || idx < 0 || idx >= groups.length) {
+          res.json({ metas: [] });
+          return;
+        }
+        targetGroup = groups[idx]!;
+      } else if (catalogId !== 'niptv-all') {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const conditions = [eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)];
+      if (targetGroup) {
+        conditions.push(eq(iptvChannels.groupTitle, targetGroup));
+      }
+      if (extra.search) {
+        conditions.push(ilike(iptvChannels.name, `%${extra.search}%`));
+      }
+
+      const rows = await db
+        .select({
+          id: iptvChannels.id,
+          name: iptvChannels.name,
+          groupTitle: iptvChannels.groupTitle,
+          logoUrl: iptvChannels.logoUrl,
+          tvgId: iptvChannels.tvgId,
+        })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(and(...conditions))
+        .orderBy(asc(iptvPlaylists.createdAt), asc(iptvChannels.sortOrder), asc(iptvChannels.name))
+        .limit(pageSize)
+        .offset(extra.skip);
+
+      res.json({
+        metas: rows.map((ch) => buildIptvChannelMeta(ch, baseUrl, false)),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/iptv/catalog/:type/:id.json', resolveAddonToken, handleIptvCatalog);
+  router.get('/:token/iptv/catalog/:type/:id/:extra.json', resolveAddonToken, handleIptvCatalog);
+
+  router.get('/:token/iptv/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (req.params.type !== 'tv') {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ meta: buildBlockedProxyMeta(account, 'Nuvio IPTV', baseUrl, 'tv') });
+        return;
+      }
+
+      const rawId = String(req.params.id || '');
+      if (!rawId.startsWith('niptv:')) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      const channelId = rawId.slice('niptv:'.length);
+      const rows = await db
+        .select({
+          id: iptvChannels.id,
+          name: iptvChannels.name,
+          groupTitle: iptvChannels.groupTitle,
+          logoUrl: iptvChannels.logoUrl,
+          tvgId: iptvChannels.tvgId,
+        })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(
+          and(
+            eq(iptvChannels.id, channelId),
+            eq(iptvChannels.isEnabled, true),
+            eq(iptvPlaylists.isEnabled, true),
+          ),
+        )
+        .limit(1);
+
+      const channel = rows[0];
+      if (!channel) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      res.json({ meta: buildIptvChannelMeta(channel, baseUrl, true) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:token/iptv/stream/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (req.params.type !== 'tv') {
+        res.json({ streams: [] });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({
+          streams: [
+            {
+              name: 'NUVIO IPTV',
+              title:
+                account.status === 'suspended'
+                  ? 'Konto zablokowane przez administratora'
+                  : `Abonament wygasł (${formatDatePl(account.endDate)}) — odnów dostęp`,
+              externalUrl: `${baseUrl}/addon`,
+            },
+          ],
+        });
+        return;
+      }
+
+      const rawId = String(req.params.id || '');
+      if (!rawId.startsWith('niptv:')) {
+        res.json({ streams: [] });
+        return;
+      }
+      const channelId = rawId.slice('niptv:'.length);
+      const rows = await db
+        .select({
+          id: iptvChannels.id,
+          name: iptvChannels.name,
+          groupTitle: iptvChannels.groupTitle,
+          streamUrl: iptvChannels.streamUrl,
+        })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(
+          and(
+            eq(iptvChannels.id, channelId),
+            eq(iptvChannels.isEnabled, true),
+            eq(iptvPlaylists.isEnabled, true),
+          ),
+        )
+        .limit(1);
+
+      const channel = rows[0];
+      if (!channel) {
+        res.json({ streams: [] });
+        return;
+      }
+
+      const streamLabel = `${channel.name} · ${channel.groupTitle || 'Na żywo'}`;
+      res.json({
+        streams: [
+          {
+            name: 'NUVIO IPTV',
+            title: streamLabel,
+            description: streamLabel,
+            url: channel.streamUrl,
+            behaviorHints: {
+              notWebReady: true,
+              bingeGroup: `nuvio-iptv-${channel.id}`,
+            },
+          },
+        ],
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Subscription-gated M3U export for TiviMate / VLC / IPTV Smarters
+  router.get('/:token/iptv/playlist.m3u', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      res.setHeader('Cache-Control', 'no-store');
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).type('text/plain; charset=utf-8').send('#EXTM3U\n# Abonament wygasl lub konto jest zablokowane.\n');
+        return;
+      }
+
+      const [rows, summary] = await Promise.all([
+        db
+          .select({
+            name: iptvChannels.name,
+            groupTitle: iptvChannels.groupTitle,
+            logoUrl: iptvChannels.logoUrl,
+            tvgId: iptvChannels.tvgId,
+            streamUrl: iptvChannels.streamUrl,
+          })
+          .from(iptvChannels)
+          .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+          .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+          .orderBy(asc(iptvPlaylists.createdAt), asc(iptvChannels.sortOrder), asc(iptvChannels.name)),
+        getEnabledIptvGroupsAndCount(),
+      ]);
+
+      res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+      res.setHeader('Content-Disposition', 'inline; filename="nuvio-iptv.m3u"');
+      res.send(buildM3uExport(rows, summary.epgUrl));
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

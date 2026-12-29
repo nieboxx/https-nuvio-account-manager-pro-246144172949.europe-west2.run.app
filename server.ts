@@ -3,41 +3,55 @@ import fs from 'node:fs';
 import path from 'node:path';
 import dotenv from 'dotenv';
 import express from 'express';
-import type { Request, Response, NextFunction } from 'express';
+import type { NextFunction, Request, Response } from 'express';
+import { and, asc, desc, eq, gt, ilike, inArray, lte, ne, or, sql } from 'drizzle-orm';
+import { db } from './src/db/index.ts';
+import {
+  accounts,
+  addonTokens,
+  apiKeys,
+  appSettings,
+  auditLogs,
+  integrationSettings,
+  iptvChannels,
+  iptvPlaylists,
+  notifications,
+  proxiedAddons,
+  subscriptionHistory,
+} from './src/db/schema.ts';
+import type { ApiKeyRecord } from './src/db/schema.ts';
+import { requireAdmin, type AuthRequest } from './src/middleware/auth.ts';
 import { loadConfig } from './server/config.ts';
-import { initDatabase } from './server/db.ts';
-import type {
-  AccountRow,
-  AddonTokenRow,
-  AdminRow,
-  ApiKeyRow,
-  AuditLogRow,
-  IntegrationSettingsRow,
-  NotificationRow,
-  SessionRow,
-  SubscriptionHistoryRow,
-} from './server/db.ts';
+import {
+  sanitizeAccount,
+  sanitizeAuditLog,
+  sanitizeIptvChannel,
+  sanitizeIptvPlaylist,
+  sanitizeNotification,
+  sanitizeProxiedAddon,
+  sanitizeSubscriptionHistory,
+} from './server/db-mappers.ts';
 import { createNuvioAdapter } from './server/integrations/nuvioAdapter.ts';
 import {
   buildAccountManifest,
   buildAddonBaseUrl,
+  buildIptvManifest,
   buildStatusCardMeta,
   createAddonRouter,
+  fetchUpstreamJson,
   isPrivateOrAuthGatedBaseUrl,
   normalizePublicBaseUrl,
+  resolveSavedAddonPublicUrl,
+  validateUpstreamManifestUrl,
 } from './server/routes/addon.ts';
 import { createApiV1Router } from './server/routes/apiV1.ts';
 import {
-  SlidingWindowRateLimiter,
   generateAddonToken,
   generateApiKey,
-  generateSessionToken,
   hashPassword,
-  hashSessionToken,
   neutralizeCsvCell,
-  safeTextEquals,
   validateExternalHttpsUrl,
-  verifyPassword,
+  validateExternalMediaUrl,
 } from './server/security.ts';
 import {
   createAuditLog,
@@ -45,155 +59,61 @@ import {
   createSubscriptionHistory,
   processExpiredAccounts,
 } from './server/services/expirationService.ts';
+import { fetchM3uContent, parseM3uPlaylist, sanitizeLogoUrl } from './server/services/iptvParser.ts';
 import {
   changeAccountStatusSchema,
-  changePasswordSchema,
   computeDurationMs,
   createAccountSchema,
   createApiKeySchema,
+  createIptvChannelSchema,
+  createIptvPlaylistSchema,
+  createProxiedAddonSchema,
   durationToStoredDays,
   formatDurationPl,
   formatZodError,
-  loginSchema,
   renewAccountSchema,
-  setupAdminSchema,
   updateAccountSchema,
+  updateIptvChannelSchema,
+  updateIptvPlaylistSchema,
   updateNuvioIntegrationSchema,
+  updateProxiedAddonSchema,
 } from './server/validation.ts';
 
 dotenv.config();
 
-interface AuthContext {
-  adminId: string;
-  username: string;
-  role: 'admin';
-  authMode: 'env' | 'database';
-  tokenHash: string;
-}
-
-type AuthedRequest = Request & { auth?: AuthContext };
-
 const config = loadConfig();
-const db = initDatabase(config.databasePath);
 const nuvioAdapter = createNuvioAdapter(config, db);
-const loginLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
-const setupLimiter = new SlidingWindowRateLimiter(5, 15 * 60 * 1000);
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-function isEnvAdminConfigured(): boolean {
-  return config.adminPasswordEnv.length > 0;
+function getActor(req: AuthRequest): string {
+  return req.appUser?.email || req.user?.email || 'admin';
 }
 
-function getEnvAdminUsername(): string {
-  return config.adminUsernameEnv || 'admin';
-}
-
-function hasDatabaseAdmin(): boolean {
-  const row = db.prepare('SELECT COUNT(*) as total FROM admins').get() as { total: number } | undefined;
-  return Boolean(row && row.total > 0);
-}
-
-function purgeExpiredSessions(): void {
-  db.prepare('DELETE FROM sessions WHERE expires_at <= ?').run(new Date().toISOString());
-}
-
-function sanitizeAccount(row: AccountRow) {
-  const nowMs = Date.now();
-  const endMs = Date.parse(row.end_date);
-  const remainingMs = Number.isFinite(endMs) ? Math.max(0, endMs - nowMs) : 0;
-  const isExpiringSoon = row.status === 'active' && remainingMs > 0 && remainingMs <= 7 * DAY_MS;
-
-  return {
-    id: row.id,
-    login: row.login,
-    accountId: row.account_id,
-    hasPassword: Boolean(row.password_hash),
-    startDate: row.start_date,
-    endDate: row.end_date,
-    durationDays: row.duration_days,
-    status: row.status,
-    isExpiringSoon,
-    remainingMs,
-    notes: row.notes,
-    integrationStatus: row.integration_status,
-    lastIntegrationSync: row.last_integration_sync,
-    createdAt: row.created_at,
-    updatedAt: row.updated_at,
-  };
-}
-
-function sanitizeAuditLog(row: AuditLogRow) {
-  let details: Record<string, unknown> = {};
-  try {
-    details = JSON.parse(row.details_json) as Record<string, unknown>;
-  } catch {
-    details = {};
-  }
-  return {
-    id: row.id,
-    eventType: row.event_type,
-    actor: row.actor,
-    accountRefId: row.account_ref_id,
-    accountLogin: row.account_login,
-    summary: row.summary,
-    details,
-    createdAt: row.created_at,
-  };
-}
-
-function sanitizeSubscriptionHistory(row: SubscriptionHistoryRow) {
-  return {
-    id: row.id,
-    accountRefId: row.account_ref_id,
-    accountLogin: row.account_login,
-    accountCode: row.account_code,
-    action: row.action,
-    durationDays: row.duration_days,
-    previousEndDate: row.previous_end_date,
-    newEndDate: row.new_end_date,
-    performedBy: row.performed_by,
-    createdAt: row.created_at,
-  };
-}
-
-function sanitizeNotification(row: NotificationRow) {
-  return {
-    id: row.id,
-    type: row.type,
-    title: row.title,
-    message: row.message,
-    accountRefId: row.account_ref_id,
-    accountLogin: row.account_login,
-    isRead: row.is_read === 1,
-    createdAt: row.created_at,
-  };
-}
-
-function sanitizeApiKey(row: ApiKeyRow) {
+function sanitizeApiKey(row: ApiKeyRecord) {
   let scopes: string[] = [];
   try {
-    const parsed = JSON.parse(row.scopes_json);
+    const parsed = JSON.parse(row.scopesJson);
     if (Array.isArray(parsed)) scopes = parsed.filter((s): s is string => typeof s === 'string');
   } catch {
     scopes = [];
   }
-  const isExpired = Boolean(row.expires_at && Date.parse(row.expires_at) <= Date.now());
+  const isExpired = Boolean(row.expiresAt && Date.parse(row.expiresAt) <= Date.now());
   return {
     id: row.id,
     name: row.name,
-    prefix: row.key_prefix,
+    prefix: row.keyPrefix,
     scopes,
-    isActive: row.is_active === 1 && !row.revoked_at && !isExpired,
-    isRevoked: Boolean(row.revoked_at) || row.is_active !== 1,
+    isActive: row.isActive && !row.revokedAt && !isExpired,
+    isRevoked: Boolean(row.revokedAt) || !row.isActive,
     isExpired,
-    expiresAt: row.expires_at,
-    lastUsedAt: row.last_used_at,
-    lastUsedIp: row.last_used_ip,
-    requestCount: row.request_count,
-    createdBy: row.created_by,
-    createdAt: row.created_at,
-    revokedAt: row.revoked_at,
+    expiresAt: row.expiresAt,
+    lastUsedAt: row.lastUsedAt,
+    lastUsedIp: row.lastUsedIp,
+    requestCount: row.requestCount,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    revokedAt: row.revokedAt,
   };
 }
 
@@ -203,68 +123,6 @@ function getClientIp(req: Request): string {
     return fwd.split(',')[0]?.trim() || req.socket.remoteAddress || 'unknown';
   }
   return req.socket.remoteAddress || 'unknown';
-}
-
-function issueSession(req: Request, adminId: string, username: string): { token: string; expiresAt: string } {
-  purgeExpiredSessions();
-  const token = generateSessionToken();
-  const tokenHash = hashSessionToken(token);
-  const now = new Date();
-  const expiresAt = new Date(now.getTime() + config.sessionTtlHours * 60 * 60 * 1000).toISOString();
-  const userAgent = String(req.headers['user-agent'] || '').slice(0, 240);
-  const ipAddress = getClientIp(req).slice(0, 64);
-
-  db.prepare(`
-    INSERT INTO sessions (token_hash, admin_id, username, role, expires_at, created_at, user_agent, ip_address)
-    VALUES (?, ?, ?, 'admin', ?, ?, ?, ?)
-  `).run(tokenHash, adminId, username, expiresAt, now.toISOString(), userAgent, ipAddress);
-
-  return { token, expiresAt };
-}
-
-function requireAdmin(req: AuthedRequest, res: Response, next: NextFunction): void {
-  const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Wymagane uwierzytelnienie administratora.' });
-    return;
-  }
-
-  const rawToken = header.slice('Bearer '.length).trim();
-  if (!rawToken || rawToken.length < 20) {
-    res.status(401).json({ error: 'Nieprawidłowy token sesji.' });
-    return;
-  }
-
-  const tokenHash = hashSessionToken(rawToken);
-  const session = db
-    .prepare('SELECT * FROM sessions WHERE token_hash = ?')
-    .get(tokenHash) as unknown as SessionRow | undefined;
-
-  if (!session) {
-    res.status(401).json({ error: 'Sesja wygasła lub została zakończona.' });
-    return;
-  }
-
-  if (Date.parse(session.expires_at) <= Date.now()) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(tokenHash);
-    res.status(401).json({ error: 'Sesja wygasła. Zaloguj się ponownie.' });
-    return;
-  }
-
-  if (session.role !== 'admin') {
-    res.status(403).json({ error: 'Brak uprawnień administratora.' });
-    return;
-  }
-
-  const authMode: 'env' | 'database' = session.admin_id === 'env-admin' ? 'env' : 'database';
-  req.auth = {
-    adminId: session.admin_id,
-    username: session.username,
-    role: 'admin',
-    authMode,
-    tokenHash,
-  };
-  next();
 }
 
 function getStatusLabelPl(status: string): string {
@@ -281,92 +139,80 @@ function getIntegrationLabelPl(status: string): string {
   return 'Nie skonfigurowano';
 }
 
-function computeStats() {
+async function computeStats() {
   const nowIso = new Date().toISOString();
   const sevenDaysIso = new Date(Date.now() + 7 * DAY_MS).toISOString();
 
-  const row = db
-    .prepare(`
-      SELECT
-        COUNT(*) as total,
-        SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active,
-        SUM(CASE WHEN status = 'expired' THEN 1 ELSE 0 END) as expired,
-        SUM(CASE WHEN status = 'suspended' THEN 1 ELSE 0 END) as suspended,
-        SUM(CASE WHEN status = 'active' AND end_date > ? AND end_date <= ? THEN 1 ELSE 0 END) as expiringSoon,
-        SUM(CASE WHEN integration_status = 'pending_manual' THEN 1 ELSE 0 END) as pendingManualBlock
-      FROM accounts
-    `)
-    .get(nowIso, sevenDaysIso) as {
-      total: number;
-      active: number | null;
-      expired: number | null;
-      suspended: number | null;
-      expiringSoon: number | null;
-      pendingManualBlock: number | null;
-    };
+  const [agg] = await db
+    .select({
+      total: sql<number>`count(*)::int`,
+      active: sql<number>`count(*) filter (where ${accounts.status} = 'active')::int`,
+      expired: sql<number>`count(*) filter (where ${accounts.status} = 'expired')::int`,
+      suspended: sql<number>`count(*) filter (where ${accounts.status} = 'suspended')::int`,
+      expiringSoon: sql<number>`count(*) filter (where ${accounts.status} = 'active' and ${accounts.endDate} > ${nowIso} and ${accounts.endDate} <= ${sevenDaysIso})::int`,
+      pendingManualBlock: sql<number>`count(*) filter (where ${accounts.integrationStatus} = 'pending_manual')::int`,
+    })
+    .from(accounts);
 
-  const unreadRow = db
-    .prepare('SELECT COUNT(*) as total FROM notifications WHERE is_read = 0')
-    .get() as { total: number };
+  const [unread] = await db
+    .select({ total: sql<number>`count(*)::int` })
+    .from(notifications)
+    .where(eq(notifications.isRead, false));
 
   return {
-    totalAccounts: Number(row?.total || 0),
-    activeAccounts: Number(row?.active || 0),
-    expiredAccounts: Number(row?.expired || 0),
-    suspendedAccounts: Number(row?.suspended || 0),
-    expiringIn7Days: Number(row?.expiringSoon || 0),
-    pendingManualBlock: Number(row?.pendingManualBlock || 0),
-    unreadNotifications: Number(unreadRow?.total || 0),
+    totalAccounts: Number(agg?.total || 0),
+    activeAccounts: Number(agg?.active || 0),
+    expiredAccounts: Number(agg?.expired || 0),
+    suspendedAccounts: Number(agg?.suspended || 0),
+    expiringIn7Days: Number(agg?.expiringSoon || 0),
+    pendingManualBlock: Number(agg?.pendingManualBlock || 0),
+    unreadNotifications: Number(unread?.total || 0),
   };
 }
 
-function parseAccountListQuery(query: Request['query']) {
+async function parseAccountListQuery(query: Request['query']) {
   const search = typeof query.search === 'string' ? query.search.trim().slice(0, 100) : '';
   const status = typeof query.status === 'string' ? query.status.trim() : 'all';
   const sort = typeof query.sort === 'string' ? query.sort.trim() : 'end_date';
-  const dir = query.dir === 'desc' ? 'DESC' : 'ASC';
+  const isDesc = query.dir === 'desc';
 
-  const clauses: string[] = [];
-  const params: Array<string | number> = [];
-
+  const conditions = [];
   if (search) {
     const pattern = `%${search}%`;
-    clauses.push('(login LIKE ? OR account_id LIKE ? OR notes LIKE ?)');
-    params.push(pattern, pattern, pattern);
+    conditions.push(or(ilike(accounts.login, pattern), ilike(accounts.accountId, pattern), ilike(accounts.notes, pattern)));
   }
 
   const nowIso = new Date().toISOString();
   const sevenDaysIso = new Date(Date.now() + 7 * DAY_MS).toISOString();
 
   if (status === 'active') {
-    clauses.push("status = 'active'");
+    conditions.push(eq(accounts.status, 'active'));
   } else if (status === 'expired') {
-    clauses.push("status = 'expired'");
+    conditions.push(eq(accounts.status, 'expired'));
   } else if (status === 'suspended') {
-    clauses.push("status = 'suspended'");
+    conditions.push(eq(accounts.status, 'suspended'));
   } else if (status === 'expiring_soon') {
-    clauses.push("status = 'active' AND end_date > ? AND end_date <= ?");
-    params.push(nowIso, sevenDaysIso);
+    conditions.push(and(eq(accounts.status, 'active'), gt(accounts.endDate, nowIso), lte(accounts.endDate, sevenDaysIso)));
   } else if (status === 'pending_manual') {
-    clauses.push("integration_status = 'pending_manual'");
+    conditions.push(eq(accounts.integrationStatus, 'pending_manual'));
   }
 
-  const sortMap: Record<string, string> = {
-    end_date: 'end_date',
-    start_date: 'start_date',
-    login: 'login',
-    account_id: 'account_id',
-    status: 'status',
-    created_at: 'created_at',
-  };
-  const orderCol = sortMap[sort] || 'end_date';
-  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const sortMap = {
+    end_date: accounts.endDate,
+    start_date: accounts.startDate,
+    login: accounts.login,
+    account_id: accounts.accountId,
+    status: accounts.status,
+    created_at: accounts.createdAt,
+  } as const;
+  const sortColumn = sortMap[sort as keyof typeof sortMap] || accounts.endDate;
+  const orderExpr = isDesc ? desc(sortColumn) : asc(sortColumn);
 
-  const rows = db
-    .prepare(`SELECT * FROM accounts ${whereSql} ORDER BY ${orderCol} ${dir}`)
-    .all(...params) as unknown as AccountRow[];
-
-  return rows;
+  return db
+    .select()
+    .from(accounts)
+    .where(conditions.length > 0 ? and(...conditions) : undefined)
+    .orderBy(orderExpr);
 }
 
 const app = express();
@@ -383,7 +229,7 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PATCH, DELETE, OPTIONS');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     if (req.method === 'OPTIONS') {
       res.status(204).end();
       return;
@@ -399,320 +245,72 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
-// Public auth status (does not expose sensitive account data)
+// Public auth mode descriptor
 app.get('/api/auth/status', (_req, res) => {
-  const envManaged = isEnvAdminConfigured();
-  const dbAdminExists = hasDatabaseAdmin();
   res.json({
-    needsSetup: !envManaged && !dbAdminExists,
-    envManaged,
+    authMode: 'firebase',
+    needsSetup: false,
+    envManaged: false,
     serverTime: new Date().toISOString(),
   });
 });
 
-// One-time first-run admin setup
-app.post('/api/auth/setup', async (req, res, next) => {
-  try {
-    const ip = getClientIp(req);
-    const rate = setupLimiter.check(ip);
-    if (!rate.allowed) {
-      res.status(429).json({
-        error: `Zbyt wiele prób konfiguracji. Spróbuj ponownie za ${rate.retryAfterSec} sek.`,
-      });
-      return;
-    }
-
-    if (isEnvAdminConfigured()) {
-      res.status(409).json({
-        error: 'Konto administratora jest zarządzane przez zmienne środowiskowe (ADMIN_PASSWORD).',
-      });
-      return;
-    }
-
-    if (hasDatabaseAdmin()) {
-      setupLimiter.recordFailure(ip);
-      res.status(409).json({
-        error: 'Konto administratora zostało już skonfigurowane. Użyj formularza logowania.',
-      });
-      return;
-    }
-
-    const parsed = setupAdminSchema.safeParse(req.body);
-    if (!parsed.success) {
-      setupLimiter.recordFailure(ip);
-      res.status(400).json({ error: formatZodError(parsed.error) });
-      return;
-    }
-
-    const passwordHash = await hashPassword(parsed.data.password);
-    const nowIso = new Date().toISOString();
-    const adminId = crypto.randomUUID();
-
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      const current = db.prepare('SELECT COUNT(*) as total FROM admins').get() as { total: number };
-      if (current.total > 0) {
-        db.exec('ROLLBACK;');
-        res.status(409).json({ error: 'Administrator został już utworzony.' });
-        return;
-      }
-
-      db.prepare(`
-        INSERT INTO admins (id, username, password_hash, role, created_at, updated_at)
-        VALUES (?, ?, ?, 'admin', ?, ?)
-      `).run(adminId, parsed.data.username, passwordHash, nowIso, nowIso);
-
-      createAuditLog(db, {
-        eventType: 'ADMIN_INITIALIZED',
-        actor: parsed.data.username,
-        summary: `Utworzono pierwsze konto administratora (${parsed.data.username}).`,
-        details: { username: parsed.data.username },
-      });
-
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
-
-    setupLimiter.reset(ip);
-    const session = issueSession(req, adminId, parsed.data.username);
-
-    res.status(201).json({
-      token: session.token,
-      expiresAt: session.expiresAt,
-      admin: {
-        id: adminId,
-        username: parsed.data.username,
-        role: 'admin',
-        authMode: 'database',
-      },
-      serverTime: new Date().toISOString(),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// Admin login
-app.post('/api/auth/login', async (req, res, next) => {
-  try {
-    const ip = getClientIp(req);
-    const parsed = loginSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: formatZodError(parsed.error) });
-      return;
-    }
-
-    const rateKey = `${ip}:${parsed.data.username.toLowerCase()}`;
-    const rate = loginLimiter.check(rateKey);
-    if (!rate.allowed) {
-      res.status(429).json({
-        error: `Zbyt wiele nieudanych prób logowania. Spróbuj ponownie za ${rate.retryAfterSec} sek.`,
-      });
-      return;
-    }
-
-    if (isEnvAdminConfigured()) {
-      const expectedUser = getEnvAdminUsername();
-      const userOk = safeTextEquals(parsed.data.username.toLowerCase(), expectedUser.toLowerCase());
-      const passOk = safeTextEquals(parsed.data.password, config.adminPasswordEnv);
-      if (!userOk || !passOk) {
-        loginLimiter.recordFailure(rateKey);
-        res.status(401).json({ error: 'Nieprawidłowy login lub hasło administratora.' });
-        return;
-      }
-
-      loginLimiter.reset(rateKey);
-      const session = issueSession(req, 'env-admin', expectedUser);
-      createAuditLog(db, {
-        eventType: 'ADMIN_LOGIN',
-        actor: expectedUser,
-        summary: `Administrator ${expectedUser} zalogował się do panelu.`,
-        details: { authMode: 'env' },
-      });
-
-      res.json({
-        token: session.token,
-        expiresAt: session.expiresAt,
-        admin: {
-          id: 'env-admin',
-          username: expectedUser,
-          role: 'admin',
-          authMode: 'env',
-        },
-        serverTime: new Date().toISOString(),
-      });
-      return;
-    }
-
-    const admin = db
-      .prepare('SELECT * FROM admins WHERE username = ?')
-      .get(parsed.data.username) as unknown as AdminRow | undefined;
-
-    if (!admin) {
-      // Constant-ish delay to reduce user enumeration timing leak
-      await hashPassword(parsed.data.password);
-      loginLimiter.recordFailure(rateKey);
-      res.status(401).json({ error: 'Nieprawidłowy login lub hasło administratora.' });
-      return;
-    }
-
-    const valid = await verifyPassword(parsed.data.password, admin.password_hash);
-    if (!valid) {
-      loginLimiter.recordFailure(rateKey);
-      res.status(401).json({ error: 'Nieprawidłowy login lub hasło administratora.' });
-      return;
-    }
-
-    loginLimiter.reset(rateKey);
-    const session = issueSession(req, admin.id, admin.username);
-    createAuditLog(db, {
-      eventType: 'ADMIN_LOGIN',
-      actor: admin.username,
-      summary: `Administrator ${admin.username} zalogował się do panelu.`,
-      details: { authMode: 'database' },
-    });
-
-    res.json({
-      token: session.token,
-      expiresAt: session.expiresAt,
-      admin: {
-        id: admin.id,
-        username: admin.username,
-        role: 'admin',
-        authMode: 'database',
-      },
-      serverTime: new Date().toISOString(),
-    });
-  } catch (err) {
-    next(err);
-  }
-});
-
-// Logout
-app.post('/api/auth/logout', requireAdmin, (req: AuthedRequest, res) => {
-  if (req.auth) {
-    db.prepare('DELETE FROM sessions WHERE token_hash = ?').run(req.auth.tokenHash);
-    createAuditLog(db, {
-      eventType: 'ADMIN_LOGOUT',
-      actor: req.auth.username,
-      summary: `Administrator ${req.auth.username} wylogował się z panelu.`,
-    });
-  }
-  res.json({ ok: true });
-});
-
-// Current session
-app.get('/api/auth/me', requireAdmin, (req: AuthedRequest, res) => {
+// Current authenticated admin (verifies Firebase ID token and ensures admin role)
+app.get('/api/auth/me', requireAdmin, (req: AuthRequest, res) => {
+  const email = getActor(req);
   res.json({
     admin: {
-      id: req.auth!.adminId,
-      username: req.auth!.username,
-      role: req.auth!.role,
-      authMode: req.auth!.authMode,
+      id: String(req.appUser!.id),
+      username: email,
+      email,
+      role: 'admin' as const,
+      authMode: 'firebase' as const,
     },
     serverTime: new Date().toISOString(),
   });
 });
 
-// Change admin password (DB-stored admin only)
-app.post('/api/auth/change-password', requireAdmin, async (req: AuthedRequest, res, next) => {
-  try {
-    if (req.auth!.authMode === 'env') {
-      res.status(400).json({
-        error: 'Hasło jest zarządzane przez zmienną środowiskową ADMIN_PASSWORD i musi zostać zmienione w konfiguracji serwera.',
-      });
-      return;
-    }
-
-    const parsed = changePasswordSchema.safeParse(req.body);
-    if (!parsed.success) {
-      res.status(400).json({ error: formatZodError(parsed.error) });
-      return;
-    }
-
-    const admin = db
-      .prepare('SELECT * FROM admins WHERE id = ?')
-      .get(req.auth!.adminId) as unknown as AdminRow | undefined;
-
-    if (!admin) {
-      res.status(404).json({ error: 'Nie znaleziono konta administratora.' });
-      return;
-    }
-
-    const matches = await verifyPassword(parsed.data.currentPassword, admin.password_hash);
-    if (!matches) {
-      res.status(401).json({ error: 'Obecne hasło jest nieprawidłowe.' });
-      return;
-    }
-
-    const newHash = await hashPassword(parsed.data.newPassword);
-    db.prepare('UPDATE admins SET password_hash = ?, updated_at = ? WHERE id = ?').run(
-      newHash,
-      new Date().toISOString(),
-      admin.id
-    );
-
-    // Revoke other active sessions for security
-    db.prepare('DELETE FROM sessions WHERE admin_id = ? AND token_hash != ?').run(
-      admin.id,
-      req.auth!.tokenHash
-    );
-
-    createAuditLog(db, {
-      eventType: 'ADMIN_PASSWORD_CHANGED',
-      actor: admin.username,
-      summary: 'Zmieniono hasło administratora i unieważniono pozostałe sesje.',
-    });
-
-    res.json({ ok: true, message: 'Hasło zostało zaktualizowane.' });
-  } catch (err) {
-    next(err);
-  }
-});
-
 // Dashboard overview
-app.get('/api/dashboard', requireAdmin, async (_req: AuthedRequest, res, next) => {
+app.get('/api/dashboard', requireAdmin, async (_req: AuthRequest, res, next) => {
   try {
     const expirationResult = await processExpiredAccounts(db, nuvioAdapter, 'system');
-    const stats = computeStats();
+    const stats = await computeStats();
     const nowIso = new Date().toISOString();
     const sevenDaysIso = new Date(Date.now() + 7 * DAY_MS).toISOString();
 
-    const expiringRows = db
-      .prepare(`
-        SELECT * FROM accounts
-        WHERE status = 'active' AND end_date > ? AND end_date <= ?
-        ORDER BY end_date ASC
-        LIMIT 8
-      `)
-      .all(nowIso, sevenDaysIso) as unknown as AccountRow[];
-
-    const activeCountdownRows = db
-      .prepare(`
-        SELECT * FROM accounts
-        WHERE status = 'active' AND end_date > ?
-        ORDER BY end_date ASC
-        LIMIT 5
-      `)
-      .all(nowIso) as unknown as AccountRow[];
-
-    const recentAuditRows = db
-      .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT 8')
-      .all() as unknown as AuditLogRow[];
-
-    const recentHistoryRows = db
-      .prepare('SELECT * FROM subscription_history ORDER BY created_at DESC LIMIT 8')
-      .all() as unknown as SubscriptionHistoryRow[];
+    const [expiringRows, activeCountdownRows, latestExpiredRows, recentAuditRows, recentHistoryRows, integrationInfo] =
+      await Promise.all([
+        db
+          .select()
+          .from(accounts)
+          .where(and(eq(accounts.status, 'active'), gt(accounts.endDate, nowIso), lte(accounts.endDate, sevenDaysIso)))
+          .orderBy(asc(accounts.endDate))
+          .limit(8),
+        db
+          .select()
+          .from(accounts)
+          .where(and(eq(accounts.status, 'active'), gt(accounts.endDate, nowIso)))
+          .orderBy(asc(accounts.endDate))
+          .limit(5),
+        db
+          .select()
+          .from(accounts)
+          .where(eq(accounts.status, 'expired'))
+          .orderBy(desc(accounts.endDate))
+          .limit(1),
+        db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(8),
+        db.select().from(subscriptionHistory).orderBy(desc(subscriptionHistory.createdAt)).limit(8),
+        nuvioAdapter.getInfo(),
+      ]);
 
     res.json({
       stats,
       expiringAccounts: expiringRows.map(sanitizeAccount),
       activeCountdowns: activeCountdownRows.map(sanitizeAccount),
+      latestExpiredAccount: latestExpiredRows[0] ? sanitizeAccount(latestExpiredRows[0]) : null,
       recentLogs: recentAuditRows.map(sanitizeAuditLog),
       recentSubscriptions: recentHistoryRows.map(sanitizeSubscriptionHistory),
-      integration: nuvioAdapter.getInfo(),
+      integration: integrationInfo,
       newlyExpiredCount: expirationResult.expiredCount,
       serverTime: new Date().toISOString(),
     });
@@ -722,13 +320,13 @@ app.get('/api/dashboard', requireAdmin, async (_req: AuthedRequest, res, next) =
 });
 
 // List accounts
-app.get('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.get('/api/accounts', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     await processExpiredAccounts(db, nuvioAdapter, 'system');
-    const rows = parseAccountListQuery(req.query);
+    const [rows, stats] = await Promise.all([parseAccountListQuery(req.query), computeStats()]);
     res.json({
       accounts: rows.map(sanitizeAccount),
-      stats: computeStats(),
+      stats,
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -737,10 +335,10 @@ app.get('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) => 
 });
 
 // Export CSV (authenticated, formula-injection safe, UTF-8 BOM for Polish Excel)
-app.get('/api/accounts/export.csv', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.get('/api/accounts/export.csv', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     await processExpiredAccounts(db, nuvioAdapter, 'system');
-    const rows = parseAccountListQuery(req.query);
+    const rows = await parseAccountListQuery(req.query);
 
     const headers = [
       'Login',
@@ -759,27 +357,27 @@ app.get('/api/accounts/export.csv', requireAdmin, async (req: AuthedRequest, res
     const csvLines = [
       headers.map(neutralizeCsvCell).join(';'),
       ...rows.map((row) => {
-        const remainingDays = Math.max(0, Math.ceil((Date.parse(row.end_date) - nowMs) / DAY_MS));
+        const remainingDays = Math.max(0, Math.ceil((Date.parse(row.endDate) - nowMs) / DAY_MS));
         return [
           row.login,
-          row.account_id,
+          row.accountId,
           getStatusLabelPl(row.status),
-          row.start_date,
-          row.end_date,
-          row.duration_days,
+          row.startDate,
+          row.endDate,
+          row.durationDays,
           row.status === 'active' ? remainingDays : 0,
-          getIntegrationLabelPl(row.integration_status),
+          getIntegrationLabelPl(row.integrationStatus),
           row.notes,
-          row.created_at,
+          row.createdAt,
         ]
           .map(neutralizeCsvCell)
           .join(';');
       }),
     ];
 
-    createAuditLog(db, {
+    await createAuditLog(db, {
       eventType: 'CSV_EXPORT',
-      actor: req.auth!.username,
+      actor: getActor(req),
       summary: `Wyeksportowano listę kont do pliku CSV (${rows.length} rekordów).`,
       details: { exportedCount: rows.length },
     });
@@ -795,12 +393,12 @@ app.get('/api/accounts/export.csv', requireAdmin, async (req: AuthedRequest, res
 });
 
 // Trigger expiration check manually or from live countdown hit zero
-app.post('/api/accounts/check-expirations', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/accounts/check-expirations', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    const result = await processExpiredAccounts(db, nuvioAdapter, req.auth!.username);
+    const result = await processExpiredAccounts(db, nuvioAdapter, getActor(req));
     res.json({
       ...result,
-      stats: computeStats(),
+      stats: await computeStats(),
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -809,25 +407,32 @@ app.post('/api/accounts/check-expirations', requireAdmin, async (req: AuthedRequ
 });
 
 // Single account details
-app.get('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.get('/api/accounts/:id', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     await processExpiredAccounts(db, nuvioAdapter, 'system');
-    const row = db
-      .prepare('SELECT * FROM accounts WHERE id = ?')
-      .get(req.params.id) as unknown as AccountRow | undefined;
+    const accountId = String(req.params.id || '');
+    const rows = await db.select().from(accounts).where(eq(accounts.id, accountId)).limit(1);
+    const row = rows[0];
 
     if (!row) {
       res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
       return;
     }
 
-    const historyRows = db
-      .prepare('SELECT * FROM subscription_history WHERE account_ref_id = ? ORDER BY created_at DESC LIMIT 50')
-      .all(row.id) as unknown as SubscriptionHistoryRow[];
-
-    const logRows = db
-      .prepare('SELECT * FROM audit_logs WHERE account_ref_id = ? ORDER BY created_at DESC LIMIT 50')
-      .all(row.id) as unknown as AuditLogRow[];
+    const [historyRows, logRows] = await Promise.all([
+      db
+        .select()
+        .from(subscriptionHistory)
+        .where(eq(subscriptionHistory.accountRefId, row.id))
+        .orderBy(desc(subscriptionHistory.createdAt))
+        .limit(50),
+      db
+        .select()
+        .from(auditLogs)
+        .where(eq(auditLogs.accountRefId, row.id))
+        .orderBy(desc(auditLogs.createdAt))
+        .limit(50),
+    ]);
 
     res.json({
       account: sanitizeAccount(row),
@@ -841,7 +446,7 @@ app.get('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, next)
 });
 
 // Create new account
-app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/accounts', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     const parsed = createAccountSchema.safeParse(req.body);
     if (!parsed.success) {
@@ -849,9 +454,12 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
       return;
     }
 
-    const existing = db
-      .prepare('SELECT login, account_id FROM accounts WHERE login = ? OR account_id = ?')
-      .get(parsed.data.login, parsed.data.accountId) as { login: string; account_id: string } | undefined;
+    const existingRows = await db
+      .select({ login: accounts.login, accountId: accounts.accountId })
+      .from(accounts)
+      .where(or(eq(accounts.login, parsed.data.login), eq(accounts.accountId, parsed.data.accountId)))
+      .limit(1);
+    const existing = existingRows[0];
 
     if (existing) {
       const conflictField =
@@ -871,6 +479,7 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
     const status = endDateObj.getTime() <= now.getTime() ? 'expired' : 'active';
     const id = crypto.randomUUID();
     const passwordHash = parsed.data.password ? await hashPassword(parsed.data.password) : null;
+    const actor = getActor(req);
 
     const adapterResult = await nuvioAdapter.syncAccount({
       accountId: parsed.data.accountId,
@@ -882,30 +491,27 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
     const timestamp = now.toISOString();
     const syncTime = adapterResult.executed ? timestamp : null;
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      db.prepare(`
-        INSERT INTO accounts (
-          id, login, account_id, password_hash, start_date, end_date, duration_days,
-          status, notes, integration_status, last_integration_sync, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        id,
-        parsed.data.login,
-        parsed.data.accountId,
-        passwordHash,
-        startDateObj.toISOString(),
-        endDateObj.toISOString(),
-        storedDurationDays,
-        status,
-        parsed.data.notes || '',
-        adapterResult.integrationStatus,
-        syncTime,
-        timestamp,
-        timestamp
-      );
+    const created = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(accounts)
+        .values({
+          id,
+          login: parsed.data.login,
+          accountId: parsed.data.accountId,
+          passwordHash,
+          startDate: startDateObj.toISOString(),
+          endDate: endDateObj.toISOString(),
+          durationDays: storedDurationDays,
+          status,
+          notes: parsed.data.notes || '',
+          integrationStatus: adapterResult.integrationStatus,
+          lastIntegrationSync: syncTime,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        })
+        .returning();
 
-      createSubscriptionHistory(db, {
+      await createSubscriptionHistory(tx, {
         accountRefId: id,
         accountLogin: parsed.data.login,
         accountCode: parsed.data.accountId,
@@ -913,12 +519,12 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
         durationDays: parsed.data.durationDays,
         previousEndDate: null,
         newEndDate: endDateObj.toISOString(),
-        performedBy: req.auth!.username,
+        performedBy: actor,
       });
 
-      createAuditLog(db, {
+      await createAuditLog(tx, {
         eventType: 'ACCOUNT_CREATED',
-        actor: req.auth!.username,
+        actor,
         accountRefId: id,
         accountLogin: parsed.data.login,
         summary: `Dodano konto ${parsed.data.login} (${parsed.data.accountId}) na ${durationLabel}.`,
@@ -934,7 +540,7 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
       });
 
       if (status === 'expired') {
-        createNotification(db, {
+        await createNotification(tx, {
           type: 'expired',
           title: `Konto utworzone jako wygasłe: ${parsed.data.login}`,
           message: `Wybrany okres abonamentu już minął. Konto ${parsed.data.login} ma status wygasłe.`,
@@ -943,17 +549,13 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
         });
       }
 
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+      return inserted!;
+    });
 
-    const created = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow;
     res.status(201).json({
       account: sanitizeAccount(created),
       integrationMessage: adapterResult.message,
-      stats: computeStats(),
+      stats: await computeStats(),
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -962,11 +564,11 @@ app.post('/api/accounts', requireAdmin, async (req: AuthedRequest, res, next) =>
 });
 
 // Update account
-app.patch('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.patch('/api/accounts/:id', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    const existing = db
-      .prepare('SELECT * FROM accounts WHERE id = ?')
-      .get(req.params.id) as unknown as AccountRow | undefined;
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(accounts).where(eq(accounts.id, targetId)).limit(1);
+    const existing = existingRows[0];
 
     if (!existing) {
       res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
@@ -980,19 +582,21 @@ app.patch('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, nex
     }
 
     const nextLogin = parsed.data.login ?? existing.login;
-    const nextAccountId = parsed.data.accountId ?? existing.account_id;
+    const nextAccountId = parsed.data.accountId ?? existing.accountId;
 
-    const duplicate = db
-      .prepare('SELECT id, login, account_id FROM accounts WHERE (login = ? OR account_id = ?) AND id != ?')
-      .get(nextLogin, nextAccountId, existing.id) as { id: string; login: string; account_id: string } | undefined;
+    const duplicates = await db
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(and(or(eq(accounts.login, nextLogin), eq(accounts.accountId, nextAccountId)), ne(accounts.id, existing.id)))
+      .limit(1);
 
-    if (duplicate) {
+    if (duplicates.length > 0) {
       res.status(409).json({ error: 'Inne konto używa już tego loginu lub identyfikatora.' });
       return;
     }
 
-    const nextStart = parsed.data.startDate ? new Date(parsed.data.startDate).toISOString() : existing.start_date;
-    const nextEnd = parsed.data.endDate ? new Date(parsed.data.endDate).toISOString() : existing.end_date;
+    const nextStart = parsed.data.startDate ? new Date(parsed.data.startDate).toISOString() : existing.startDate;
+    const nextEnd = parsed.data.endDate ? new Date(parsed.data.endDate).toISOString() : existing.endDate;
 
     if (Date.parse(nextEnd) <= Date.parse(nextStart)) {
       res.status(400).json({ error: 'Data zakończenia musi być późniejsza niż data rozpoczęcia.' });
@@ -1001,12 +605,12 @@ app.patch('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, nex
 
     const nextDurationDays = Math.max(
       1,
-      Math.min(3650, Math.round((Date.parse(nextEnd) - Date.parse(nextStart)) / DAY_MS))
+      Math.min(3650, Math.round((Date.parse(nextEnd) - Date.parse(nextStart)) / DAY_MS)),
     );
     const nextNotes = parsed.data.notes !== undefined ? parsed.data.notes : existing.notes;
     const nextPasswordHash = parsed.data.newPassword
       ? await hashPassword(parsed.data.newPassword)
-      : existing.password_hash;
+      : existing.passwordHash;
 
     let nextStatus = existing.status;
     if (existing.status === 'expired' && Date.parse(nextEnd) > Date.now()) {
@@ -1016,52 +620,50 @@ app.patch('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, nex
     }
 
     const timestamp = new Date().toISOString();
+    const actor = getActor(req);
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      db.prepare(`
-        UPDATE accounts
-        SET login = ?, account_id = ?, password_hash = ?, start_date = ?, end_date = ?,
-            duration_days = ?, status = ?, notes = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        nextLogin,
-        nextAccountId,
-        nextPasswordHash,
-        nextStart,
-        nextEnd,
-        nextDurationDays,
-        nextStatus,
-        nextNotes,
-        timestamp,
-        existing.id
-      );
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(accounts)
+        .set({
+          login: nextLogin,
+          accountId: nextAccountId,
+          passwordHash: nextPasswordHash,
+          startDate: nextStart,
+          endDate: nextEnd,
+          durationDays: nextDurationDays,
+          status: nextStatus,
+          notes: nextNotes,
+          updatedAt: timestamp,
+        })
+        .where(eq(accounts.id, existing.id))
+        .returning();
 
-      if (nextEnd !== existing.end_date) {
-        createSubscriptionHistory(db, {
+      if (nextEnd !== existing.endDate) {
+        await createSubscriptionHistory(tx, {
           accountRefId: existing.id,
           accountLogin: nextLogin,
           accountCode: nextAccountId,
           action: 'Zmieniono daty abonamentu',
           durationDays: nextDurationDays,
-          previousEndDate: existing.end_date,
+          previousEndDate: existing.endDate,
           newEndDate: nextEnd,
-          performedBy: req.auth!.username,
+          performedBy: actor,
         });
       }
 
       const changedFields: string[] = [];
       if (nextLogin !== existing.login) changedFields.push('login');
-      if (nextAccountId !== existing.account_id) changedFields.push('identyfikator');
+      if (nextAccountId !== existing.accountId) changedFields.push('identyfikator');
       if (parsed.data.newPassword) changedFields.push('hasło');
-      if (nextStart !== existing.start_date) changedFields.push('data startu');
-      if (nextEnd !== existing.end_date) changedFields.push('data zakończenia');
+      if (nextStart !== existing.startDate) changedFields.push('data startu');
+      if (nextEnd !== existing.endDate) changedFields.push('data zakończenia');
       if (nextNotes !== existing.notes) changedFields.push('notatki');
       if (nextStatus !== existing.status) changedFields.push('status');
 
-      createAuditLog(db, {
+      await createAuditLog(tx, {
         eventType: 'ACCOUNT_UPDATED',
-        actor: req.auth!.username,
+        actor,
         accountRefId: existing.id,
         accountLogin: nextLogin,
         summary: `Zaktualizowano konto ${nextLogin}${changedFields.length ? ` (${changedFields.join(', ')})` : ''}.`,
@@ -1072,16 +674,12 @@ app.patch('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, nex
         },
       });
 
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+      return row!;
+    });
 
-    const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(existing.id) as unknown as AccountRow;
     res.json({
       account: sanitizeAccount(updated),
-      stats: computeStats(),
+      stats: await computeStats(),
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -1090,11 +688,11 @@ app.patch('/api/accounts/:id', requireAdmin, async (req: AuthedRequest, res, nex
 });
 
 // Renew subscription
-app.post('/api/accounts/:id/renew', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/accounts/:id/renew', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    const existing = db
-      .prepare('SELECT * FROM accounts WHERE id = ?')
-      .get(req.params.id) as unknown as AccountRow | undefined;
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(accounts).where(eq(accounts.id, targetId)).limit(1);
+    const existing = existingRows[0];
 
     if (!existing) {
       res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
@@ -1108,65 +706,59 @@ app.post('/api/accounts/:id/renew', requireAdmin, async (req: AuthedRequest, res
     }
 
     const nowMs = Date.now();
-    const currentEndMs = Date.parse(existing.end_date);
+    const currentEndMs = Date.parse(existing.endDate);
     const baseMs =
       parsed.data.mode === 'extend' && Number.isFinite(currentEndMs) && currentEndMs > nowMs
         ? currentEndMs
         : nowMs;
 
-    const newStartIso = parsed.data.mode === 'from_now' ? new Date(nowMs).toISOString() : existing.start_date;
+    const newStartIso = parsed.data.mode === 'from_now' ? new Date(nowMs).toISOString() : existing.startDate;
     const durationMs = computeDurationMs(parsed.data);
     const storedDurationDays = durationToStoredDays(durationMs);
     const durationLabel = formatDurationPl(parsed.data);
     const newEndIso = new Date(baseMs + durationMs).toISOString();
 
     const adapterResult = await nuvioAdapter.unblockAccount({
-      accountId: existing.account_id,
+      accountId: existing.accountId,
       login: existing.login,
       reason: 'subscription_renewed',
     });
 
     const timestamp = new Date(nowMs).toISOString();
+    const actor = getActor(req);
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      db.prepare(`
-        UPDATE accounts
-        SET start_date = ?,
-            end_date = ?,
-            duration_days = ?,
-            status = 'active',
-            integration_status = ?,
-            last_integration_sync = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(
-        newStartIso,
-        newEndIso,
-        storedDurationDays,
-        adapterResult.integrationStatus,
-        adapterResult.executed ? timestamp : existing.last_integration_sync,
-        timestamp,
-        existing.id
-      );
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(accounts)
+        .set({
+          startDate: newStartIso,
+          endDate: newEndIso,
+          durationDays: storedDurationDays,
+          status: 'active',
+          integrationStatus: adapterResult.integrationStatus,
+          lastIntegrationSync: adapterResult.executed ? timestamp : existing.lastIntegrationSync,
+          updatedAt: timestamp,
+        })
+        .where(eq(accounts.id, existing.id))
+        .returning();
 
-      createSubscriptionHistory(db, {
+      await createSubscriptionHistory(tx, {
         accountRefId: existing.id,
         accountLogin: existing.login,
-        accountCode: existing.account_id,
+        accountCode: existing.accountId,
         action:
           parsed.data.mode === 'extend'
             ? `Przedłużono (+${durationLabel})`
             : `Odnowiono od dziś (${durationLabel})`,
         durationDays: parsed.data.durationDays,
-        previousEndDate: existing.end_date,
+        previousEndDate: existing.endDate,
         newEndDate: newEndIso,
-        performedBy: req.auth!.username,
+        performedBy: actor,
       });
 
-      createAuditLog(db, {
+      await createAuditLog(tx, {
         eventType: 'SUBSCRIPTION_RENEWED',
-        actor: req.auth!.username,
+        actor,
         accountRefId: existing.id,
         accountLogin: existing.login,
         summary: `Odnowiono abonament konta ${existing.login} o ${durationLabel}.`,
@@ -1175,13 +767,13 @@ app.post('/api/accounts/:id/renew', requireAdmin, async (req: AuthedRequest, res
           durationDays: parsed.data.durationDays,
           durationHours: parsed.data.durationHours,
           durationMinutes: parsed.data.durationMinutes,
-          previousEndDate: existing.end_date,
+          previousEndDate: existing.endDate,
           newEndDate: newEndIso,
           integrationMessage: adapterResult.message,
         },
       });
 
-      createNotification(db, {
+      await createNotification(tx, {
         type: 'info',
         title: `Odnowiono abonament: ${existing.login}`,
         message: `Abonament konta ${existing.login} został ustawiony do ${new Date(newEndIso).toLocaleString('pl-PL')}.`,
@@ -1189,17 +781,13 @@ app.post('/api/accounts/:id/renew', requireAdmin, async (req: AuthedRequest, res
         accountLogin: existing.login,
       });
 
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+      return row!;
+    });
 
-    const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(existing.id) as unknown as AccountRow;
     res.json({
       account: sanitizeAccount(updated),
       integrationMessage: adapterResult.message,
-      stats: computeStats(),
+      stats: await computeStats(),
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -1208,11 +796,11 @@ app.post('/api/accounts/:id/renew', requireAdmin, async (req: AuthedRequest, res
 });
 
 // Change account status manually (active / suspended / expired)
-app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    const existing = db
-      .prepare('SELECT * FROM accounts WHERE id = ?')
-      .get(req.params.id) as unknown as AccountRow | undefined;
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(accounts).where(eq(accounts.id, targetId)).limit(1);
+    const existing = existingRows[0];
 
     if (!existing) {
       res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
@@ -1225,7 +813,7 @@ app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthedRequest, re
       return;
     }
 
-    if (parsed.data.status === 'active' && Date.parse(existing.end_date) <= Date.now()) {
+    if (parsed.data.status === 'active' && Date.parse(existing.endDate) <= Date.now()) {
       res.status(400).json({
         error: 'Nie można aktywować konta z wygasłą datą abonamentu. Najpierw przedłuż abonament.',
       });
@@ -1235,38 +823,34 @@ app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthedRequest, re
     const adapterResult =
       parsed.data.status === 'active'
         ? await nuvioAdapter.unblockAccount({
-            accountId: existing.account_id,
+            accountId: existing.accountId,
             login: existing.login,
             reason: parsed.data.reason || 'manual_activation',
           })
         : await nuvioAdapter.blockAccount({
-            accountId: existing.account_id,
+            accountId: existing.accountId,
             login: existing.login,
             reason: parsed.data.reason || `manual_${parsed.data.status}`,
           });
 
     const timestamp = new Date().toISOString();
+    const actor = getActor(req);
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      db.prepare(`
-        UPDATE accounts
-        SET status = ?,
-            integration_status = ?,
-            last_integration_sync = ?,
-            updated_at = ?
-        WHERE id = ?
-      `).run(
-        parsed.data.status,
-        adapterResult.integrationStatus,
-        adapterResult.executed ? timestamp : existing.last_integration_sync,
-        timestamp,
-        existing.id
-      );
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(accounts)
+        .set({
+          status: parsed.data.status,
+          integrationStatus: adapterResult.integrationStatus,
+          lastIntegrationSync: adapterResult.executed ? timestamp : existing.lastIntegrationSync,
+          updatedAt: timestamp,
+        })
+        .where(eq(accounts.id, existing.id))
+        .returning();
 
-      createAuditLog(db, {
+      await createAuditLog(tx, {
         eventType: 'STATUS_CHANGED',
-        actor: req.auth!.username,
+        actor,
         accountRefId: existing.id,
         accountLogin: existing.login,
         summary: `Zmieniono status konta ${existing.login}: ${getStatusLabelPl(existing.status)} → ${getStatusLabelPl(parsed.data.status)}.`,
@@ -1278,7 +862,7 @@ app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthedRequest, re
         },
       });
 
-      createNotification(db, {
+      await createNotification(tx, {
         type: parsed.data.status === 'active' ? 'info' : 'warning',
         title: `Zmiana statusu: ${existing.login}`,
         message: `Status konta zmieniono na ${getStatusLabelPl(parsed.data.status)}. ${adapterResult.message}`,
@@ -1286,17 +870,13 @@ app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthedRequest, re
         accountLogin: existing.login,
       });
 
-      db.exec('COMMIT;');
-    } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
-    }
+      return row!;
+    });
 
-    const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(existing.id) as unknown as AccountRow;
     res.json({
       account: sanitizeAccount(updated),
       integrationMessage: adapterResult.message,
-      stats: computeStats(),
+      stats: await computeStats(),
       serverTime: new Date().toISOString(),
     });
   } catch (err) {
@@ -1304,255 +884,391 @@ app.post('/api/accounts/:id/status', requireAdmin, async (req: AuthedRequest, re
   }
 });
 
-// Delete account
-app.delete('/api/accounts/:id', requireAdmin, (req: AuthedRequest, res) => {
-  const existing = db
-    .prepare('SELECT * FROM accounts WHERE id = ?')
-    .get(req.params.id) as unknown as AccountRow | undefined;
-
-  if (!existing) {
-    res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
-    return;
-  }
-
-  db.exec('BEGIN IMMEDIATE;');
+// Manually rotate account password and revoke active remote sessions
+app.post('/api/accounts/:id/rotate-password', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    createSubscriptionHistory(db, {
-      accountRefId: existing.id,
-      accountLogin: existing.login,
-      accountCode: existing.account_id,
-      action: 'Usunięto konto',
-      durationDays: existing.duration_days,
-      previousEndDate: existing.end_date,
-      newEndDate: null,
-      performedBy: req.auth!.username,
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(accounts).where(eq(accounts.id, targetId)).limit(1);
+    const existing = existingRows[0];
+
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+
+    const newPassword = crypto.randomBytes(18).toString('base64url');
+    const passwordHash = await hashPassword(newPassword);
+
+    const adapterResult = await nuvioAdapter.rotatePasswordAndLogout({
+      accountId: existing.accountId,
+      login: existing.login,
+      newPassword,
+      reason: 'admin_manual_rotate',
+      alsoBlock: existing.status !== 'active',
     });
 
-    createAuditLog(db, {
-      eventType: 'ACCOUNT_DELETED',
-      actor: req.auth!.username,
-      accountRefId: null,
-      accountLogin: existing.login,
-      summary: `Usunięto konto ${existing.login} (${existing.account_id}).`,
-      details: {
-        accountId: existing.account_id,
-        previousStatus: existing.status,
-        endDate: existing.end_date,
-      },
+    const timestamp = new Date().toISOString();
+    const actor = getActor(req);
+
+    const updated = await db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(accounts)
+        .set({
+          passwordHash,
+          integrationStatus: adapterResult.integrationStatus,
+          lastIntegrationSync: adapterResult.executed ? timestamp : existing.lastIntegrationSync,
+          updatedAt: timestamp,
+        })
+        .where(eq(accounts.id, existing.id))
+        .returning();
+
+      await createAuditLog(tx, {
+        eventType: 'PASSWORD_ROTATED_MANUAL',
+        actor,
+        accountRefId: existing.id,
+        accountLogin: existing.login,
+        summary: adapterResult.executed
+          ? `Administrator zmienił hasło i wylogował sesje konta ${existing.login}.`
+          : `Administrator zrotował lokalny skrót hasła konta ${existing.login}. ${adapterResult.message}`,
+        details: {
+          accountId: existing.accountId,
+          remoteExecuted: adapterResult.executed,
+          integrationStatus: adapterResult.integrationStatus,
+          alsoBlocked: existing.status !== 'active',
+        },
+      });
+
+      await createNotification(tx, {
+        type: 'info',
+        title: `Rotacja hasła: ${existing.login}`,
+        message: adapterResult.executed
+          ? `Wygenerowano nowe hasło i unieważniono aktywne sesje konta ${existing.login}.`
+          : `Zrotowano lokalne hasło konta ${existing.login}. ${adapterResult.message}`,
+        accountRefId: existing.id,
+        accountLogin: existing.login,
+      });
+
+      return row!;
     });
 
-    db.prepare('DELETE FROM accounts WHERE id = ?').run(existing.id);
-    db.exec('COMMIT;');
+    res.json({
+      newPassword,
+      account: sanitizeAccount(updated),
+      integrationMessage: adapterResult.message,
+      remoteExecuted: adapterResult.executed,
+      serverTime: timestamp,
+    });
   } catch (err) {
-    db.exec('ROLLBACK;');
-    throw err;
+    next(err);
   }
+});
 
-  res.json({
-    ok: true,
-    stats: computeStats(),
-    serverTime: new Date().toISOString(),
-  });
+// Delete account
+app.delete('/api/accounts/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(accounts).where(eq(accounts.id, targetId)).limit(1);
+    const existing = existingRows[0];
+
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+
+    const actor = getActor(req);
+
+    await db.transaction(async (tx) => {
+      await createSubscriptionHistory(tx, {
+        accountRefId: existing.id,
+        accountLogin: existing.login,
+        accountCode: existing.accountId,
+        action: 'Usunięto konto',
+        durationDays: existing.durationDays,
+        previousEndDate: existing.endDate,
+        newEndDate: null,
+        performedBy: actor,
+      });
+
+      await createAuditLog(tx, {
+        eventType: 'ACCOUNT_DELETED',
+        actor,
+        accountRefId: null,
+        accountLogin: existing.login,
+        summary: `Usunięto konto ${existing.login} (${existing.accountId}).`,
+        details: {
+          accountId: existing.accountId,
+          previousStatus: existing.status,
+          endDate: existing.endDate,
+        },
+      });
+
+      await tx.delete(accounts).where(eq(accounts.id, existing.id));
+    });
+
+    res.json({
+      ok: true,
+      stats: await computeStats(),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // History (subscription changes + audit logs)
-app.get('/api/history', requireAdmin, (req: AuthedRequest, res) => {
-  const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
-  const eventType = typeof req.query.eventType === 'string' ? req.query.eventType.trim() : 'all';
+app.get('/api/history', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    const eventType = typeof req.query.eventType === 'string' ? req.query.eventType.trim() : 'all';
+    const pattern = search ? `%${search}%` : '';
 
-  const subClauses: string[] = [];
-  const subParams: string[] = [];
-  if (search) {
-    const pattern = `%${search}%`;
-    subClauses.push('(account_login LIKE ? OR account_code LIKE ? OR action LIKE ? OR performed_by LIKE ?)');
-    subParams.push(pattern, pattern, pattern, pattern);
-  }
-  const subWhere = subClauses.length ? `WHERE ${subClauses.join(' AND ')}` : '';
-  const subRows = db
-    .prepare(`SELECT * FROM subscription_history ${subWhere} ORDER BY created_at DESC LIMIT 200`)
-    .all(...subParams) as unknown as SubscriptionHistoryRow[];
+    const subWhere = search
+      ? or(
+          ilike(subscriptionHistory.accountLogin, pattern),
+          ilike(subscriptionHistory.accountCode, pattern),
+          ilike(subscriptionHistory.action, pattern),
+          ilike(subscriptionHistory.performedBy, pattern),
+        )
+      : undefined;
 
-  const logClauses: string[] = [];
-  const logParams: string[] = [];
-  if (search) {
-    const pattern = `%${search}%`;
-    logClauses.push('(summary LIKE ? OR COALESCE(account_login, \'\') LIKE ? OR actor LIKE ?)');
-    logParams.push(pattern, pattern, pattern);
-  }
-  if (eventType && eventType !== 'all') {
-    logClauses.push('event_type = ?');
-    logParams.push(eventType);
-  }
-  const logWhere = logClauses.length ? `WHERE ${logClauses.join(' AND ')}` : '';
-  const logRows = db
-    .prepare(`SELECT * FROM audit_logs ${logWhere} ORDER BY created_at DESC LIMIT 200`)
-    .all(...logParams) as unknown as AuditLogRow[];
+    const logConditions = [];
+    if (search) {
+      logConditions.push(
+        or(
+          ilike(auditLogs.summary, pattern),
+          ilike(sql`COALESCE(${auditLogs.accountLogin}, '')`, pattern),
+          ilike(auditLogs.actor, pattern),
+        ),
+      );
+    }
+    if (eventType && eventType !== 'all') {
+      logConditions.push(eq(auditLogs.eventType, eventType));
+    }
 
-  res.json({
-    subscriptionHistory: subRows.map(sanitizeSubscriptionHistory),
-    auditLogs: logRows.map(sanitizeAuditLog),
-    serverTime: new Date().toISOString(),
-  });
+    const [subRows, logRows] = await Promise.all([
+      db
+        .select()
+        .from(subscriptionHistory)
+        .where(subWhere)
+        .orderBy(desc(subscriptionHistory.createdAt))
+        .limit(200),
+      db
+        .select()
+        .from(auditLogs)
+        .where(logConditions.length > 0 ? and(...logConditions) : undefined)
+        .orderBy(desc(auditLogs.createdAt))
+        .limit(200),
+    ]);
+
+    res.json({
+      subscriptionHistory: subRows.map(sanitizeSubscriptionHistory),
+      auditLogs: logRows.map(sanitizeAuditLog),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Notifications
-app.get('/api/notifications', requireAdmin, (_req: AuthedRequest, res) => {
-  const rows = db
-    .prepare('SELECT * FROM notifications ORDER BY created_at DESC LIMIT 100')
-    .all() as unknown as NotificationRow[];
-  const unreadRow = db
-    .prepare('SELECT COUNT(*) as total FROM notifications WHERE is_read = 0')
-    .get() as { total: number };
+app.get('/api/notifications', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const [rows, unreadRows] = await Promise.all([
+      db.select().from(notifications).orderBy(desc(notifications.createdAt)).limit(100),
+      db.select({ total: sql<number>`count(*)::int` }).from(notifications).where(eq(notifications.isRead, false)),
+    ]);
 
-  res.json({
-    notifications: rows.map(sanitizeNotification),
-    unreadCount: Number(unreadRow?.total || 0),
-    serverTime: new Date().toISOString(),
-  });
+    res.json({
+      notifications: rows.map(sanitizeNotification),
+      unreadCount: Number(unreadRows[0]?.total || 0),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/notifications/:id/read', requireAdmin, (req: AuthedRequest, res) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE id = ?').run(req.params.id);
-  const unreadRow = db
-    .prepare('SELECT COUNT(*) as total FROM notifications WHERE is_read = 0')
-    .get() as { total: number };
-  res.json({ ok: true, unreadCount: Number(unreadRow?.total || 0) });
+app.post('/api/notifications/:id/read', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    await db.update(notifications).set({ isRead: true }).where(eq(notifications.id, targetId));
+    const [unread] = await db
+      .select({ total: sql<number>`count(*)::int` })
+      .from(notifications)
+      .where(eq(notifications.isRead, false));
+    res.json({ ok: true, unreadCount: Number(unread?.total || 0) });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/notifications/read-all', requireAdmin, (_req: AuthedRequest, res) => {
-  db.prepare('UPDATE notifications SET is_read = 1 WHERE is_read = 0').run();
-  res.json({ ok: true, unreadCount: 0 });
+app.post('/api/notifications/read-all', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    await db.update(notifications).set({ isRead: true }).where(eq(notifications.isRead, false));
+    res.json({ ok: true, unreadCount: 0 });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.delete('/api/notifications/clear-read', requireAdmin, (_req: AuthedRequest, res) => {
-  db.prepare('DELETE FROM notifications WHERE is_read = 1').run();
-  res.json({ ok: true });
+app.delete('/api/notifications/clear-read', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    await db.delete(notifications).where(eq(notifications.isRead, true));
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Nuvio TV integration adapter info, config, health-check & sync
-app.get('/api/integration/nuvio', requireAdmin, (_req: AuthedRequest, res) => {
-  const pendingRows = db
-    .prepare(
-      "SELECT * FROM accounts WHERE integration_status IN ('pending_manual', 'error') ORDER BY updated_at DESC LIMIT 100"
-    )
-    .all() as unknown as AccountRow[];
+app.get('/api/integration/nuvio', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const [pendingRows, recentEventRows, integrationInfo] = await Promise.all([
+      db
+        .select()
+        .from(accounts)
+        .where(inArray(accounts.integrationStatus, ['pending_manual', 'error']))
+        .orderBy(desc(accounts.updatedAt))
+        .limit(100),
+      db
+        .select()
+        .from(auditLogs)
+        .where(inArray(auditLogs.eventType, ['INTEGRATION_SYNC', 'INTEGRATION_CONFIG_UPDATED', 'AUTO_EXPIRE']))
+        .orderBy(desc(auditLogs.createdAt))
+        .limit(15),
+      nuvioAdapter.getInfo(),
+    ]);
 
-  const recentEventRows = db
-    .prepare(
-      "SELECT * FROM audit_logs WHERE event_type IN ('INTEGRATION_SYNC', 'INTEGRATION_CONFIG_UPDATED', 'AUTO_EXPIRE') ORDER BY created_at DESC LIMIT 15"
-    )
-    .all() as unknown as AuditLogRow[];
-
-  res.json({
-    integration: nuvioAdapter.getInfo(),
-    pendingAccounts: pendingRows.map(sanitizeAccount),
-    recentEvents: recentEventRows.map(sanitizeAuditLog),
-    serverTime: new Date().toISOString(),
-  });
+    res.json({
+      integration: integrationInfo,
+      pendingAccounts: pendingRows.map(sanitizeAccount),
+      recentEvents: recentEventRows.map(sanitizeAuditLog),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.put('/api/integration/nuvio/config', requireAdmin, (req: AuthedRequest, res) => {
-  if (config.nuvio.enabled) {
-    res.status(409).json({
-      error:
-        'Konfiguracja integracji jest wymuszona przez zmienne środowiskowe (NUVIO_ADAPTER_ENABLED=true). Zmień ustawienia w konfiguracji serwera.',
-    });
-    return;
-  }
-
-  const parsed = updateNuvioIntegrationSchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: formatZodError(parsed.error) });
-    return;
-  }
-
-  const existing = db
-    .prepare("SELECT * FROM integration_settings WHERE id = 'nuvio'")
-    .get() as unknown as IntegrationSettingsRow | undefined;
-
-  const trimmedUrl = parsed.data.baseUrl.replace(/\/+$/, '');
-  if (parsed.data.mode !== 'disabled') {
-    const check = validateExternalHttpsUrl(trimmedUrl);
-    if (!check.valid) {
-      res.status(400).json({ error: check.reason || 'Podaj poprawny publiczny adres HTTPS.' });
+app.put('/api/integration/nuvio/config', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (config.nuvio.enabled) {
+      res.status(409).json({
+        error:
+          'Konfiguracja integracji jest wymuszona przez zmienne środowiskowe (NUVIO_ADAPTER_ENABLED=true). Zmień ustawienia w konfiguracji serwera.',
+      });
       return;
     }
-  }
 
-  const nextApiKey = parsed.data.clearApiKey
-    ? ''
-    : parsed.data.apiKey && parsed.data.apiKey.length > 0
-      ? parsed.data.apiKey
-      : existing?.api_key || '';
+    const parsed = updateNuvioIntegrationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
 
-  const nextWebhookSecret = parsed.data.clearWebhookSecret
-    ? ''
-    : parsed.data.webhookSecret && parsed.data.webhookSecret.length > 0
-      ? parsed.data.webhookSecret
-      : existing?.webhook_secret || '';
+    const existingRows = await db
+      .select()
+      .from(integrationSettings)
+      .where(eq(integrationSettings.id, 'nuvio'))
+      .limit(1);
+    const existing = existingRows[0];
 
-  if (parsed.data.mode === 'supabase_admin' && !nextApiKey) {
-    res.status(400).json({
-      error: 'Tryb Nuvio TV / Supabase Admin API wymaga podania klucza Service Role.',
+    const trimmedUrl = parsed.data.baseUrl.replace(/\/+$/, '');
+    if (parsed.data.mode !== 'disabled') {
+      const check = validateExternalHttpsUrl(trimmedUrl);
+      if (!check.valid) {
+        res.status(400).json({ error: check.reason || 'Podaj poprawny publiczny adres HTTPS.' });
+        return;
+      }
+    }
+
+    const nextApiKey = parsed.data.clearApiKey
+      ? ''
+      : parsed.data.apiKey && parsed.data.apiKey.length > 0
+        ? parsed.data.apiKey
+        : existing?.apiKey || '';
+
+    const nextWebhookSecret = parsed.data.clearWebhookSecret
+      ? ''
+      : parsed.data.webhookSecret && parsed.data.webhookSecret.length > 0
+        ? parsed.data.webhookSecret
+        : existing?.webhookSecret || '';
+
+    if (parsed.data.mode === 'supabase_admin' && !nextApiKey) {
+      res.status(400).json({
+        error: 'Tryb Nuvio TV / Supabase Admin API wymaga podania klucza Service Role.',
+      });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = getActor(req);
+
+    await db
+      .insert(integrationSettings)
+      .values({
+        id: 'nuvio',
+        mode: parsed.data.mode,
+        baseUrl: trimmedUrl,
+        apiKey: nextApiKey,
+        webhookSecret: nextWebhookSecret,
+        timeoutMs: parsed.data.timeoutMs,
+        blockOnExpire: parsed.data.blockOnExpire,
+        unblockOnRenew: parsed.data.unblockOnRenew,
+        rotatePasswordOnExpire: parsed.data.rotatePasswordOnExpire,
+        revokeAddonOnExpire: parsed.data.revokeAddonOnExpire,
+        updatedBy: actor,
+        updatedAt: nowIso,
+      })
+      .onConflictDoUpdate({
+        target: integrationSettings.id,
+        set: {
+          mode: parsed.data.mode,
+          baseUrl: trimmedUrl,
+          apiKey: nextApiKey,
+          webhookSecret: nextWebhookSecret,
+          timeoutMs: parsed.data.timeoutMs,
+          blockOnExpire: parsed.data.blockOnExpire,
+          unblockOnRenew: parsed.data.unblockOnRenew,
+          rotatePasswordOnExpire: parsed.data.rotatePasswordOnExpire,
+          revokeAddonOnExpire: parsed.data.revokeAddonOnExpire,
+          updatedBy: actor,
+          updatedAt: nowIso,
+        },
+      });
+
+    await createAuditLog(db, {
+      eventType: 'INTEGRATION_CONFIG_UPDATED',
+      actor,
+      summary: `Zaktualizowano konfigurację integracji Nuvio TV (tryb: ${parsed.data.mode}).`,
+      details: {
+        mode: parsed.data.mode,
+        hasBaseUrl: Boolean(trimmedUrl),
+        hasApiKey: Boolean(nextApiKey),
+        hasWebhookSecret: Boolean(nextWebhookSecret),
+        blockOnExpire: parsed.data.blockOnExpire,
+        unblockOnRenew: parsed.data.unblockOnRenew,
+        rotatePasswordOnExpire: parsed.data.rotatePasswordOnExpire,
+        revokeAddonOnExpire: parsed.data.revokeAddonOnExpire,
+      },
     });
-    return;
+
+    res.json({
+      integration: await nuvioAdapter.getInfo(),
+      message: 'Konfiguracja integracji Nuvio TV została zapisana.',
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const nowIso = new Date().toISOString();
-  db.prepare(`
-    INSERT INTO integration_settings (
-      id, mode, base_url, api_key, webhook_secret, timeout_ms,
-      block_on_expire, unblock_on_renew, updated_by, updated_at
-    ) VALUES ('nuvio', ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      mode = excluded.mode,
-      base_url = excluded.base_url,
-      api_key = excluded.api_key,
-      webhook_secret = excluded.webhook_secret,
-      timeout_ms = excluded.timeout_ms,
-      block_on_expire = excluded.block_on_expire,
-      unblock_on_renew = excluded.unblock_on_renew,
-      updated_by = excluded.updated_by,
-      updated_at = excluded.updated_at
-  `).run(
-    parsed.data.mode,
-    trimmedUrl,
-    nextApiKey,
-    nextWebhookSecret,
-    parsed.data.timeoutMs,
-    parsed.data.blockOnExpire ? 1 : 0,
-    parsed.data.unblockOnRenew ? 1 : 0,
-    req.auth!.username,
-    nowIso
-  );
-
-  createAuditLog(db, {
-    eventType: 'INTEGRATION_CONFIG_UPDATED',
-    actor: req.auth!.username,
-    summary: `Zaktualizowano konfigurację integracji Nuvio TV (tryb: ${parsed.data.mode}).`,
-    details: {
-      mode: parsed.data.mode,
-      hasBaseUrl: Boolean(trimmedUrl),
-      hasApiKey: Boolean(nextApiKey),
-      hasWebhookSecret: Boolean(nextWebhookSecret),
-      blockOnExpire: parsed.data.blockOnExpire,
-      unblockOnRenew: parsed.data.unblockOnRenew,
-    },
-  });
-
-  res.json({
-    integration: nuvioAdapter.getInfo(),
-    message: 'Konfiguracja integracji Nuvio TV została zapisana.',
-    serverTime: nowIso,
-  });
 });
 
-app.post('/api/integration/nuvio/health-check', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/integration/nuvio/health-check', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     const result = await nuvioAdapter.healthCheck();
-    createAuditLog(db, {
+    await createAuditLog(db, {
       eventType: 'INTEGRATION_SYNC',
-      actor: req.auth!.username,
+      actor: getActor(req),
       summary: `Test połączenia Nuvio TV: ${result.message}`,
       details: {
         reachable: result.reachable,
@@ -1562,7 +1278,7 @@ app.post('/api/integration/nuvio/health-check', requireAdmin, async (req: Authed
     });
     res.json({
       ...result,
-      integration: nuvioAdapter.getInfo(),
+      integration: await nuvioAdapter.getInfo(),
       checkedAt: new Date().toISOString(),
     });
   } catch (err) {
@@ -1570,11 +1286,11 @@ app.post('/api/integration/nuvio/health-check', requireAdmin, async (req: Authed
   }
 });
 
-app.post('/api/integration/nuvio/sync/:id', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/integration/nuvio/sync/:id', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    const account = db
-      .prepare('SELECT * FROM accounts WHERE id = ?')
-      .get(req.params.id) as unknown as AccountRow | undefined;
+    const targetId = String(req.params.id || '');
+    const accountRows = await db.select().from(accounts).where(eq(accounts.id, targetId)).limit(1);
+    const account = accountRows[0];
 
     if (!account) {
       res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
@@ -1582,27 +1298,25 @@ app.post('/api/integration/nuvio/sync/:id', requireAdmin, async (req: AuthedRequ
     }
 
     const result = await nuvioAdapter.syncAccount({
-      accountId: account.account_id,
+      accountId: account.accountId,
       login: account.login,
-      status: account.status,
-      endDate: account.end_date,
+      status: account.status as 'active' | 'expired' | 'suspended',
+      endDate: account.endDate,
     });
 
     const nowIso = new Date().toISOString();
-    db.prepare(`
-      UPDATE accounts
-      SET integration_status = ?, last_integration_sync = ?, updated_at = ?
-      WHERE id = ?
-    `).run(
-      result.integrationStatus,
-      result.executed ? nowIso : account.last_integration_sync,
-      nowIso,
-      account.id
-    );
+    await db
+      .update(accounts)
+      .set({
+        integrationStatus: result.integrationStatus,
+        lastIntegrationSync: result.executed ? nowIso : account.lastIntegrationSync,
+        updatedAt: nowIso,
+      })
+      .where(eq(accounts.id, account.id));
 
-    createAuditLog(db, {
+    await createAuditLog(db, {
       eventType: 'INTEGRATION_SYNC',
-      actor: req.auth!.username,
+      actor: getActor(req),
       accountRefId: account.id,
       accountLogin: account.login,
       summary: `Synchronizacja konta ${account.login} z Nuvio TV: ${result.message}`,
@@ -1623,36 +1337,35 @@ app.post('/api/integration/nuvio/sync/:id', requireAdmin, async (req: AuthedRequ
   }
 });
 
-app.post('/api/integration/nuvio/sync-pending', requireAdmin, async (req: AuthedRequest, res, next) => {
+app.post('/api/integration/nuvio/sync-pending', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
-    const pendingRows = db
-      .prepare(
-        "SELECT * FROM accounts WHERE integration_status IN ('pending_manual', 'error') ORDER BY updated_at ASC LIMIT 50"
-      )
-      .all() as unknown as AccountRow[];
+    const pendingRows = await db
+      .select()
+      .from(accounts)
+      .where(inArray(accounts.integrationStatus, ['pending_manual', 'error']))
+      .orderBy(asc(accounts.updatedAt))
+      .limit(50);
 
     let syncedCount = 0;
     let failedCount = 0;
 
     for (const account of pendingRows) {
       const result = await nuvioAdapter.syncAccount({
-        accountId: account.account_id,
+        accountId: account.accountId,
         login: account.login,
-        status: account.status,
-        endDate: account.end_date,
+        status: account.status as 'active' | 'expired' | 'suspended',
+        endDate: account.endDate,
       });
 
       const nowIso = new Date().toISOString();
-      db.prepare(`
-        UPDATE accounts
-        SET integration_status = ?, last_integration_sync = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        result.integrationStatus,
-        result.executed ? nowIso : account.last_integration_sync,
-        nowIso,
-        account.id
-      );
+      await db
+        .update(accounts)
+        .set({
+          integrationStatus: result.integrationStatus,
+          lastIntegrationSync: result.executed ? nowIso : account.lastIntegrationSync,
+          updatedAt: nowIso,
+        })
+        .where(eq(accounts.id, account.id));
 
       if (result.executed) {
         syncedCount += 1;
@@ -1661,9 +1374,9 @@ app.post('/api/integration/nuvio/sync-pending', requireAdmin, async (req: Authed
       }
     }
 
-    createAuditLog(db, {
+    await createAuditLog(db, {
       eventType: 'INTEGRATION_SYNC',
-      actor: req.auth!.username,
+      actor: getActor(req),
       summary: `Synchronizacja zbiorcza Nuvio TV: zsynchronizowano ${syncedCount}, pozostało/błędy: ${failedCount}.`,
       details: { total: pendingRows.length, syncedCount, failedCount },
     });
@@ -1680,282 +1393,1298 @@ app.post('/api/integration/nuvio/sync-pending', requireAdmin, async (req: Authed
 });
 
 // Admin API key management routes
-app.get('/api/api-keys', requireAdmin, (_req: AuthedRequest, res) => {
-  const rows = db
-    .prepare('SELECT * FROM api_keys ORDER BY created_at DESC')
-    .all() as unknown as ApiKeyRow[];
-
-  res.json({
-    apiKeys: rows.map(sanitizeApiKey),
-    serverTime: new Date().toISOString(),
-  });
-});
-
-app.post('/api/api-keys', requireAdmin, (req: AuthedRequest, res) => {
-  const parsed = createApiKeySchema.safeParse(req.body);
-  if (!parsed.success) {
-    res.status(400).json({ error: formatZodError(parsed.error) });
-    return;
+app.get('/api/api-keys', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const rows = await db.select().from(apiKeys).orderBy(desc(apiKeys.createdAt));
+    res.json({
+      apiKeys: rows.map(sanitizeApiKey),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const { rawKey, prefix, hash } = generateApiKey();
-  const id = crypto.randomUUID();
-  const now = new Date();
-  const expiresAt = parsed.data.expiresInDays
-    ? new Date(now.getTime() + parsed.data.expiresInDays * DAY_MS).toISOString()
-    : null;
-  const uniqueScopes = Array.from(new Set(parsed.data.scopes));
-
-  db.prepare(`
-    INSERT INTO api_keys (
-      id, name, key_prefix, key_hash, scopes_json, is_active, expires_at, created_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, ?)
-  `).run(
-    id,
-    parsed.data.name,
-    prefix,
-    hash,
-    JSON.stringify(uniqueScopes),
-    expiresAt,
-    req.auth!.username,
-    now.toISOString()
-  );
-
-  createAuditLog(db, {
-    eventType: 'API_KEY_CREATED',
-    actor: req.auth!.username,
-    summary: `Utworzono klucz API "${parsed.data.name}" (${prefix}...).`,
-    details: { prefix, scopes: uniqueScopes, expiresAt },
-  });
-
-  const row = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(id) as unknown as ApiKeyRow;
-  res.status(201).json({
-    apiKey: sanitizeApiKey(row),
-    rawKey,
-    serverTime: now.toISOString(),
-  });
 });
 
-app.post('/api/api-keys/:id/revoke', requireAdmin, (req: AuthedRequest, res) => {
-  const existing = db
-    .prepare('SELECT * FROM api_keys WHERE id = ?')
-    .get(req.params.id) as unknown as ApiKeyRow | undefined;
+app.post('/api/api-keys', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const parsed = createApiKeySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
 
-  if (!existing) {
-    res.status(404).json({ error: 'Nie znaleziono wskazanego klucza API.' });
-    return;
+    const { rawKey, prefix, hash } = generateApiKey();
+    const id = crypto.randomUUID();
+    const now = new Date();
+    const expiresAt = parsed.data.expiresInDays
+      ? new Date(now.getTime() + parsed.data.expiresInDays * DAY_MS).toISOString()
+      : null;
+    const uniqueScopes = Array.from(new Set(parsed.data.scopes));
+    const actor = getActor(req);
+
+    const [created] = await db
+      .insert(apiKeys)
+      .values({
+        id,
+        name: parsed.data.name,
+        keyPrefix: prefix,
+        keyHash: hash,
+        scopesJson: JSON.stringify(uniqueScopes),
+        isActive: true,
+        expiresAt,
+        requestCount: 0,
+        createdBy: actor,
+        createdAt: now.toISOString(),
+      })
+      .returning();
+
+    await createAuditLog(db, {
+      eventType: 'API_KEY_CREATED',
+      actor,
+      summary: `Utworzono klucz API "${parsed.data.name}" (${prefix}...).`,
+      details: { prefix, scopes: uniqueScopes, expiresAt },
+    });
+
+    res.status(201).json({
+      apiKey: sanitizeApiKey(created!),
+      rawKey,
+      serverTime: now.toISOString(),
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const nowIso = new Date().toISOString();
-  db.prepare('UPDATE api_keys SET is_active = 0, revoked_at = ? WHERE id = ?').run(nowIso, existing.id);
-
-  createAuditLog(db, {
-    eventType: 'API_KEY_REVOKED',
-    actor: req.auth!.username,
-    summary: `Unieważniono klucz API "${existing.name}" (${existing.key_prefix}...).`,
-    details: { prefix: existing.key_prefix },
-  });
-
-  const updated = db.prepare('SELECT * FROM api_keys WHERE id = ?').get(existing.id) as unknown as ApiKeyRow;
-  res.json({ apiKey: sanitizeApiKey(updated) });
 });
 
-app.delete('/api/api-keys/:id', requireAdmin, (req: AuthedRequest, res) => {
-  const existing = db
-    .prepare('SELECT * FROM api_keys WHERE id = ?')
-    .get(req.params.id) as unknown as ApiKeyRow | undefined;
+app.post('/api/api-keys/:id/revoke', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(apiKeys).where(eq(apiKeys.id, targetId)).limit(1);
+    const existing = existingRows[0];
 
-  if (!existing) {
-    res.status(404).json({ error: 'Nie znaleziono wskazanego klucza API.' });
-    return;
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego klucza API.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const [updated] = await db
+      .update(apiKeys)
+      .set({ isActive: false, revokedAt: nowIso })
+      .where(eq(apiKeys.id, existing.id))
+      .returning();
+
+    await createAuditLog(db, {
+      eventType: 'API_KEY_REVOKED',
+      actor: getActor(req),
+      summary: `Unieważniono klucz API "${existing.name}" (${existing.keyPrefix}...).`,
+      details: { prefix: existing.keyPrefix },
+    });
+
+    res.json({ apiKey: sanitizeApiKey(updated!) });
+  } catch (err) {
+    next(err);
   }
-
-  db.prepare('DELETE FROM api_keys WHERE id = ?').run(existing.id);
-
-  createAuditLog(db, {
-    eventType: 'API_KEY_DELETED',
-    actor: req.auth!.username,
-    summary: `Usunięto klucz API "${existing.name}" (${existing.key_prefix}...).`,
-    details: { prefix: existing.key_prefix },
-  });
-
-  res.json({ ok: true });
 });
 
-// Admin Nuvio addon link management
-app.get('/api/addon/links', requireAdmin, (req: AuthedRequest, res) => {
-  const rows = db
-    .prepare(`
-      SELECT
-        a.id, a.login, a.account_id, a.status, a.end_date,
-        t.id as token_id, t.token_prefix, t.is_active, t.last_accessed_at,
-        t.access_count, t.created_at as token_created_at, t.revoked_at
-      FROM accounts a
-      LEFT JOIN addon_tokens t ON t.account_ref_id = a.id
-      ORDER BY a.end_date ASC
-    `)
-    .all() as unknown as Array<{
-      id: string;
-      login: string;
-      account_id: string;
-      status: string;
-      end_date: string;
-      token_id: string | null;
-      token_prefix: string | null;
-      is_active: number | null;
-      last_accessed_at: string | null;
-      access_count: number | null;
-      token_created_at: string | null;
-      revoked_at: string | null;
-    }>;
+app.delete('/api/api-keys/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(apiKeys).where(eq(apiKeys.id, targetId)).limit(1);
+    const existing = existingRows[0];
 
-  const effectiveBaseUrl = buildAddonBaseUrl(req);
-  const envPublicUrl = normalizePublicBaseUrl(process.env.ADDON_PUBLIC_URL);
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego klucza API.' });
+      return;
+    }
 
-  res.json({
-    links: rows.map((row) => ({
-      accountRefId: row.id,
-      login: row.login,
-      accountId: row.account_id,
-      accountStatus: row.status,
-      endDate: row.end_date,
-      hasToken: Boolean(row.token_id),
-      isActive: row.is_active === 1 && !row.revoked_at,
-      isRevoked: Boolean(row.token_id) && (row.is_active !== 1 || Boolean(row.revoked_at)),
-      tokenPrefix: row.token_prefix,
-      lastAccessedAt: row.last_accessed_at,
-      accessCount: Number(row.access_count || 0),
-      createdAt: row.token_created_at,
-      revokedAt: row.revoked_at,
-    })),
-    effectiveBaseUrl,
-    envPublicUrl,
-    isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(effectiveBaseUrl),
-    serverTime: new Date().toISOString(),
-  });
+    await db.delete(apiKeys).where(eq(apiKeys.id, existing.id));
+
+    await createAuditLog(db, {
+      eventType: 'API_KEY_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto klucz API "${existing.name}" (${existing.keyPrefix}...).`,
+      details: { prefix: existing.keyPrefix },
+    });
+
+    res.json({ ok: true });
+  } catch (err) {
+    next(err);
+  }
 });
 
-app.post('/api/addon/links/:accountId/generate', requireAdmin, (req: AuthedRequest, res) => {
-  const rawPublicBaseUrl =
-    typeof req.body?.publicBaseUrl === 'string' ? req.body.publicBaseUrl.trim() : '';
-  let overrideBaseUrl: string | null = null;
-  if (rawPublicBaseUrl) {
-    overrideBaseUrl = normalizePublicBaseUrl(rawPublicBaseUrl);
-    if (!overrideBaseUrl) {
-      res.status(400).json({
-        error: 'Podaj poprawny publiczny adres serwera (np. https://twoja-domena.pl, bez ścieżki i parametrów).',
+// Persist public addon server URL in PostgreSQL app_settings
+app.put('/api/addon/public-url', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const raw = typeof req.body?.publicBaseUrl === 'string' ? req.body.publicBaseUrl.trim() : '';
+    let normalized = '';
+    if (raw) {
+      const check = normalizePublicBaseUrl(raw);
+      if (!check) {
+        res.status(400).json({
+          error: 'Podaj poprawny publiczny adres serwera (np. https://twoja-domena.pl, bez ścieżki i parametrów).',
+        });
+        return;
+      }
+      normalized = check;
+    }
+
+    const nowIso = new Date().toISOString();
+    const actor = getActor(req);
+
+    await db
+      .insert(appSettings)
+      .values({
+        id: 'default',
+        addonPublicUrl: normalized,
+        updatedBy: actor,
+        updatedAt: nowIso,
+      })
+      .onConflictDoUpdate({
+        target: appSettings.id,
+        set: {
+          addonPublicUrl: normalized,
+          updatedBy: actor,
+          updatedAt: nowIso,
+        },
+      });
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_PUBLIC_URL_UPDATED',
+      actor,
+      summary: normalized
+        ? `Zapisano publiczny adres serwera dodatku: ${normalized}.`
+        : 'Wyczyszczono zapisany publiczny adres serwera dodatku.',
+      details: { addonPublicUrl: normalized || null },
+    });
+
+    const effectiveBaseUrl = buildAddonBaseUrl(req, null, normalized || null);
+    res.json({
+      savedPublicUrl: normalized || null,
+      effectiveBaseUrl,
+      isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(effectiveBaseUrl),
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Verify whether the configured public addon server URL actually serves this addon backend
+app.get('/api/addon/public-url/check', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+    const effectiveBaseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+    if (!savedPublicUrl) {
+      res.json({
+        configured: false,
+        url: effectiveBaseUrl,
+        reachable: false,
+        isCurrentVersion: false,
+        httpStatus: null,
+        message: 'Nie ustawiono jeszcze publicznego adresu serwera.',
       });
       return;
     }
+
+    const urlCheck = validateExternalMediaUrl(`${savedPublicUrl}/addon/info`);
+    if (!urlCheck.valid || !urlCheck.url) {
+      res.json({
+        configured: true,
+        url: savedPublicUrl,
+        reachable: false,
+        isCurrentVersion: false,
+        httpStatus: null,
+        message: 'Zapisany adres nie jest publicznym adresem HTTPS/HTTP.',
+      });
+      return;
+    }
+
+    try {
+      const response = await fetch(urlCheck.url.toString(), {
+        method: 'GET',
+        headers: { Accept: 'application/json' },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(6000),
+      });
+      const ct = response.headers.get('content-type') || '';
+      if (!response.ok || !ct.includes('application/json')) {
+        res.json({
+          configured: true,
+          url: savedPublicUrl,
+          reachable: false,
+          isCurrentVersion: false,
+          httpStatus: response.status,
+          message:
+            response.status === 404
+              ? `Serwer ${savedPublicUrl} zwrócił HTTP 404 — wdróż najnowszą wersję aplikacji (przez GitHub / Render), zanim Nuvio będzie mogło pobrać dodatek.`
+              : `Serwer ${savedPublicUrl} odpowiedział kodem HTTP ${response.status} zamiast manifestu dodatku.`,
+        });
+        return;
+      }
+
+      const data = (await response.json().catch(() => null)) as { protocol?: unknown } | null;
+      const hasAddonProtocol = data?.protocol === 'stremio-nuvio-addon-v3';
+      let iptvRouteReady = false;
+      if (hasAddonProtocol) {
+        const iptvProbe = await fetch(`${savedPublicUrl}/addon/probe_check/iptv/manifest.json`, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          redirect: 'manual',
+          signal: AbortSignal.timeout(5000),
+        }).catch(() => null);
+        // Expected 404 JSON {"error": ...} means the Express IPTV route exists; HTML "Cannot GET" means old build
+        if (iptvProbe) {
+          const probeCt = iptvProbe.headers.get('content-type') || '';
+          iptvRouteReady = probeCt.includes('application/json');
+        }
+      }
+
+      res.json({
+        configured: true,
+        url: savedPublicUrl,
+        reachable: hasAddonProtocol,
+        isCurrentVersion: hasAddonProtocol && iptvRouteReady,
+        httpStatus: response.status,
+        message: !hasAddonProtocol
+          ? `Serwer ${savedPublicUrl} nie udostępnia jeszcze protokołu dodatku Nuvio.`
+          : iptvRouteReady
+            ? 'Publiczny serwer dodatku i IPTV działa poprawnie.'
+            : `Serwer ${savedPublicUrl} działa, ale nie ma jeszcze wdrożonej wersji z obsługą IPTV. Zaktualizuj wdrożenie na Render.`,
+      });
+    } catch {
+      res.json({
+        configured: true,
+        url: savedPublicUrl,
+        reachable: false,
+        isCurrentVersion: false,
+        httpStatus: null,
+        message: `Nie udało się połączyć z adresem ${savedPublicUrl}. Sprawdź, czy serwer jest uruchomiony.`,
+      });
+    }
+  } catch (err) {
+    next(err);
   }
-
-  const account = db
-    .prepare('SELECT * FROM accounts WHERE id = ?')
-    .get(req.params.accountId) as unknown as AccountRow | undefined;
-
-  if (!account) {
-    res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
-    return;
-  }
-
-  const { rawToken, prefix, hash } = generateAddonToken();
-  const id = crypto.randomUUID();
-  const nowIso = new Date().toISOString();
-
-  db.prepare(`
-    INSERT INTO addon_tokens (
-      id, account_ref_id, token_prefix, token_hash, is_active, last_accessed_at,
-      access_count, created_by, created_at, revoked_at
-    ) VALUES (?, ?, ?, ?, 1, NULL, 0, ?, ?, NULL)
-    ON CONFLICT(account_ref_id) DO UPDATE SET
-      id = excluded.id,
-      token_prefix = excluded.token_prefix,
-      token_hash = excluded.token_hash,
-      is_active = 1,
-      last_accessed_at = NULL,
-      access_count = 0,
-      created_by = excluded.created_by,
-      created_at = excluded.created_at,
-      revoked_at = NULL
-  `).run(id, account.id, prefix, hash, req.auth!.username, nowIso);
-
-  createAuditLog(db, {
-    eventType: 'ADDON_LINK_GENERATED',
-    actor: req.auth!.username,
-    accountRefId: account.id,
-    accountLogin: account.login,
-    summary: `Wygenerowano link dodatku Nuvio dla konta ${account.login} (${prefix}...).`,
-    details: { prefix },
-  });
-
-  const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl);
-  res.status(201).json({
-    manifestUrl: `${baseUrl}/addon/${rawToken}/manifest.json`,
-    effectiveBaseUrl: baseUrl,
-    isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(baseUrl),
-    tokenPrefix: prefix,
-    accountLogin: account.login,
-    accountId: account.account_id,
-    serverTime: nowIso,
-  });
 });
 
-app.post('/api/addon/links/:accountId/revoke', requireAdmin, (req: AuthedRequest, res) => {
-  const account = db
-    .prepare('SELECT * FROM accounts WHERE id = ?')
-    .get(req.params.accountId) as unknown as AccountRow | undefined;
+// Admin Nuvio addon link management
+app.get('/api/addon/links', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const [rows, savedPublicUrl] = await Promise.all([
+      db
+        .select({
+          id: accounts.id,
+          login: accounts.login,
+          accountId: accounts.accountId,
+          status: accounts.status,
+          endDate: accounts.endDate,
+          tokenId: addonTokens.id,
+          tokenPrefix: addonTokens.tokenPrefix,
+          isActive: addonTokens.isActive,
+          lastAccessedAt: addonTokens.lastAccessedAt,
+          accessCount: addonTokens.accessCount,
+          tokenCreatedAt: addonTokens.createdAt,
+          revokedAt: addonTokens.revokedAt,
+        })
+        .from(accounts)
+        .leftJoin(addonTokens, eq(addonTokens.accountRefId, accounts.id))
+        .orderBy(asc(accounts.endDate)),
+      resolveSavedAddonPublicUrl(db),
+    ]);
 
-  if (!account) {
-    res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
-    return;
+    const effectiveBaseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+
+    res.json({
+      links: rows.map((row) => ({
+        accountRefId: row.id,
+        login: row.login,
+        accountId: row.accountId,
+        accountStatus: row.status,
+        endDate: row.endDate,
+        hasToken: Boolean(row.tokenId),
+        isActive: row.isActive === true && !row.revokedAt,
+        isRevoked: Boolean(row.tokenId) && (row.isActive !== true || Boolean(row.revokedAt)),
+        tokenPrefix: row.tokenPrefix,
+        lastAccessedAt: row.lastAccessedAt,
+        accessCount: Number(row.accessCount || 0),
+        createdAt: row.tokenCreatedAt,
+        revokedAt: row.revokedAt,
+      })),
+      effectiveBaseUrl,
+      envPublicUrl: savedPublicUrl,
+      savedPublicUrl,
+      isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(effectiveBaseUrl),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
   }
-
-  const token = db
-    .prepare('SELECT * FROM addon_tokens WHERE account_ref_id = ?')
-    .get(account.id) as unknown as AddonTokenRow | undefined;
-
-  if (!token) {
-    res.status(404).json({ error: 'To konto nie posiada aktywnego linku dodatku.' });
-    return;
-  }
-
-  const nowIso = new Date().toISOString();
-  db.prepare('UPDATE addon_tokens SET is_active = 0, revoked_at = ? WHERE id = ?').run(nowIso, token.id);
-
-  createAuditLog(db, {
-    eventType: 'ADDON_LINK_REVOKED',
-    actor: req.auth!.username,
-    accountRefId: account.id,
-    accountLogin: account.login,
-    summary: `Unieważniono link dodatku Nuvio dla konta ${account.login} (${token.token_prefix}...).`,
-    details: { prefix: token.token_prefix },
-  });
-
-  res.json({ ok: true, serverTime: nowIso });
 });
 
-app.get('/api/addon/preview/:accountId', requireAdmin, (req: AuthedRequest, res) => {
-  const account = db
-    .prepare('SELECT * FROM accounts WHERE id = ?')
-    .get(req.params.accountId) as unknown as AccountRow | undefined;
+app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const rawPublicBaseUrl =
+      typeof req.body?.publicBaseUrl === 'string' ? req.body.publicBaseUrl.trim() : '';
+    let overrideBaseUrl: string | null = null;
+    if (rawPublicBaseUrl) {
+      overrideBaseUrl = normalizePublicBaseUrl(rawPublicBaseUrl);
+      if (!overrideBaseUrl) {
+        res.status(400).json({
+          error: 'Podaj poprawny publiczny adres serwera (np. https://twoja-domena.pl, bez ścieżki i parametrów).',
+        });
+        return;
+      }
+    }
 
-  if (!account) {
-    res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
-    return;
+    const targetAccountId = String(req.params.accountId || '');
+    const accountRows = await db.select().from(accounts).where(eq(accounts.id, targetAccountId)).limit(1);
+    const account = accountRows[0];
+
+    if (!account) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+
+    const { rawToken, prefix, hash } = generateAddonToken();
+    const id = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    const actor = getActor(req);
+
+    await db
+      .insert(addonTokens)
+      .values({
+        id,
+        accountRefId: account.id,
+        tokenPrefix: prefix,
+        tokenHash: hash,
+        isActive: true,
+        lastAccessedAt: null,
+        accessCount: 0,
+        createdBy: actor,
+        createdAt: nowIso,
+        revokedAt: null,
+      })
+      .onConflictDoUpdate({
+        target: addonTokens.accountRefId,
+        set: {
+          id,
+          tokenPrefix: prefix,
+          tokenHash: hash,
+          isActive: true,
+          lastAccessedAt: null,
+          accessCount: 0,
+          createdBy: actor,
+          createdAt: nowIso,
+          revokedAt: null,
+        },
+      });
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_LINK_GENERATED',
+      actor,
+      accountRefId: account.id,
+      accountLogin: account.login,
+      summary: `Wygenerowano link dodatku Nuvio dla konta ${account.login} (${prefix}...).`,
+      details: { prefix },
+    });
+
+    const [savedPublicUrl, enabledProxies] = await Promise.all([
+      resolveSavedAddonPublicUrl(db),
+      db
+        .select({ id: proxiedAddons.id, name: proxiedAddons.name })
+        .from(proxiedAddons)
+        .where(eq(proxiedAddons.isEnabled, true))
+        .orderBy(asc(proxiedAddons.createdAt)),
+    ]);
+
+    const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl, savedPublicUrl);
+
+    res.status(201).json({
+      manifestUrl: `${baseUrl}/addon/${rawToken}/manifest.json`,
+      iptvManifestUrl: `${baseUrl}/addon/${rawToken}/iptv/manifest.json`,
+      iptvM3uUrl: `${baseUrl}/addon/${rawToken}/iptv/playlist.m3u`,
+      proxyLinks: enabledProxies.map((proxy) => ({
+        proxyId: proxy.id,
+        name: proxy.name,
+        manifestUrl: `${baseUrl}/addon/${rawToken}/p/${proxy.id}/manifest.json`,
+      })),
+      effectiveBaseUrl: baseUrl,
+      isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(baseUrl),
+      tokenPrefix: prefix,
+      accountLogin: account.login,
+      accountId: account.accountId,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
   }
+});
 
-  const token = db
-    .prepare('SELECT token_prefix FROM addon_tokens WHERE account_ref_id = ?')
-    .get(account.id) as { token_prefix: string } | undefined;
+app.get('/api/addon/proxies', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const rows = await db.select().from(proxiedAddons).orderBy(desc(proxiedAddons.createdAt));
+    res.json({
+      proxies: rows.map(sanitizeProxiedAddon),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
 
-  const rawPublicBaseUrl =
-    typeof req.query.publicBaseUrl === 'string' ? req.query.publicBaseUrl.trim() : '';
-  const overrideBaseUrl = rawPublicBaseUrl ? normalizePublicBaseUrl(rawPublicBaseUrl) : null;
-  const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl);
-  res.json({
-    manifest: buildAccountManifest(account, baseUrl, token?.token_prefix || 'preview'),
-    meta: buildStatusCardMeta(account, baseUrl),
-  });
+app.post('/api/addon/proxies', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const parsed = createProxiedAddonSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    const check = validateUpstreamManifestUrl(parsed.data.upstreamManifestUrl);
+    if (!check.valid || !check.manifestUrl) {
+      res.status(400).json({ error: check.reason || 'Nieprawidłowy adres manifestu źródłowego.' });
+      return;
+    }
+
+    const id = crypto.randomBytes(8).toString('hex');
+    const nowIso = new Date().toISOString();
+    const actor = getActor(req);
+
+    const [created] = await db
+      .insert(proxiedAddons)
+      .values({
+        id,
+        name: parsed.data.name,
+        upstreamManifestUrl: check.manifestUrl,
+        isEnabled: parsed.data.isEnabled ?? true,
+        lastStatus: null,
+        lastCheckedAt: null,
+        lastError: null,
+        createdBy: actor,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning();
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_PROXY_CREATED',
+      actor,
+      summary: `Dodano bramkę proxy dla dodatku „${parsed.data.name}” (${check.host}).`,
+      details: { proxyId: id, host: check.host },
+    });
+
+    res.status(201).json({ proxy: sanitizeProxiedAddon(created!), serverTime: nowIso });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/addon/proxies/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(proxiedAddons).where(eq(proxiedAddons.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej bramki proxy.' });
+      return;
+    }
+
+    const parsed = updateProxiedAddonSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    let nextUrl = existing.upstreamManifestUrl;
+    if (parsed.data.upstreamManifestUrl !== undefined) {
+      const check = validateUpstreamManifestUrl(parsed.data.upstreamManifestUrl);
+      if (!check.valid || !check.manifestUrl) {
+        res.status(400).json({ error: check.reason || 'Nieprawidłowy adres manifestu źródłowego.' });
+        return;
+      }
+      nextUrl = check.manifestUrl;
+    }
+
+    const nextName = parsed.data.name ?? existing.name;
+    const nextEnabled = parsed.data.isEnabled === undefined ? existing.isEnabled : parsed.data.isEnabled;
+    const nowIso = new Date().toISOString();
+
+    const [updated] = await db
+      .update(proxiedAddons)
+      .set({
+        name: nextName,
+        upstreamManifestUrl: nextUrl,
+        isEnabled: nextEnabled,
+        updatedAt: nowIso,
+      })
+      .where(eq(proxiedAddons.id, existing.id))
+      .returning();
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_PROXY_UPDATED',
+      actor: getActor(req),
+      summary: `Zaktualizowano bramkę proxy „${nextName}” (${nextEnabled ? 'aktywna' : 'wyłączona'}).`,
+      details: { proxyId: existing.id, isEnabled: nextEnabled },
+    });
+
+    res.json({ proxy: sanitizeProxiedAddon(updated!), serverTime: nowIso });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/addon/proxies/:id/test', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(proxiedAddons).where(eq(proxiedAddons.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej bramki proxy.' });
+      return;
+    }
+
+    const check = validateUpstreamManifestUrl(existing.upstreamManifestUrl);
+    const nowIso = new Date().toISOString();
+    if (!check.valid || !check.manifestUrl) {
+      const reason = check.reason || 'Nieprawidłowy adres HTTPS.';
+      const [updated] = await db
+        .update(proxiedAddons)
+        .set({ lastStatus: 'error', lastCheckedAt: nowIso, lastError: reason, updatedAt: nowIso })
+        .where(eq(proxiedAddons.id, existing.id))
+        .returning();
+      res.json({
+        reachable: false,
+        latencyMs: 0,
+        message: reason,
+        proxy: sanitizeProxiedAddon(updated!),
+      });
+      return;
+    }
+
+    const result = await fetchUpstreamJson(check.manifestUrl, 10_000);
+    if (!result.ok || !result.data || typeof result.data !== 'object' || Array.isArray(result.data)) {
+      const errMsg = result.error || 'Nie udało się odczytać manifestu źródłowego.';
+      const [updated] = await db
+        .update(proxiedAddons)
+        .set({ lastStatus: 'error', lastCheckedAt: nowIso, lastError: errMsg, updatedAt: nowIso })
+        .where(eq(proxiedAddons.id, existing.id))
+        .returning();
+      res.json({
+        reachable: false,
+        latencyMs: result.latencyMs,
+        message: errMsg,
+        proxy: sanitizeProxiedAddon(updated!),
+      });
+      return;
+    }
+
+    const manifest = result.data as Record<string, unknown>;
+    const upstreamName = typeof manifest.name === 'string' ? manifest.name : existing.name;
+    const resources = Array.isArray(manifest.resources)
+      ? manifest.resources
+          .map((item) => (typeof item === 'string' ? item : String((item as Record<string, unknown>)?.name || '')))
+          .filter(Boolean)
+      : [];
+    const types = Array.isArray(manifest.types) ? manifest.types.map(String) : [];
+
+    const [updated] = await db
+      .update(proxiedAddons)
+      .set({ lastStatus: 'ok', lastCheckedAt: nowIso, lastError: null, updatedAt: nowIso })
+      .where(eq(proxiedAddons.id, existing.id))
+      .returning();
+
+    res.json({
+      reachable: true,
+      upstreamName,
+      resources,
+      types,
+      latencyMs: result.latencyMs,
+      message: `Połączono z „${upstreamName}” (${result.latencyMs} ms).`,
+      proxy: sanitizeProxiedAddon(updated!),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/addon/proxies/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(proxiedAddons).where(eq(proxiedAddons.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej bramki proxy.' });
+      return;
+    }
+
+    await db.delete(proxiedAddons).where(eq(proxiedAddons.id, existing.id));
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_PROXY_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto bramkę proxy „${existing.name}”.`,
+      details: { proxyId: existing.id },
+    });
+
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/addon/links/:accountId/revoke', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetAccountId = String(req.params.accountId || '');
+    const accountRows = await db.select().from(accounts).where(eq(accounts.id, targetAccountId)).limit(1);
+    const account = accountRows[0];
+
+    if (!account) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+
+    const tokenRows = await db
+      .select()
+      .from(addonTokens)
+      .where(eq(addonTokens.accountRefId, account.id))
+      .limit(1);
+    const token = tokenRows[0];
+
+    if (!token) {
+      res.status(404).json({ error: 'To konto nie posiada aktywnego linku dodatku.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    await db
+      .update(addonTokens)
+      .set({ isActive: false, revokedAt: nowIso })
+      .where(eq(addonTokens.id, token.id));
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_LINK_REVOKED',
+      actor: getActor(req),
+      accountRefId: account.id,
+      accountLogin: account.login,
+      summary: `Unieważniono link dodatku Nuvio dla konta ${account.login} (${token.tokenPrefix}...).`,
+      details: { prefix: token.tokenPrefix },
+    });
+
+    res.json({ ok: true, serverTime: nowIso });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/addon/preview/:accountId', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetAccountId = String(req.params.accountId || '');
+    const accountRows = await db.select().from(accounts).where(eq(accounts.id, targetAccountId)).limit(1);
+    const account = accountRows[0];
+
+    if (!account) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+
+    const [tokenRows, savedPublicUrl] = await Promise.all([
+      db
+        .select({ tokenPrefix: addonTokens.tokenPrefix })
+        .from(addonTokens)
+        .where(eq(addonTokens.accountRefId, account.id))
+        .limit(1),
+      resolveSavedAddonPublicUrl(db),
+    ]);
+
+    const rawPublicBaseUrl =
+      typeof req.query.publicBaseUrl === 'string' ? req.query.publicBaseUrl.trim() : '';
+    const overrideBaseUrl = rawPublicBaseUrl ? normalizePublicBaseUrl(rawPublicBaseUrl) : null;
+    const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl, savedPublicUrl);
+
+    res.json({
+      manifest: buildAccountManifest(account, baseUrl, tokenRows[0]?.tokenPrefix || 'preview'),
+      meta: buildStatusCardMeta(account, baseUrl),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin IPTV Playlist & Channel Management API
+// =========================================================
+async function recountPlaylistChannels(playlistId: string): Promise<number> {
+  const [agg] = await db
+    .select({ total: sql<number>`count(*)::int` })
+    .from(iptvChannels)
+    .where(eq(iptvChannels.playlistId, playlistId));
+  const total = Number(agg?.total || 0);
+  await db
+    .update(iptvPlaylists)
+    .set({ channelCount: total, updatedAt: new Date().toISOString() })
+    .where(eq(iptvPlaylists.id, playlistId));
+  return total;
+}
+
+async function batchInsertIptvChannels(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  playlistId: string,
+  items: Array<{
+    name: string;
+    groupTitle: string;
+    logoUrl: string;
+    tvgId: string;
+    streamUrl: string;
+    sortOrder: number;
+  }>,
+  nowIso: string,
+) {
+  const chunkSize = 250;
+  for (let i = 0; i < items.length; i += chunkSize) {
+    const chunk = items.slice(i, i + chunkSize).map((item) => ({
+      id: crypto.randomUUID(),
+      playlistId,
+      name: item.name,
+      groupTitle: item.groupTitle || 'Ogólne',
+      logoUrl: item.logoUrl || '',
+      tvgId: item.tvgId || '',
+      streamUrl: item.streamUrl,
+      sortOrder: item.sortOrder,
+      isEnabled: true,
+      createdAt: nowIso,
+    }));
+    if (chunk.length > 0) {
+      await tx.insert(iptvChannels).values(chunk);
+    }
+  }
+}
+
+app.get('/api/iptv/playlists', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const [playlistRows, groupRows, activeChannelAgg] = await Promise.all([
+      db.select().from(iptvPlaylists).orderBy(asc(iptvPlaylists.createdAt)),
+      db
+        .select({ groupTitle: iptvChannels.groupTitle, cnt: sql<number>`count(*)::int` })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+        .groupBy(iptvChannels.groupTitle)
+        .orderBy(asc(iptvChannels.groupTitle)),
+      db.select({ total: sql<number>`count(*)::int` }).from(iptvChannels),
+    ]);
+
+    const enabledChannels = groupRows.reduce((sum, r) => sum + Number(r.cnt || 0), 0);
+    res.json({
+      playlists: playlistRows.map(sanitizeIptvPlaylist),
+      summary: {
+        totalPlaylists: playlistRows.length,
+        enabledPlaylists: playlistRows.filter((p) => p.isEnabled).length,
+        totalChannels: Number(activeChannelAgg[0]?.total || 0),
+        enabledChannels,
+        groups: groupRows.map((g) => ({ name: g.groupTitle, count: Number(g.cnt || 0) })),
+      },
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/iptv/playlists', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const parsed = createIptvPlaylistSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    const { name, sourceType, isEnabled } = parsed.data;
+    const rawEpg = parsed.data.epgUrl.trim();
+    let epgUrl: string | null = null;
+    if (rawEpg) {
+      const epgCheck = validateExternalMediaUrl(rawEpg);
+      if (!epgCheck.valid) {
+        res.status(400).json({ error: epgCheck.reason || 'Nieprawidłowy adres EPG.' });
+        return;
+      }
+      epgUrl = epgCheck.url!.toString();
+    }
+
+    let effectiveSourceType = sourceType;
+    let sourceUrl: string | null = null;
+    let parsedChannels: ReturnType<typeof parseM3uPlaylist> = [];
+    let lastSyncError: string | null = null;
+    const nowIso = new Date().toISOString();
+    let lastSyncedAt: string | null = null;
+
+    const trimmedM3uContent = parsed.data.m3uContent.trim();
+    const looksLikeSingleUrl =
+      sourceType === 'm3u_text' &&
+      /^https?:\/\/\S+$/i.test(trimmedM3uContent) &&
+      !trimmedM3uContent.includes('\n');
+
+    if (sourceType === 'm3u_url' || looksLikeSingleUrl) {
+      effectiveSourceType = 'm3u_url';
+      const candidateUrl = sourceType === 'm3u_url' ? parsed.data.sourceUrl : trimmedM3uContent;
+      const urlCheck = validateExternalMediaUrl(candidateUrl);
+      if (!urlCheck.valid || !urlCheck.url) {
+        res.status(400).json({ error: urlCheck.reason || 'Podaj poprawny publiczny adres playlisty M3U.' });
+        return;
+      }
+      sourceUrl = urlCheck.url.toString();
+      const fetched = await fetchM3uContent(sourceUrl, 15_000);
+      if (!fetched.ok || !fetched.content) {
+        res.status(400).json({ error: fetched.error || 'Nie udało się pobrać playlisty M3U.' });
+        return;
+      }
+      parsedChannels = parseM3uPlaylist(fetched.content);
+      if (parsedChannels.length === 0) {
+        res.status(400).json({
+          error: 'Podany plik M3U nie zawiera żadnych prawidłowych kanałów (HTTP/HTTPS).',
+        });
+        return;
+      }
+      lastSyncedAt = nowIso;
+    } else if (sourceType === 'm3u_text') {
+      if (!trimmedM3uContent) {
+        res.status(400).json({ error: 'Wklej zawartość playlisty M3U.' });
+        return;
+      }
+      parsedChannels = parseM3uPlaylist(parsed.data.m3uContent);
+      if (parsedChannels.length === 0) {
+        res.status(400).json({
+          error: 'Wklejony tekst M3U nie zawiera żadnych prawidłowych linków HTTP/HTTPS do kanałów.',
+        });
+        return;
+      }
+      lastSyncedAt = nowIso;
+    }
+
+    const id = crypto.randomUUID();
+    const actor = getActor(req);
+
+    const created = await db.transaction(async (tx) => {
+      const [inserted] = await tx
+        .insert(iptvPlaylists)
+        .values({
+          id,
+          name,
+          sourceType: effectiveSourceType,
+          sourceUrl,
+          epgUrl,
+          isEnabled,
+          channelCount: parsedChannels.length,
+          lastSyncedAt,
+          lastSyncError,
+          createdBy: actor,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        })
+        .returning();
+
+      if (parsedChannels.length > 0) {
+        await batchInsertIptvChannels(tx, id, parsedChannels, nowIso);
+      }
+
+      await createAuditLog(tx, {
+        eventType: 'IPTV_PLAYLIST_CREATED',
+        actor,
+        summary: `Utworzono playlistę IPTV „${name}” (${parsedChannels.length} kanałów).`,
+        details: { playlistId: id, sourceType, channelCount: parsedChannels.length },
+      });
+
+      return inserted!;
+    });
+
+    res.status(201).json({
+      playlist: sanitizeIptvPlaylist(created),
+      importedChannels: parsedChannels.length,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/iptv/playlists/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(iptvPlaylists).where(eq(iptvPlaylists.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej playlisty IPTV.' });
+      return;
+    }
+
+    const parsed = updateIptvPlaylistSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    let nextSourceUrl = existing.sourceUrl;
+    if (parsed.data.sourceUrl !== undefined) {
+      const trimmed = parsed.data.sourceUrl.trim();
+      if (!trimmed) {
+        nextSourceUrl = null;
+      } else {
+        const check = validateExternalMediaUrl(trimmed);
+        if (!check.valid || !check.url) {
+          res.status(400).json({ error: check.reason || 'Nieprawidłowy adres playlisty M3U.' });
+          return;
+        }
+        nextSourceUrl = check.url.toString();
+      }
+    }
+
+    let nextEpgUrl = existing.epgUrl;
+    if (parsed.data.epgUrl !== undefined) {
+      const trimmed = parsed.data.epgUrl.trim();
+      if (!trimmed) {
+        nextEpgUrl = null;
+      } else {
+        const check = validateExternalMediaUrl(trimmed);
+        if (!check.valid || !check.url) {
+          res.status(400).json({ error: check.reason || 'Nieprawidłowy adres EPG.' });
+          return;
+        }
+        nextEpgUrl = check.url.toString();
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const [updated] = await db
+      .update(iptvPlaylists)
+      .set({
+        name: parsed.data.name ?? existing.name,
+        sourceUrl: nextSourceUrl,
+        epgUrl: nextEpgUrl,
+        isEnabled: parsed.data.isEnabled ?? existing.isEnabled,
+        updatedAt: nowIso,
+      })
+      .where(eq(iptvPlaylists.id, existing.id))
+      .returning();
+
+    res.json({ playlist: sanitizeIptvPlaylist(updated!), serverTime: nowIso });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/iptv/playlists/:id/sync', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(iptvPlaylists).where(eq(iptvPlaylists.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej playlisty IPTV.' });
+      return;
+    }
+    if (!existing.sourceUrl) {
+      res.status(400).json({ error: 'Ta playlista nie posiada adresu URL do automatycznego odświeżania.' });
+      return;
+    }
+
+    const fetched = await fetchM3uContent(existing.sourceUrl, 15_000);
+    const nowIso = new Date().toISOString();
+    if (!fetched.ok || !fetched.content) {
+      const errMsg = fetched.error || 'Nie udało się pobrać playlisty M3U.';
+      const [updated] = await db
+        .update(iptvPlaylists)
+        .set({ lastSyncError: errMsg, updatedAt: nowIso })
+        .where(eq(iptvPlaylists.id, existing.id))
+        .returning();
+      res.status(502).json({
+        error: errMsg,
+        playlist: sanitizeIptvPlaylist(updated!),
+      });
+      return;
+    }
+
+    const parsedChannels = parseM3uPlaylist(fetched.content);
+    if (parsedChannels.length === 0) {
+      const errMsg = 'Pobrany plik M3U nie zawiera żadnych prawidłowych kanałów.';
+      const [updated] = await db
+        .update(iptvPlaylists)
+        .set({ lastSyncError: errMsg, updatedAt: nowIso })
+        .where(eq(iptvPlaylists.id, existing.id))
+        .returning();
+      res.status(400).json({
+        error: errMsg,
+        playlist: sanitizeIptvPlaylist(updated!),
+      });
+      return;
+    }
+
+    const updated = await db.transaction(async (tx) => {
+      await tx.delete(iptvChannels).where(eq(iptvChannels.playlistId, existing.id));
+      await batchInsertIptvChannels(tx, existing.id, parsedChannels, nowIso);
+      const [row] = await tx
+        .update(iptvPlaylists)
+        .set({
+          channelCount: parsedChannels.length,
+          lastSyncedAt: nowIso,
+          lastSyncError: null,
+          updatedAt: nowIso,
+        })
+        .where(eq(iptvPlaylists.id, existing.id))
+        .returning();
+      return row!;
+    });
+
+    await createAuditLog(db, {
+      eventType: 'IPTV_PLAYLIST_SYNCED',
+      actor: getActor(req),
+      summary: `Odświeżono playlistę IPTV „${existing.name}” (${parsedChannels.length} kanałów).`,
+      details: { playlistId: existing.id, channelCount: parsedChannels.length },
+    });
+
+    res.json({
+      playlist: sanitizeIptvPlaylist(updated),
+      syncedChannels: parsedChannels.length,
+      latencyMs: fetched.latencyMs,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/iptv/playlists/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const existingRows = await db.select().from(iptvPlaylists).where(eq(iptvPlaylists.id, targetId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej playlisty IPTV.' });
+      return;
+    }
+
+    await db.delete(iptvPlaylists).where(eq(iptvPlaylists.id, existing.id));
+    await createAuditLog(db, {
+      eventType: 'IPTV_PLAYLIST_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto playlistę IPTV „${existing.name}”.`,
+      details: { playlistId: existing.id },
+    });
+
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/iptv/playlists/:id/channels', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const playlistId = String(req.params.id || '');
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    const group = typeof req.query.group === 'string' ? req.query.group.trim().slice(0, 80) : '';
+    const limitRaw = Number.parseInt(String(req.query.limit ?? '100'), 10);
+    const offsetRaw = Number.parseInt(String(req.query.offset ?? '0'), 10);
+    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, limitRaw)) : 100;
+    const offset = Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : 0;
+
+    const conditions = [eq(iptvChannels.playlistId, playlistId)];
+    if (group && group !== 'all') {
+      conditions.push(eq(iptvChannels.groupTitle, group));
+    }
+    if (search) {
+      const pattern = `%${search}%`;
+      conditions.push(or(ilike(iptvChannels.name, pattern), ilike(iptvChannels.groupTitle, pattern))!);
+    }
+
+    const [rows, countRows, groupRows] = await Promise.all([
+      db
+        .select()
+        .from(iptvChannels)
+        .where(and(...conditions))
+        .orderBy(asc(iptvChannels.sortOrder), asc(iptvChannels.name))
+        .limit(limit)
+        .offset(offset),
+      db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(iptvChannels)
+        .where(and(...conditions)),
+      db
+        .select({ name: iptvChannels.groupTitle, count: sql<number>`count(*)::int` })
+        .from(iptvChannels)
+        .where(eq(iptvChannels.playlistId, playlistId))
+        .groupBy(iptvChannels.groupTitle)
+        .orderBy(asc(iptvChannels.groupTitle)),
+    ]);
+
+    res.json({
+      channels: rows.map(sanitizeIptvChannel),
+      total: Number(countRows[0]?.total || 0),
+      groups: groupRows.map((g) => ({ name: g.name, count: Number(g.count || 0) })),
+      limit,
+      offset,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/iptv/playlists/:id/channels', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const playlistId = String(req.params.id || '');
+    const playlistRows = await db.select().from(iptvPlaylists).where(eq(iptvPlaylists.id, playlistId)).limit(1);
+    if (!playlistRows[0]) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanej playlisty IPTV.' });
+      return;
+    }
+
+    const parsed = createIptvChannelSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    const streamCheck = validateExternalMediaUrl(parsed.data.streamUrl);
+    if (!streamCheck.valid || !streamCheck.url) {
+      res.status(400).json({ error: streamCheck.reason || 'Nieprawidłowy adres strumienia.' });
+      return;
+    }
+
+    const logoUrl = parsed.data.logoUrl ? sanitizeLogoUrl(parsed.data.logoUrl) : '';
+    const [maxRow] = await db
+      .select({ maxOrder: sql<number>`COALESCE(MAX(${iptvChannels.sortOrder}), -1)::int` })
+      .from(iptvChannels)
+      .where(eq(iptvChannels.playlistId, playlistId));
+
+    const nowIso = new Date().toISOString();
+    const [created] = await db
+      .insert(iptvChannels)
+      .values({
+        id: crypto.randomUUID(),
+        playlistId,
+        name: parsed.data.name,
+        groupTitle: parsed.data.groupTitle || 'Ogólne',
+        logoUrl,
+        tvgId: parsed.data.tvgId || '',
+        streamUrl: streamCheck.url.toString(),
+        sortOrder: Number(maxRow?.maxOrder ?? -1) + 1,
+        isEnabled: parsed.data.isEnabled ?? true,
+        createdAt: nowIso,
+      })
+      .returning();
+
+    const channelCount = await recountPlaylistChannels(playlistId);
+    res.status(201).json({
+      channel: sanitizeIptvChannel(created!),
+      channelCount,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/iptv/channels/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const channelId = String(req.params.id || '');
+    const existingRows = await db.select().from(iptvChannels).where(eq(iptvChannels.id, channelId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego kanału.' });
+      return;
+    }
+
+    const parsed = updateIptvChannelSchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({ error: formatZodError(parsed.error) });
+      return;
+    }
+
+    let nextStreamUrl = existing.streamUrl;
+    if (parsed.data.streamUrl !== undefined) {
+      const check = validateExternalMediaUrl(parsed.data.streamUrl);
+      if (!check.valid || !check.url) {
+        res.status(400).json({ error: check.reason || 'Nieprawidłowy adres strumienia.' });
+        return;
+      }
+      nextStreamUrl = check.url.toString();
+    }
+
+    const nextLogoUrl =
+      parsed.data.logoUrl !== undefined ? sanitizeLogoUrl(parsed.data.logoUrl) : existing.logoUrl;
+
+    const [updated] = await db
+      .update(iptvChannels)
+      .set({
+        name: parsed.data.name ?? existing.name,
+        groupTitle:
+          parsed.data.groupTitle !== undefined ? parsed.data.groupTitle || 'Ogólne' : existing.groupTitle,
+        logoUrl: nextLogoUrl,
+        tvgId: parsed.data.tvgId ?? existing.tvgId,
+        streamUrl: nextStreamUrl,
+        isEnabled: parsed.data.isEnabled ?? existing.isEnabled,
+      })
+      .where(eq(iptvChannels.id, existing.id))
+      .returning();
+
+    res.json({ channel: sanitizeIptvChannel(updated!), serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/iptv/channels/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const channelId = String(req.params.id || '');
+    const existingRows = await db.select().from(iptvChannels).where(eq(iptvChannels.id, channelId)).limit(1);
+    const existing = existingRows[0];
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego kanału.' });
+      return;
+    }
+
+    await db.delete(iptvChannels).where(eq(iptvChannels.id, existing.id));
+    const channelCount = await recountPlaylistChannels(existing.playlistId);
+    res.json({ ok: true, channelCount, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/iptv/preview', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const [savedPublicUrl, groupRows, sampleChannels] = await Promise.all([
+      resolveSavedAddonPublicUrl(db),
+      db
+        .select({ groupTitle: iptvChannels.groupTitle, cnt: sql<number>`count(*)::int` })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+        .groupBy(iptvChannels.groupTitle)
+        .orderBy(asc(iptvChannels.groupTitle)),
+      db
+        .select({
+          id: iptvChannels.id,
+          name: iptvChannels.name,
+          groupTitle: iptvChannels.groupTitle,
+          logoUrl: iptvChannels.logoUrl,
+        })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+        .orderBy(asc(iptvPlaylists.createdAt), asc(iptvChannels.sortOrder))
+        .limit(12),
+    ]);
+
+    const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+    const groups = groupRows.map((g) => g.groupTitle);
+    const totalChannels = groupRows.reduce((s, g) => s + Number(g.cnt || 0), 0);
+
+    res.json({
+      manifest: buildIptvManifest(null, baseUrl, 'preview', groups, totalChannels),
+      sampleChannels,
+      effectiveBaseUrl: baseUrl,
+      totalChannels,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Mount public Stremio/Nuvio-compatible addon router
@@ -1972,7 +2701,7 @@ app.use(
     sanitizeSubscriptionHistory,
     computeStats,
     getClientIp,
-  })
+  }),
 );
 
 // Catch unknown API routes
@@ -1980,38 +2709,13 @@ app.all('/api/*', (_req, res) => {
   res.status(404).json({ error: 'Nie znaleziono zasobu API.' });
 });
 
-// Centralized error handler (no stack traces leaked)
+// Centralized error handler (no stack traces or internal DB details leaked)
 app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
-  console.error('[Nuvio API Error]:', err.message);
+  console.error('[Nuvio API Error]:', err);
   res.status(500).json({ error: 'Wystąpił wewnętrzny błąd serwera.' });
 });
 
 async function startServer() {
-  // Run initial expiration sweep on boot
-  try {
-    const initial = await processExpiredAccounts(db, nuvioAdapter, 'system-boot');
-    if (initial.expiredCount > 0) {
-      console.log(`[Nuvio] Oznaczono jako wygasłe konta przy starcie: ${initial.expiredCount}`);
-    }
-  } catch (err) {
-    console.error('[Nuvio] Błąd wstępnego sprawdzania wygaśnięć:', err);
-  }
-
-  const expirationTimer = setInterval(() => {
-    void processExpiredAccounts(db, nuvioAdapter, 'system').catch((err) => {
-      console.error('[Nuvio] Błąd cyklicznego sprawdzania wygaśnięć:', err);
-    });
-  }, config.expirationCheckIntervalMs);
-
-  // Clean up expired sessions periodically
-  const sessionTimer = setInterval(() => {
-    try {
-      purgeExpiredSessions();
-    } catch (err) {
-      console.error('[Nuvio] Błąd czyszczenia sesji:', err);
-    }
-  }, 15 * 60 * 1000);
-
   if (!config.isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
@@ -2033,14 +2737,13 @@ async function startServer() {
   }
 
   const server = app.listen(config.port, config.host, () => {
-    console.log(`[Nuvio Account Manager PRO] Serwer uruchomiony na http://${config.host}:${config.port} (${config.nodeEnv})`);
+    console.log(
+      `[Nuvio Account Manager PRO] Serwer uruchomiony na http://${config.host}:${config.port} (${config.nodeEnv})`,
+    );
   });
 
   const shutdown = () => {
-    clearInterval(expirationTimer);
-    clearInterval(sessionTimer);
     server.close(() => {
-      db.close();
       process.exit(0);
     });
   };

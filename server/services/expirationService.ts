@@ -1,7 +1,17 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
-import type { AccountRow } from '../db.ts';
+import { and, asc, eq, lte } from 'drizzle-orm';
+import type { AppDatabase } from '../../src/db/index.ts';
+import {
+  accounts,
+  addonTokens,
+  auditLogs,
+  notifications,
+  subscriptionHistory,
+} from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
+import { hashPassword } from '../security.ts';
+
+type DbExecutor = Pick<AppDatabase, 'insert' | 'update' | 'select'>;
 
 export interface ExpirationRunResult {
   expiredCount: number;
@@ -10,11 +20,13 @@ export interface ExpirationRunResult {
     login: string;
     accountId: string;
     integrationStatus: string;
+    passwordRotated: boolean;
+    addonRevoked: boolean;
   }>;
 }
 
-export function createAuditLog(
-  db: DatabaseSync,
+export async function createAuditLog(
+  db: DbExecutor,
   params: {
     eventType: string;
     actor: string;
@@ -22,26 +34,22 @@ export function createAuditLog(
     accountLogin?: string | null;
     summary: string;
     details?: Record<string, unknown>;
-  }
-): void {
-  const stmt = db.prepare(`
-    INSERT INTO audit_logs (id, event_type, actor, account_ref_id, account_login, summary, details_json, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(
-    crypto.randomUUID(),
-    params.eventType,
-    params.actor,
-    params.accountRefId ?? null,
-    params.accountLogin ?? null,
-    params.summary,
-    JSON.stringify(params.details ?? {}),
-    new Date().toISOString()
-  );
+  },
+): Promise<void> {
+  await db.insert(auditLogs).values({
+    id: crypto.randomUUID(),
+    eventType: params.eventType,
+    actor: params.actor,
+    accountRefId: params.accountRefId ?? null,
+    accountLogin: params.accountLogin ?? null,
+    summary: params.summary,
+    detailsJson: JSON.stringify(params.details ?? {}),
+    createdAt: new Date().toISOString(),
+  });
 }
 
-export function createSubscriptionHistory(
-  db: DatabaseSync,
+export async function createSubscriptionHistory(
+  db: DbExecutor,
   params: {
     accountRefId?: string | null;
     accountLogin: string;
@@ -51,154 +59,222 @@ export function createSubscriptionHistory(
     previousEndDate?: string | null;
     newEndDate?: string | null;
     performedBy: string;
-  }
-): void {
-  const stmt = db.prepare(`
-    INSERT INTO subscription_history (
-      id, account_ref_id, account_login, account_code, action, duration_days,
-      previous_end_date, new_end_date, performed_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-  stmt.run(
-    crypto.randomUUID(),
-    params.accountRefId ?? null,
-    params.accountLogin,
-    params.accountCode,
-    params.action,
-    params.durationDays ?? null,
-    params.previousEndDate ?? null,
-    params.newEndDate ?? null,
-    params.performedBy,
-    new Date().toISOString()
-  );
+  },
+): Promise<void> {
+  await db.insert(subscriptionHistory).values({
+    id: crypto.randomUUID(),
+    accountRefId: params.accountRefId ?? null,
+    accountLogin: params.accountLogin,
+    accountCode: params.accountCode,
+    action: params.action,
+    durationDays: params.durationDays ?? null,
+    previousEndDate: params.previousEndDate ?? null,
+    newEndDate: params.newEndDate ?? null,
+    performedBy: params.performedBy,
+    createdAt: new Date().toISOString(),
+  });
 }
 
-export function createNotification(
-  db: DatabaseSync,
+export async function createNotification(
+  db: DbExecutor,
   params: {
     type: 'warning' | 'expired' | 'info' | 'integration';
     title: string;
     message: string;
     accountRefId?: string | null;
     accountLogin?: string | null;
-  }
-): void {
-  const stmt = db.prepare(`
-    INSERT INTO notifications (id, type, title, message, account_ref_id, account_login, is_read, created_at)
-    VALUES (?, ?, ?, ?, ?, ?, 0, ?)
-  `);
-  stmt.run(
-    crypto.randomUUID(),
-    params.type,
-    params.title,
-    params.message,
-    params.accountRefId ?? null,
-    params.accountLogin ?? null,
-    new Date().toISOString()
-  );
+  },
+): Promise<void> {
+  await db.insert(notifications).values({
+    id: crypto.randomUUID(),
+    type: params.type,
+    title: params.title,
+    message: params.message,
+    accountRefId: params.accountRefId ?? null,
+    accountLogin: params.accountLogin ?? null,
+    isRead: false,
+    createdAt: new Date().toISOString(),
+  });
 }
 
 export async function processExpiredAccounts(
-  db: DatabaseSync,
+  db: AppDatabase,
   adapter: NuvioTVAdapter,
-  triggerActor = 'system'
+  triggerActor = 'system',
 ): Promise<ExpirationRunResult> {
   const nowIso = new Date().toISOString();
-  const findExpiredStmt = db.prepare(`
-    SELECT * FROM accounts
-    WHERE status = 'active' AND end_date <= ?
-    ORDER BY end_date ASC
-  `);
+  const expiredAccounts = await db
+    .select()
+    .from(accounts)
+    .where(and(eq(accounts.status, 'active'), lte(accounts.endDate, nowIso)))
+    .orderBy(asc(accounts.endDate));
 
-  const expiredAccounts = findExpiredStmt.all(nowIso) as unknown as AccountRow[];
   if (expiredAccounts.length === 0) {
     return { expiredCount: 0, processedAccounts: [] };
   }
 
-  const markExpiredStmt = db.prepare(`
-    UPDATE accounts
-    SET status = 'expired',
-        integration_status = ?,
-        last_integration_sync = ?,
-        updated_at = ?
-    WHERE id = ? AND status = 'active'
-  `);
-
+  const cfg = await adapter.getEffectiveConfig();
   const processedAccounts: ExpirationRunResult['processedAccounts'] = [];
 
   for (const account of expiredAccounts) {
-    const adapterResult = await adapter.blockAccount({
-      accountId: account.account_id,
-      login: account.login,
-      reason: 'subscription_expired',
-    });
+    const shouldRotate = cfg.rotatePasswordOnExpire;
+    const rotatedPassword = shouldRotate ? crypto.randomBytes(18).toString('base64url') : null;
+    const rotatedHash = rotatedPassword ? await hashPassword(rotatedPassword) : null;
+
+    const adapterResult = shouldRotate
+      ? await adapter.rotatePasswordAndLogout({
+          accountId: account.accountId,
+          login: account.login,
+          newPassword: rotatedPassword!,
+          reason: 'subscription_expired',
+          alsoBlock: cfg.blockOnExpire,
+        })
+      : await adapter.blockAccount({
+          accountId: account.accountId,
+          login: account.login,
+          reason: 'subscription_expired',
+        });
 
     const timestamp = new Date().toISOString();
-    const syncTime = adapterResult.executed ? timestamp : account.last_integration_sync;
+    const syncTime = adapterResult.executed ? timestamp : account.lastIntegrationSync;
 
-    db.exec('BEGIN IMMEDIATE;');
-    try {
-      const updateResult = markExpiredStmt.run(
-        adapterResult.integrationStatus,
-        syncTime,
-        timestamp,
-        account.id
-      );
+    let addonRevoked = false;
+    let updatedAny = false;
 
-      if (Number(updateResult.changes) === 0) {
-        db.exec('COMMIT;');
-        continue;
+    await db.transaction(async (tx) => {
+      const updateSet = shouldRotate
+        ? {
+            status: 'expired',
+            passwordHash: rotatedHash,
+            integrationStatus: adapterResult.integrationStatus,
+            lastIntegrationSync: syncTime,
+            updatedAt: timestamp,
+          }
+        : {
+            status: 'expired',
+            integrationStatus: adapterResult.integrationStatus,
+            lastIntegrationSync: syncTime,
+            updatedAt: timestamp,
+          };
+
+      const updatedRows = await tx
+        .update(accounts)
+        .set(updateSet)
+        .where(and(eq(accounts.id, account.id), eq(accounts.status, 'active')))
+        .returning({ id: accounts.id });
+
+      if (updatedRows.length === 0) {
+        return;
+      }
+      updatedAny = true;
+
+      if (cfg.revokeAddonOnExpire) {
+        const revokedRows = await tx
+          .update(addonTokens)
+          .set({ isActive: false, revokedAt: timestamp })
+          .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)))
+          .returning({ id: addonTokens.id });
+
+        addonRevoked = revokedRows.length > 0;
+        if (addonRevoked) {
+          await createAuditLog(tx, {
+            eventType: 'ADDON_LINK_REVOKED',
+            actor: triggerActor,
+            accountRefId: account.id,
+            accountLogin: account.login,
+            summary: `Automatycznie unieważniono link dodatku Nuvio dla konta ${account.login} po wygaśnięciu abonamentu.`,
+            details: {
+              accountId: account.accountId,
+              reason: 'subscription_expired',
+            },
+          });
+        }
       }
 
-      createSubscriptionHistory(db, {
+      if (shouldRotate) {
+        await createAuditLog(tx, {
+          eventType: 'PASSWORD_ROTATED_ON_EXPIRE',
+          actor: triggerActor,
+          accountRefId: account.id,
+          accountLogin: account.login,
+          summary: adapterResult.executed
+            ? `Automatycznie zmieniono hasło i wylogowano sesje konta ${account.login} po wygaśnięciu abonamentu.`
+            : `Zrotowano lokalny skrót hasła konta ${account.login} po wygaśnięciu abonamentu. ${adapterResult.message}`,
+          details: {
+            accountId: account.accountId,
+            reason: 'subscription_expired',
+            remoteExecuted: adapterResult.executed,
+            alsoBlocked: cfg.blockOnExpire,
+            integrationStatus: adapterResult.integrationStatus,
+          },
+        });
+      }
+
+      await createSubscriptionHistory(tx, {
         accountRefId: account.id,
         accountLogin: account.login,
-        accountCode: account.account_id,
-        action: 'Wygasł automatycznie',
-        durationDays: account.duration_days,
-        previousEndDate: account.end_date,
-        newEndDate: account.end_date,
+        accountCode: account.accountId,
+        action: shouldRotate ? 'Wygasł automatycznie (rotacja hasła)' : 'Wygasł automatycznie',
+        durationDays: account.durationDays,
+        previousEndDate: account.endDate,
+        newEndDate: account.endDate,
         performedBy: triggerActor,
       });
 
-      createAuditLog(db, {
+      await createAuditLog(tx, {
         eventType: 'AUTO_EXPIRE',
         actor: triggerActor,
         accountRefId: account.id,
         accountLogin: account.login,
         summary: `Abonament konta ${account.login} wygasł automatycznie.`,
         details: {
-          accountId: account.account_id,
+          accountId: account.accountId,
           previousStatus: 'active',
           newStatus: 'expired',
-          endedAt: account.end_date,
+          endedAt: account.endDate,
+          passwordRotated: shouldRotate,
+          addonRevoked,
           integrationExecuted: adapterResult.executed,
           integrationStatus: adapterResult.integrationStatus,
           integrationMessage: adapterResult.message,
         },
       });
 
-      createNotification(db, {
+      const extras: string[] = [];
+      if (shouldRotate) {
+        extras.push(
+          adapterResult.executed
+            ? 'Hasło zostało automatycznie zrotowane, a aktywne sesje wylogowane.'
+            : 'Lokalne hasło zostało zrotowane.',
+        );
+      }
+      if (addonRevoked) {
+        extras.push('Link dodatku Nuvio został unieważniony.');
+      }
+
+      await createNotification(tx, {
         type: 'expired',
         title: `Abonament wygasł: ${account.login}`,
-        message: adapterResult.executed
-          ? `Status konta ${account.login} (${account.account_id}) został zmieniony na wygasłe, a dostęp został zablokowany przez adapter Nuvio TV.`
-          : `Status konta ${account.login} (${account.account_id}) został zmieniony na wygasłe. ${adapterResult.message}`,
+        message: [
+          adapterResult.executed
+            ? `Status konta ${account.login} (${account.accountId}) został zmieniony na wygasłe, a dostęp został zablokowany przez adapter Nuvio TV.`
+            : `Status konta ${account.login} (${account.accountId}) został zmieniony na wygasłe. ${adapterResult.message}`,
+          ...extras,
+        ].join(' '),
         accountRefId: account.id,
         accountLogin: account.login,
       });
+    });
 
-      db.exec('COMMIT;');
-
+    if (updatedAny) {
       processedAccounts.push({
         id: account.id,
         login: account.login,
-        accountId: account.account_id,
+        accountId: account.accountId,
         integrationStatus: adapterResult.integrationStatus,
+        passwordRotated: shouldRotate,
+        addonRevoked,
       });
-    } catch (error) {
-      db.exec('ROLLBACK;');
-      throw error;
     }
   }
 

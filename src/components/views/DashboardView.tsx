@@ -52,8 +52,15 @@ export function DashboardView({
 
   if (!data) return null;
 
-  const { stats, expiringAccounts, activeCountdowns = [], recentLogs, integration } = data;
-  const primaryAccount = activeCountdowns[0] ?? expiringAccounts[0] ?? null;
+  const {
+    stats,
+    expiringAccounts,
+    activeCountdowns = [],
+    latestExpiredAccount = null,
+    recentLogs,
+    integration,
+  } = data;
+  const primaryAccount = activeCountdowns[0] ?? expiringAccounts[0] ?? latestExpiredAccount ?? null;
   const otherCountdowns = activeCountdowns.slice(1, 4);
 
   const kpis = [
@@ -123,13 +130,25 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* Live remaining time spotlight shown immediately on app launch */}
+      {/* Live remaining time spotlight shown immediately on app launch (even when expired) */}
       {primaryAccount ? (
-        <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-4 sm:p-5 space-y-4">
+        <section
+          className={`rounded-xl border p-4 sm:p-5 space-y-4 ${
+            primaryAccount.status === 'expired'
+              ? 'bg-red-950/25 border-red-800/60'
+              : 'bg-[#0B1323] border-[#1D2E4E]'
+          }`}
+        >
           <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
             <div className="min-w-0 space-y-1">
-              <div className="text-xs font-medium text-[#60A5FA]">
-                Pozostały czas (na żywo)
+              <div
+                className={`text-xs font-medium ${
+                  primaryAccount.status === 'expired' ? 'text-red-300' : 'text-[#60A5FA]'
+                }`}
+              >
+                {primaryAccount.status === 'expired'
+                  ? 'Abonament wygasł — odliczanie zakończone'
+                  : 'Pozostały czas (na żywo)'}
               </div>
               <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-base">
                 <span className="font-bold text-[#E6ECF5] truncate">{primaryAccount.login}</span>

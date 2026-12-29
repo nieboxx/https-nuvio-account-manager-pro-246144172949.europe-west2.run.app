@@ -1,10 +1,12 @@
 import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import { eq } from 'drizzle-orm';
 import type { AppConfig } from '../config.ts';
-import type { IntegrationSettingsRow, IntegrationStatus } from '../db.ts';
+import type { AppDatabase } from '../../src/db/index.ts';
+import { integrationSettings } from '../../src/db/schema.ts';
 import { validateExternalHttpsUrl } from '../security.ts';
 
 export type NuvioIntegrationMode = 'disabled' | 'supabase_admin' | 'custom_http';
+export type IntegrationStatus = 'not_configured' | 'synced' | 'pending_manual' | 'error';
 
 export interface NuvioAccountPayload {
   accountId: string;
@@ -40,6 +42,8 @@ export interface NuvioAdapterInfo {
   timeoutMs: number;
   blockOnExpire: boolean;
   unblockOnRenew: boolean;
+  rotatePasswordOnExpire: boolean;
+  revokeAddonOnExpire: boolean;
   statusLabel: string;
   description: string;
   capabilities: {
@@ -47,6 +51,7 @@ export interface NuvioAdapterInfo {
     unblockAccount: boolean;
     syncAccount: boolean;
     healthCheck: boolean;
+    rotatePassword: boolean;
   };
   requiredEnvVars: Array<{
     name: string;
@@ -67,15 +72,24 @@ export interface ResolvedNuvioConfig {
   timeoutMs: number;
   blockOnExpire: boolean;
   unblockOnRenew: boolean;
+  rotatePasswordOnExpire: boolean;
+  revokeAddonOnExpire: boolean;
   updatedAt: string | null;
   updatedBy: string | null;
 }
 
 export interface NuvioTVAdapter {
-  getInfo(): NuvioAdapterInfo;
-  getEffectiveConfig(): ResolvedNuvioConfig;
+  getInfo(): Promise<NuvioAdapterInfo>;
+  getEffectiveConfig(): Promise<ResolvedNuvioConfig>;
   blockAccount(payload: { accountId: string; login: string; reason: string }): Promise<NuvioActionResult>;
   unblockAccount(payload: { accountId: string; login: string; reason: string }): Promise<NuvioActionResult>;
+  rotatePasswordAndLogout(payload: {
+    accountId: string;
+    login: string;
+    newPassword: string;
+    reason: string;
+    alsoBlock?: boolean;
+  }): Promise<NuvioActionResult>;
   syncAccount(payload: NuvioAccountPayload): Promise<NuvioActionResult>;
   healthCheck(): Promise<NuvioHealthResult>;
 }
@@ -150,15 +164,14 @@ async function readShortResponseError(response: Response): Promise<string> {
 
 export class DynamicNuvioAdapter implements NuvioTVAdapter {
   private readonly envConfig: AppConfig;
-  private readonly db: DatabaseSync;
+  private readonly db: AppDatabase;
 
-  constructor(envConfig: AppConfig, db: DatabaseSync) {
+  constructor(envConfig: AppConfig, db: AppDatabase) {
     this.envConfig = envConfig;
     this.db = db;
   }
 
-  getEffectiveConfig(): ResolvedNuvioConfig {
-    // Environment variables always override database settings when explicitly enabled
+  async getEffectiveConfig(): Promise<ResolvedNuvioConfig> {
     if (this.envConfig.nuvio.enabled) {
       return {
         mode: this.envConfig.nuvio.mode,
@@ -169,46 +182,58 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         timeoutMs: this.envConfig.nuvio.timeoutMs,
         blockOnExpire: true,
         unblockOnRenew: true,
+        rotatePasswordOnExpire: false,
+        revokeAddonOnExpire: false,
         updatedAt: null,
         updatedBy: 'zmienne środowiskowe',
       };
     }
 
-    const row = this.db
-      .prepare("SELECT * FROM integration_settings WHERE id = 'nuvio'")
-      .get() as unknown as IntegrationSettingsRow | undefined;
+    const rows = await this.db
+      .select()
+      .from(integrationSettings)
+      .where(eq(integrationSettings.id, 'nuvio'))
+      .limit(1);
+    const row = rows[0];
 
     if (!row || row.mode === 'disabled') {
       return {
         mode: 'disabled',
         source: row ? 'database' : 'none',
-        baseUrl: row ? normalizeBaseUrl(row.base_url) : '',
-        apiKey: row ? row.api_key : '',
-        webhookSecret: row ? row.webhook_secret : '',
-        timeoutMs: row ? row.timeout_ms : this.envConfig.nuvio.timeoutMs,
-        blockOnExpire: row ? row.block_on_expire === 1 : true,
-        unblockOnRenew: row ? row.unblock_on_renew === 1 : true,
-        updatedAt: row ? row.updated_at : null,
-        updatedBy: row ? row.updated_by : null,
+        baseUrl: row ? normalizeBaseUrl(row.baseUrl) : '',
+        apiKey: row ? row.apiKey : '',
+        webhookSecret: row ? row.webhookSecret : '',
+        timeoutMs: row ? row.timeoutMs : this.envConfig.nuvio.timeoutMs,
+        blockOnExpire: row ? row.blockOnExpire : true,
+        unblockOnRenew: row ? row.unblockOnRenew : true,
+        rotatePasswordOnExpire: row ? row.rotatePasswordOnExpire : false,
+        revokeAddonOnExpire: row ? row.revokeAddonOnExpire : false,
+        updatedAt: row ? row.updatedAt : null,
+        updatedBy: row ? row.updatedBy : null,
       };
     }
 
+    const mode: NuvioIntegrationMode =
+      row.mode === 'supabase_admin' || row.mode === 'custom_http' ? row.mode : 'disabled';
+
     return {
-      mode: row.mode,
+      mode,
       source: 'database',
-      baseUrl: normalizeBaseUrl(row.base_url),
-      apiKey: row.api_key,
-      webhookSecret: row.webhook_secret,
-      timeoutMs: row.timeout_ms,
-      blockOnExpire: row.block_on_expire === 1,
-      unblockOnRenew: row.unblock_on_renew === 1,
-      updatedAt: row.updated_at,
-      updatedBy: row.updated_by,
+      baseUrl: normalizeBaseUrl(row.baseUrl),
+      apiKey: row.apiKey,
+      webhookSecret: row.webhookSecret,
+      timeoutMs: row.timeoutMs,
+      blockOnExpire: row.blockOnExpire,
+      unblockOnRenew: row.unblockOnRenew,
+      rotatePasswordOnExpire: row.rotatePasswordOnExpire,
+      revokeAddonOnExpire: row.revokeAddonOnExpire,
+      updatedAt: row.updatedAt,
+      updatedBy: row.updatedBy,
     };
   }
 
-  getInfo(): NuvioAdapterInfo {
-    const cfg = this.getEffectiveConfig();
+  async getInfo(): Promise<NuvioAdapterInfo> {
+    const cfg = await this.getEffectiveConfig();
     const envVars = buildRequiredEnvList(this.envConfig);
 
     if (cfg.mode === 'disabled') {
@@ -224,6 +249,8 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         timeoutMs: cfg.timeoutMs,
         blockOnExpire: cfg.blockOnExpire,
         unblockOnRenew: cfg.unblockOnRenew,
+        rotatePasswordOnExpire: cfg.rotatePasswordOnExpire,
+        revokeAddonOnExpire: cfg.revokeAddonOnExpire,
         statusLabel: 'Integracja wyłączona',
         description:
           'Konta wygasłe są oznaczane lokalnie jako wymagające blokady ręcznej. Skonfiguruj tryb Nuvio TV / Supabase Admin API lub własny Webhook HTTP poniżej, aby włączyć automatyczną synchronizację.',
@@ -232,6 +259,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           unblockAccount: false,
           syncAccount: false,
           healthCheck: false,
+          rotatePassword: false,
         },
         requiredEnvVars: envVars,
         documentationNote:
@@ -255,6 +283,8 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         timeoutMs: cfg.timeoutMs,
         blockOnExpire: cfg.blockOnExpire,
         unblockOnRenew: cfg.unblockOnRenew,
+        rotatePasswordOnExpire: cfg.rotatePasswordOnExpire,
+        revokeAddonOnExpire: cfg.revokeAddonOnExpire,
         statusLabel: 'Błędny adres URL API',
         description: urlCheck.reason || 'Podaj poprawny publiczny adres HTTPS.',
         capabilities: {
@@ -262,6 +292,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           unblockAccount: false,
           syncAccount: false,
           healthCheck: false,
+          rotatePassword: false,
         },
         requiredEnvVars: envVars,
         documentationNote:
@@ -284,6 +315,8 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         timeoutMs: cfg.timeoutMs,
         blockOnExpire: cfg.blockOnExpire,
         unblockOnRenew: cfg.unblockOnRenew,
+        rotatePasswordOnExpire: cfg.rotatePasswordOnExpire,
+        revokeAddonOnExpire: cfg.revokeAddonOnExpire,
         statusLabel: 'Brak klucza Service Role',
         description:
           'Tryb Nuvio TV / Supabase Admin API wymaga zapisania klucza administracyjnego (Service Role Key). Publiczny klucz publishable nie pozwala na blokowanie użytkowników.',
@@ -292,6 +325,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           unblockAccount: false,
           syncAccount: false,
           healthCheck: false,
+          rotatePassword: false,
         },
         requiredEnvVars: envVars,
         documentationNote:
@@ -314,6 +348,8 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
       timeoutMs: cfg.timeoutMs,
       blockOnExpire: cfg.blockOnExpire,
       unblockOnRenew: cfg.unblockOnRenew,
+      rotatePasswordOnExpire: cfg.rotatePasswordOnExpire,
+      revokeAddonOnExpire: cfg.revokeAddonOnExpire,
       statusLabel: isSupabase ? 'Aktywny: Nuvio TV / Supabase Admin' : 'Aktywny: Webhook HTTP',
       description: isSupabase
         ? `Połączono z ${urlCheck.url.hostname} przy użyciu endpointów /auth/v1/admin/users.`
@@ -323,6 +359,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         unblockAccount: cfg.unblockOnRenew,
         syncAccount: true,
         healthCheck: true,
+        rotatePassword: true,
       },
       requiredEnvVars: envVars,
       documentationNote: isSupabase
@@ -334,32 +371,21 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
   }
 
   async healthCheck(): Promise<NuvioHealthResult> {
-    const cfg = this.getEffectiveConfig();
+    const cfg = await this.getEffectiveConfig();
     if (cfg.mode === 'disabled') {
-      return {
-        reachable: false,
-        message: 'Integracja z Nuvio TV jest obecnie wyłączona.',
-      };
+      return { reachable: false, message: 'Integracja z Nuvio TV jest obecnie wyłączona.' };
     }
 
     const urlCheck = validateExternalHttpsUrl(cfg.baseUrl);
     if (!urlCheck.valid || !urlCheck.url) {
-      return {
-        reachable: false,
-        message: urlCheck.reason || 'Nieprawidłowy adres URL integracji.',
-      };
+      return { reachable: false, message: urlCheck.reason || 'Nieprawidłowy adres URL integracji.' };
     }
 
     const started = Date.now();
-
     if (cfg.mode === 'supabase_admin') {
       if (!cfg.apiKey) {
-        return {
-          reachable: false,
-          message: 'Brak klucza administracyjnego (Service Role Key).',
-        };
+        return { reachable: false, message: 'Brak klucza administracyjnego (Service Role Key).' };
       }
-
       const healthUrl = `${cfg.baseUrl}/auth/v1/health`;
       try {
         const response = await fetch(healthUrl, {
@@ -373,7 +399,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           signal: AbortSignal.timeout(cfg.timeoutMs),
         });
         const latencyMs = Date.now() - started;
-
         if (!response.ok) {
           const detail = await readShortResponseError(response);
           return {
@@ -383,7 +408,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
             message: `Serwer odpowiedział kodem HTTP ${response.status}${detail ? `: ${detail}` : '.'}`,
           };
         }
-
         return {
           reachable: true,
           httpStatus: response.status,
@@ -391,15 +415,10 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           message: `Połączenie z ${urlCheck.url.hostname} działa poprawnie (${latencyMs} ms). Pamiętaj, że blokowanie kont wymaga klucza Service Role.`,
         };
       } catch (err) {
-        return {
-          reachable: false,
-          latencyMs: Date.now() - started,
-          message: formatFetchError(err),
-        };
+        return { reachable: false, latencyMs: Date.now() - started, message: formatFetchError(err) };
       }
     }
 
-    // custom_http webhook ping
     const payload = JSON.stringify({
       event: 'ping',
       source: 'nuvio-account-manager-pro',
@@ -409,7 +428,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
   }
 
   async blockAccount(payload: { accountId: string; login: string; reason: string }): Promise<NuvioActionResult> {
-    const cfg = this.getEffectiveConfig();
+    const cfg = await this.getEffectiveConfig();
     if (cfg.mode === 'disabled' || !cfg.blockOnExpire) {
       return {
         executed: false,
@@ -418,46 +437,131 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           'Integracja blokowania nie jest aktywna — konto oznaczono lokalnie i wymaga ręcznej blokady po stronie operatora Nuvio TV.',
       };
     }
-
     if (cfg.mode === 'supabase_admin') {
       return this.executeSupabaseBan(cfg, payload.accountId, true, '876000h');
     }
-
     return this.sendWebhookEvent(cfg, {
       event: 'account.block',
       accountId: payload.accountId,
       login: payload.login,
       reason: payload.reason,
       timestamp: new Date().toISOString(),
-    }, 'pending_manual');
+    });
   }
 
   async unblockAccount(payload: { accountId: string; login: string; reason: string }): Promise<NuvioActionResult> {
-    const cfg = this.getEffectiveConfig();
+    const cfg = await this.getEffectiveConfig();
     if (cfg.mode === 'disabled' || !cfg.unblockOnRenew) {
       return {
         executed: false,
         integrationStatus: 'not_configured',
-        message:
-          'Zmiana zapisana lokalnie. Automatyczne odblokowanie w Nuvio TV jest wyłączone.',
+        message: 'Zmiana zapisana lokalnie. Automatyczne odblokowanie w Nuvio TV jest wyłączone.',
       };
     }
-
     if (cfg.mode === 'supabase_admin') {
       return this.executeSupabaseBan(cfg, payload.accountId, false, 'none');
     }
-
     return this.sendWebhookEvent(cfg, {
       event: 'account.unblock',
       accountId: payload.accountId,
       login: payload.login,
       reason: payload.reason,
       timestamp: new Date().toISOString(),
-    }, 'not_configured');
+    });
+  }
+
+  async rotatePasswordAndLogout(payload: {
+    accountId: string;
+    login: string;
+    newPassword: string;
+    reason: string;
+    alsoBlock?: boolean;
+  }): Promise<NuvioActionResult> {
+    const cfg = await this.getEffectiveConfig();
+    if (cfg.mode === 'disabled') {
+      return {
+        executed: false,
+        integrationStatus: 'pending_manual',
+        message:
+          'Hasło zmieniono lokalnie w panelu. Zdalna zmiana hasła i wylogowanie wymagają aktywnego trybu Supabase Admin lub webhooka.',
+      };
+    }
+
+    if (cfg.mode === 'supabase_admin') {
+      const urlCheck = validateExternalHttpsUrl(cfg.baseUrl);
+      if (!urlCheck.valid || !cfg.apiKey) {
+        return {
+          executed: false,
+          integrationStatus: 'error',
+          message: urlCheck.reason || 'Brak klucza Service Role do zmiany hasła.',
+        };
+      }
+      if (!UUID_REGEX.test(payload.accountId)) {
+        return {
+          executed: false,
+          integrationStatus: 'pending_manual',
+          message:
+            'Hasło zmieniono lokalnie. Aby zrotować hasło i wylogować konto w Supabase Admin, ustaw UUID użytkownika jako identyfikator konta.',
+        };
+      }
+
+      const started = Date.now();
+      const targetUrl = `${cfg.baseUrl}/auth/v1/admin/users/${encodeURIComponent(payload.accountId)}`;
+      const bodyPayload: Record<string, string> = { password: payload.newPassword };
+      if (payload.alsoBlock) bodyPayload.ban_duration = '876000h';
+
+      try {
+        const response = await fetch(targetUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            apikey: cfg.apiKey,
+            Authorization: `Bearer ${cfg.apiKey}`,
+            Accept: 'application/json',
+          },
+          body: JSON.stringify(bodyPayload),
+          redirect: 'error',
+          signal: AbortSignal.timeout(cfg.timeoutMs),
+        });
+        const latencyMs = Date.now() - started;
+        if (!response.ok) {
+          const detail = await readShortResponseError(response);
+          return {
+            executed: false,
+            integrationStatus: 'error',
+            httpStatus: response.status,
+            latencyMs,
+            message: `Nie udało się zmienić hasła i wylogować konta (HTTP ${response.status})${detail ? `: ${detail}` : '.'}`,
+          };
+        }
+        return {
+          executed: true,
+          integrationStatus: 'synced',
+          httpStatus: response.status,
+          latencyMs,
+          message: payload.alsoBlock
+            ? `Zmieniono hasło, unieważniono sesje i zablokowano konto w Nuvio TV / Supabase Auth (${latencyMs} ms).`
+            : `Zmieniono hasło i unieważniono aktywne sesje w Nuvio TV / Supabase Auth (${latencyMs} ms).`,
+        };
+      } catch (err) {
+        return { executed: false, integrationStatus: 'error', latencyMs: Date.now() - started, message: formatFetchError(err) };
+      }
+    }
+
+    return this.sendWebhookEvent(cfg, {
+      event: 'account.expire_reset',
+      accountId: payload.accountId,
+      login: payload.login,
+      newPassword: payload.newPassword,
+      revokeSessions: true,
+      block: Boolean(payload.alsoBlock),
+      reason: payload.reason,
+      timestamp: new Date().toISOString(),
+    });
   }
 
   async syncAccount(payload: NuvioAccountPayload): Promise<NuvioActionResult> {
-    const cfg = this.getEffectiveConfig();
+    const cfg = await this.getEffectiveConfig();
     if (cfg.mode === 'disabled') {
       return {
         executed: false,
@@ -475,13 +579,11 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           message: urlCheck.reason || 'Brak klucza Service Role do synchronizacji z Nuvio TV.',
         };
       }
-
       if (!UUID_REGEX.test(payload.accountId)) {
         return {
           executed: false,
           integrationStatus: 'pending_manual',
-          message:
-            'W trybie Supabase Admin pole „Identyfikator konta” musi być UUID użytkownika z Nuvio / Supabase Auth.',
+          message: 'W trybie Supabase Admin pole „Identyfikator konta” musi być UUID użytkownika z Nuvio / Supabase Auth.',
         };
       }
 
@@ -499,7 +601,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           signal: AbortSignal.timeout(cfg.timeoutMs),
         });
         const latencyMs = Date.now() - started;
-
         if (!response.ok) {
           const detail = await readShortResponseError(response);
           return {
@@ -514,16 +615,9 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         const data = (await response.json()) as { banned_until?: string | null };
         const remotelyBanned = Boolean(data.banned_until && Date.parse(data.banned_until) > Date.now());
         const shouldBeBanned = payload.status !== 'active';
-
         if (remotelyBanned !== shouldBeBanned) {
-          return this.executeSupabaseBan(
-            cfg,
-            payload.accountId,
-            shouldBeBanned,
-            shouldBeBanned ? '876000h' : 'none'
-          );
+          return this.executeSupabaseBan(cfg, payload.accountId, shouldBeBanned, shouldBeBanned ? '876000h' : 'none');
         }
-
         return {
           executed: true,
           integrationStatus: 'synced',
@@ -532,12 +626,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           message: `Stan konta zgodny z Nuvio TV (${shouldBeBanned ? 'zablokowane' : 'aktywne'}, ${latencyMs} ms).`,
         };
       } catch (err) {
-        return {
-          executed: false,
-          integrationStatus: 'error',
-          latencyMs: Date.now() - started,
-          message: formatFetchError(err),
-        };
+        return { executed: false, integrationStatus: 'error', latencyMs: Date.now() - started, message: formatFetchError(err) };
       }
     }
 
@@ -548,30 +637,24 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
       status: payload.status,
       endDate: payload.endDate,
       timestamp: new Date().toISOString(),
-    }, 'not_configured');
+    });
   }
 
   private async executeSupabaseBan(
     cfg: ResolvedNuvioConfig,
     accountId: string,
     block: boolean,
-    banDuration: '876000h' | 'none'
+    banDuration: '876000h' | 'none',
   ): Promise<NuvioActionResult> {
     const urlCheck = validateExternalHttpsUrl(cfg.baseUrl);
     if (!urlCheck.valid || !cfg.apiKey) {
-      return {
-        executed: false,
-        integrationStatus: 'error',
-        message: urlCheck.reason || 'Brak klucza Service Role.',
-      };
+      return { executed: false, integrationStatus: 'error', message: urlCheck.reason || 'Brak klucza Service Role.' };
     }
-
     if (!UUID_REGEX.test(accountId)) {
       return {
         executed: false,
         integrationStatus: 'pending_manual',
-        message:
-          'Aby automatycznie zablokować/odblokować konto przez Supabase Admin API, ustaw poprawny UUID użytkownika jako identyfikator konta.',
+        message: 'Aby automatycznie zablokować/odblokować konto przez Supabase Admin API, ustaw poprawny UUID użytkownika jako identyfikator konta.',
       };
     }
 
@@ -591,7 +674,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         signal: AbortSignal.timeout(cfg.timeoutMs),
       });
       const latencyMs = Date.now() - started;
-
       if (!response.ok) {
         const detail = await readShortResponseError(response);
         return {
@@ -602,7 +684,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           message: `Odmowa lub błąd API Nuvio/Supabase (HTTP ${response.status})${detail ? `: ${detail}` : '.'}`,
         };
       }
-
       return {
         executed: true,
         integrationStatus: 'synced',
@@ -613,12 +694,7 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           : `Blokada konta została zdjęta w Nuvio TV / Supabase Auth (${latencyMs} ms).`,
       };
     } catch (err) {
-      return {
-        executed: false,
-        integrationStatus: 'error',
-        latencyMs: Date.now() - started,
-        message: formatFetchError(err),
-      };
+      return { executed: false, integrationStatus: 'error', latencyMs: Date.now() - started, message: formatFetchError(err) };
     }
   }
 
@@ -626,19 +702,15 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
     cfg: ResolvedNuvioConfig,
     body: string,
     hostname: string,
-    started: number
+    started: number,
   ): Promise<NuvioHealthResult> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
       Accept: 'application/json',
       'X-Nuvio-Event': 'ping',
     };
-    if (cfg.apiKey) {
-      headers.Authorization = `Bearer ${cfg.apiKey}`;
-    }
-    if (cfg.webhookSecret) {
-      headers['X-Nuvio-Signature-256'] = `sha256=${signWebhookBody(cfg.webhookSecret, body)}`;
-    }
+    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    if (cfg.webhookSecret) headers['X-Nuvio-Signature-256'] = `sha256=${signWebhookBody(cfg.webhookSecret, body)}`;
 
     try {
       const response = await fetch(cfg.baseUrl, {
@@ -665,26 +737,17 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         message: `Webhook ${hostname} potwierdził odbiór testowego zdarzenia ping (HTTP ${response.status}, ${latencyMs} ms).`,
       };
     } catch (err) {
-      return {
-        reachable: false,
-        latencyMs: Date.now() - started,
-        message: formatFetchError(err),
-      };
+      return { reachable: false, latencyMs: Date.now() - started, message: formatFetchError(err) };
     }
   }
 
   private async sendWebhookEvent(
     cfg: ResolvedNuvioConfig,
     eventPayload: Record<string, unknown>,
-    fallbackStatus: IntegrationStatus
   ): Promise<NuvioActionResult> {
     const urlCheck = validateExternalHttpsUrl(cfg.baseUrl);
     if (!urlCheck.valid) {
-      return {
-        executed: false,
-        integrationStatus: 'error',
-        message: urlCheck.reason || 'Nieprawidłowy adres URL webhooka.',
-      };
+      return { executed: false, integrationStatus: 'error', message: urlCheck.reason || 'Nieprawidłowy adres URL webhooka.' };
     }
 
     const body = JSON.stringify(eventPayload);
@@ -693,12 +756,8 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
       Accept: 'application/json',
       'X-Nuvio-Event': String(eventPayload.event || 'account.event'),
     };
-    if (cfg.apiKey) {
-      headers.Authorization = `Bearer ${cfg.apiKey}`;
-    }
-    if (cfg.webhookSecret) {
-      headers['X-Nuvio-Signature-256'] = `sha256=${signWebhookBody(cfg.webhookSecret, body)}`;
-    }
+    if (cfg.apiKey) headers.Authorization = `Bearer ${cfg.apiKey}`;
+    if (cfg.webhookSecret) headers['X-Nuvio-Signature-256'] = `sha256=${signWebhookBody(cfg.webhookSecret, body)}`;
 
     const started = Date.now();
     try {
@@ -710,7 +769,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         signal: AbortSignal.timeout(cfg.timeoutMs),
       });
       const latencyMs = Date.now() - started;
-
       if (!response.ok) {
         const detail = await readShortResponseError(response);
         return {
@@ -721,7 +779,6 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
           message: `Webhook odrzucił zdarzenie (HTTP ${response.status})${detail ? `: ${detail}` : '.'}`,
         };
       }
-
       return {
         executed: true,
         integrationStatus: 'synced',
@@ -730,16 +787,11 @@ export class DynamicNuvioAdapter implements NuvioTVAdapter {
         message: `Zdarzenie wysłano do webhooka (HTTP ${response.status}, ${latencyMs} ms).`,
       };
     } catch (err) {
-      return {
-        executed: false,
-        integrationStatus: fallbackStatus === 'pending_manual' ? 'error' : 'error',
-        latencyMs: Date.now() - started,
-        message: formatFetchError(err),
-      };
+      return { executed: false, integrationStatus: 'error', latencyMs: Date.now() - started, message: formatFetchError(err) };
     }
   }
 }
 
-export function createNuvioAdapter(config: AppConfig, db: DatabaseSync): NuvioTVAdapter {
+export function createNuvioAdapter(config: AppConfig, db: AppDatabase): NuvioTVAdapter {
   return new DynamicNuvioAdapter(config, db);
 }

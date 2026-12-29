@@ -48,6 +48,8 @@ export function IntegrationView({ onSelectAccount, onToast }: IntegrationViewPro
   const [timeoutMs, setTimeoutMs] = useState(8000);
   const [blockOnExpire, setBlockOnExpire] = useState(true);
   const [unblockOnRenew, setUnblockOnRenew] = useState(true);
+  const [rotatePasswordOnExpire, setRotatePasswordOnExpire] = useState(false);
+  const [revokeAddonOnExpire, setRevokeAddonOnExpire] = useState(false);
 
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
@@ -70,6 +72,8 @@ export function IntegrationView({ onSelectAccount, onToast }: IntegrationViewPro
     setTimeoutMs(next.timeoutMs || 8000);
     setBlockOnExpire(next.blockOnExpire);
     setUnblockOnRenew(next.unblockOnRenew);
+    setRotatePasswordOnExpire(Boolean(next.rotatePasswordOnExpire));
+    setRevokeAddonOnExpire(Boolean(next.revokeAddonOnExpire));
     setApiKeyInput('');
     setWebhookSecretInput('');
     setClearApiKey(false);
@@ -111,6 +115,8 @@ export function IntegrationView({ onSelectAccount, onToast }: IntegrationViewPro
         timeoutMs,
         blockOnExpire,
         unblockOnRenew,
+        rotatePasswordOnExpire,
+        revokeAddonOnExpire,
       });
       setInfo(res.integration);
       hydrateForm(res.integration);
@@ -497,6 +503,45 @@ export function IntegrationView({ onSelectAccount, onToast }: IntegrationViewPro
             </div>
           </div>
         )}
+
+        {/* Expiration security automation (available in all modes) */}
+        <div className="space-y-3 pt-2 border-t border-[#1D2E4E]">
+          <div>
+            <h3 className="text-xs font-semibold text-[#E6ECF5]">
+              Automatyzacja po wygaśnięciu abonamentu
+            </h3>
+            <p className="text-[11px] text-slate-400 mt-0.5 leading-relaxed">
+              Lokalny skrót hasła (scrypt) i link dodatku Nuvio działają zawsze. Zdalna zmiana hasła i wylogowanie aktywnych sesji wymagają trybu Supabase Admin API (klucz <span className="font-mono">service_role</span>) lub własnego webhooka HTTPS.
+            </p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={envLocked}
+                checked={rotatePasswordOnExpire}
+                onChange={(e) => setRotatePasswordOnExpire(e.target.checked)}
+                className="mt-0.5 accent-[#2563EB]"
+              />
+              <span className="text-xs text-slate-300 leading-relaxed">
+                Automatycznie zmieniaj hasło i wylogowuj po wygaśnięciu (losowe hasło CSPRNG, w bazie zapisywany wyłącznie skrót scrypt).
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2.5 p-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={envLocked}
+                checked={revokeAddonOnExpire}
+                onChange={(e) => setRevokeAddonOnExpire(e.target.checked)}
+                className="mt-0.5 accent-[#2563EB]"
+              />
+              <span className="text-xs text-slate-300 leading-relaxed">
+                Automatycznie unieważniaj link dodatku Nuvio po wygaśnięciu abonamentu.
+              </span>
+            </label>
+          </div>
+        </div>
 
         {!envLocked && (
           <div className="flex justify-end pt-2 border-t border-[#1D2E4E]">

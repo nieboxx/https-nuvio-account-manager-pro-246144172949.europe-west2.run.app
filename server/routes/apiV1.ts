@@ -1,13 +1,10 @@
 import crypto from 'node:crypto';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
-import type { DatabaseSync } from 'node:sqlite';
-import type {
-  AccountRow,
-  ApiKeyRow,
-  AuditLogRow,
-  SubscriptionHistoryRow,
-} from '../db.ts';
+import { and, asc, desc, eq, gt, ilike, lte, ne, or, sql } from 'drizzle-orm';
+import type { AppDatabase } from '../../src/db/index.ts';
+import { accounts, apiKeys, auditLogs, subscriptionHistory } from '../../src/db/schema.ts';
+import type { AccountRecord, AuditLogRecord, SubscriptionHistoryRecord } from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
 import { buildOpenApiSpec } from '../openapi.ts';
 import { SlidingWindowRateLimiter, hashApiKey, hashPassword } from '../security.ts';
@@ -39,12 +36,12 @@ interface ApiKeyContext {
 type ApiV1Request = Request & { apiKey?: ApiKeyContext };
 
 interface CreateApiV1RouterDeps {
-  db: DatabaseSync;
+  db: AppDatabase;
   nuvioAdapter: NuvioTVAdapter;
-  sanitizeAccount: (row: AccountRow) => Record<string, unknown>;
-  sanitizeAuditLog: (row: AuditLogRow) => Record<string, unknown>;
-  sanitizeSubscriptionHistory: (row: SubscriptionHistoryRow) => Record<string, unknown>;
-  computeStats: () => Record<string, number>;
+  sanitizeAccount: (row: AccountRecord) => Record<string, unknown>;
+  sanitizeAuditLog: (row: AuditLogRecord) => Record<string, unknown>;
+  sanitizeSubscriptionHistory: (row: SubscriptionHistoryRecord) => Record<string, unknown>;
+  computeStats: () => Promise<Record<string, number>>;
   getClientIp: (req: Request) => string;
 }
 
@@ -79,12 +76,15 @@ function parseScopes(rawJson: string): ApiKeyScope[] {
   return [];
 }
 
-function findAccountByIdentifier(db: DatabaseSync, identifier: string): AccountRow | undefined {
+async function findAccountByIdentifier(db: AppDatabase, identifier: string): Promise<AccountRecord | undefined> {
   const clean = identifier.trim();
   if (!clean || clean.length > 100) return undefined;
-  return db
-    .prepare('SELECT * FROM accounts WHERE id = ? OR login = ? OR account_id = ? LIMIT 1')
-    .get(clean, clean, clean) as unknown as AccountRow | undefined;
+  const rows = await db
+    .select()
+    .from(accounts)
+    .where(or(eq(accounts.id, clean), eq(accounts.login, clean), eq(accounts.accountId, clean)))
+    .limit(1);
+  return rows[0];
 }
 
 function getStatusLabelPl(status: string): string {
@@ -109,73 +109,79 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   const keyRateLimiter = new SlidingWindowRateLimiter(120, 60 * 1000);
 
   function requireApiKey(requiredScope?: ApiKeyScope) {
-    return (req: ApiV1Request, res: Response, next: NextFunction): void => {
-      const rawKey = extractRawApiKey(req);
-      if (!rawKey) {
-        res.status(401).json({
-          error: 'Brak klucza API. Przekaż nagłówek X-API-Key lub Authorization: Bearer nvp_...',
-        });
-        return;
+    return async (req: ApiV1Request, res: Response, next: NextFunction): Promise<void> => {
+      try {
+        const rawKey = extractRawApiKey(req);
+        if (!rawKey) {
+          res.status(401).json({
+            error: 'Brak klucza API. Przekaż nagłówek X-API-Key lub Authorization: Bearer nvp_...',
+          });
+          return;
+        }
+
+        if (!rawKey.startsWith('nvp_') || rawKey.length < 24 || rawKey.length > 128) {
+          res.status(401).json({ error: 'Nieprawidłowy format klucza API.' });
+          return;
+        }
+
+        const keyHash = hashApiKey(rawKey);
+        const rows = await db.select().from(apiKeys).where(eq(apiKeys.keyHash, keyHash)).limit(1);
+        const row = rows[0];
+
+        if (!row) {
+          res.status(401).json({ error: 'Nieprawidłowy klucz API.' });
+          return;
+        }
+
+        if (!row.isActive || row.revokedAt) {
+          res.status(401).json({ error: 'Ten klucz API został unieważniony.' });
+          return;
+        }
+
+        if (row.expiresAt && Date.parse(row.expiresAt) <= Date.now()) {
+          res.status(401).json({ error: 'Ten klucz API wygasł.' });
+          return;
+        }
+
+        const rate = keyRateLimiter.check(row.id);
+        if (!rate.allowed) {
+          res.setHeader('Retry-After', String(rate.retryAfterSec));
+          res.status(429).json({
+            error: `Przekroczono limit zapytań API. Spróbuj ponownie za ${rate.retryAfterSec} sek.`,
+          });
+          return;
+        }
+        keyRateLimiter.recordFailure(row.id);
+
+        const scopes = parseScopes(row.scopesJson);
+        if (requiredScope && !scopes.includes(requiredScope)) {
+          res.status(403).json({
+            error: `Klucz API nie posiada wymaganego uprawnienia: ${requiredScope}.`,
+          });
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        const ip = getClientIp(req).slice(0, 64);
+        await db
+          .update(apiKeys)
+          .set({
+            lastUsedAt: nowIso,
+            lastUsedIp: ip,
+            requestCount: sql`${apiKeys.requestCount} + 1`,
+          })
+          .where(eq(apiKeys.id, row.id));
+
+        req.apiKey = {
+          id: row.id,
+          name: row.name,
+          prefix: row.keyPrefix,
+          scopes,
+        };
+        next();
+      } catch (err) {
+        next(err);
       }
-
-      if (!rawKey.startsWith('nvp_') || rawKey.length < 24 || rawKey.length > 128) {
-        res.status(401).json({ error: 'Nieprawidłowy format klucza API.' });
-        return;
-      }
-
-      const keyHash = hashApiKey(rawKey);
-      const row = db
-        .prepare('SELECT * FROM api_keys WHERE key_hash = ? LIMIT 1')
-        .get(keyHash) as unknown as ApiKeyRow | undefined;
-
-      if (!row) {
-        res.status(401).json({ error: 'Nieprawidłowy klucz API.' });
-        return;
-      }
-
-      if (row.is_active !== 1 || row.revoked_at) {
-        res.status(401).json({ error: 'Ten klucz API został unieważniony.' });
-        return;
-      }
-
-      if (row.expires_at && Date.parse(row.expires_at) <= Date.now()) {
-        res.status(401).json({ error: 'Ten klucz API wygasł.' });
-        return;
-      }
-
-      const rate = keyRateLimiter.check(row.id);
-      if (!rate.allowed) {
-        res.setHeader('Retry-After', String(rate.retryAfterSec));
-        res.status(429).json({
-          error: `Przekroczono limit zapytań API. Spróbuj ponownie za ${rate.retryAfterSec} sek.`,
-        });
-        return;
-      }
-      keyRateLimiter.recordFailure(row.id);
-
-      const scopes = parseScopes(row.scopes_json);
-      if (requiredScope && !scopes.includes(requiredScope)) {
-        res.status(403).json({
-          error: `Klucz API nie posiada wymaganego uprawnienia: ${requiredScope}.`,
-        });
-        return;
-      }
-
-      const nowIso = new Date().toISOString();
-      const ip = getClientIp(req).slice(0, 64);
-      db.prepare(`
-        UPDATE api_keys
-        SET last_used_at = ?, last_used_ip = ?, request_count = request_count + 1
-        WHERE id = ?
-      `).run(nowIso, ip, row.id);
-
-      req.apiKey = {
-        id: row.id,
-        name: row.name,
-        prefix: row.key_prefix,
-        scopes,
-      };
-      next();
     };
   }
 
@@ -200,7 +206,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
     try {
       await processExpiredAccounts(db, nuvioAdapter, `api:${req.apiKey!.name}`);
       res.json({
-        stats: computeStats(),
+        stats: await computeStats(),
         apiKey: {
           name: req.apiKey!.name,
           prefix: req.apiKey!.prefix,
@@ -225,42 +231,44 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, limitRaw)) : 50;
       const offset = Number.isFinite(offsetRaw) ? Math.max(0, offsetRaw) : 0;
 
-      const clauses: string[] = [];
-      const params: Array<string | number> = [];
-
+      const conditions = [];
       if (search) {
         const pattern = `%${search}%`;
-        clauses.push('(login LIKE ? OR account_id LIKE ? OR notes LIKE ?)');
-        params.push(pattern, pattern, pattern);
+        conditions.push(or(ilike(accounts.login, pattern), ilike(accounts.accountId, pattern), ilike(accounts.notes, pattern)));
       }
 
       const nowIso = new Date().toISOString();
       const sevenDaysIso = new Date(Date.now() + 7 * DAY_MS).toISOString();
 
       if (status === 'active') {
-        clauses.push("status = 'active'");
+        conditions.push(eq(accounts.status, 'active'));
       } else if (status === 'expired') {
-        clauses.push("status = 'expired'");
+        conditions.push(eq(accounts.status, 'expired'));
       } else if (status === 'suspended') {
-        clauses.push("status = 'suspended'");
+        conditions.push(eq(accounts.status, 'suspended'));
       } else if (status === 'expiring_soon') {
-        clauses.push("status = 'active' AND end_date > ? AND end_date <= ?");
-        params.push(nowIso, sevenDaysIso);
+        conditions.push(and(eq(accounts.status, 'active'), gt(accounts.endDate, nowIso), lte(accounts.endDate, sevenDaysIso)));
       }
 
-      const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
-      const countRow = db
-        .prepare(`SELECT COUNT(*) as total FROM accounts ${whereSql}`)
-        .get(...params) as { total: number };
+      const whereClause = conditions.length > 0 ? and(...conditions) : undefined;
 
-      const rows = db
-        .prepare(`SELECT * FROM accounts ${whereSql} ORDER BY end_date ASC LIMIT ? OFFSET ?`)
-        .all(...params, limit, offset) as unknown as AccountRow[];
+      const countRows = await db
+        .select({ total: sql<number>`count(*)::int` })
+        .from(accounts)
+        .where(whereClause);
+
+      const rows = await db
+        .select()
+        .from(accounts)
+        .where(whereClause)
+        .orderBy(asc(accounts.endDate))
+        .limit(limit)
+        .offset(offset);
 
       res.json({
         accounts: rows.map(sanitizeAccount),
         pagination: {
-          total: Number(countRow?.total || 0),
+          total: Number(countRows[0]?.total || 0),
           limit,
           offset,
         },
@@ -275,7 +283,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   router.get('/accounts/:identifier', requireApiKey('accounts:read'), async (req: ApiV1Request, res, next) => {
     try {
       await processExpiredAccounts(db, nuvioAdapter, `api:${req.apiKey!.name}`);
-      const account = findAccountByIdentifier(db, String(req.params.identifier || ''));
+      const account = await findAccountByIdentifier(db, String(req.params.identifier || ''));
       if (!account) {
         res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
         return;
@@ -294,7 +302,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   router.get('/accounts/:identifier/verify', requireApiKey('accounts:read'), async (req: ApiV1Request, res, next) => {
     try {
       await processExpiredAccounts(db, nuvioAdapter, `api:${req.apiKey!.name}`);
-      const account = findAccountByIdentifier(db, String(req.params.identifier || ''));
+      const account = await findAccountByIdentifier(db, String(req.params.identifier || ''));
       if (!account) {
         res.status(404).json({
           valid: false,
@@ -305,16 +313,16 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       }
 
       const nowMs = Date.now();
-      const endMs = Date.parse(account.end_date);
+      const endMs = Date.parse(account.endDate);
       const remainingSeconds = Number.isFinite(endMs) ? Math.max(0, Math.floor((endMs - nowMs) / 1000)) : 0;
       const valid = account.status === 'active' && remainingSeconds > 0;
 
       res.json({
         valid,
         login: account.login,
-        accountId: account.account_id,
+        accountId: account.accountId,
         status: account.status,
-        expiresAt: account.end_date,
+        expiresAt: account.endDate,
         remainingSeconds,
         remainingDays: Math.floor(remainingSeconds / 86400),
         serverTime: new Date(nowMs).toISOString(),
@@ -333,11 +341,13 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
         return;
       }
 
-      const existing = db
-        .prepare('SELECT login, account_id FROM accounts WHERE login = ? OR account_id = ?')
-        .get(parsed.data.login, parsed.data.accountId) as { login: string; account_id: string } | undefined;
+      const existingRows = await db
+        .select({ login: accounts.login, accountId: accounts.accountId })
+        .from(accounts)
+        .where(or(eq(accounts.login, parsed.data.login), eq(accounts.accountId, parsed.data.accountId)))
+        .limit(1);
 
-      if (existing) {
+      if (existingRows.length > 0) {
         res.status(409).json({ error: 'Konto o podanym loginie lub identyfikatorze już istnieje.' });
         return;
       }
@@ -362,30 +372,27 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
 
       const timestamp = now.toISOString();
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        db.prepare(`
-          INSERT INTO accounts (
-            id, login, account_id, password_hash, start_date, end_date, duration_days,
-            status, notes, integration_status, last_integration_sync, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-          id,
-          parsed.data.login,
-          parsed.data.accountId,
-          passwordHash,
-          startDateObj.toISOString(),
-          endDateObj.toISOString(),
-          storedDurationDays,
-          status,
-          parsed.data.notes || '',
-          adapterResult.integrationStatus,
-          adapterResult.executed ? timestamp : null,
-          timestamp,
-          timestamp
-        );
+      const created = await db.transaction(async (tx) => {
+        const [inserted] = await tx
+          .insert(accounts)
+          .values({
+            id,
+            login: parsed.data.login,
+            accountId: parsed.data.accountId,
+            passwordHash,
+            startDate: startDateObj.toISOString(),
+            endDate: endDateObj.toISOString(),
+            durationDays: storedDurationDays,
+            status,
+            notes: parsed.data.notes || '',
+            integrationStatus: adapterResult.integrationStatus,
+            lastIntegrationSync: adapterResult.executed ? timestamp : null,
+            createdAt: timestamp,
+            updatedAt: timestamp,
+          })
+          .returning();
 
-        createSubscriptionHistory(db, {
+        await createSubscriptionHistory(tx, {
           accountRefId: id,
           accountLogin: parsed.data.login,
           accountCode: parsed.data.accountId,
@@ -396,7 +403,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           performedBy: actor,
         });
 
-        createAuditLog(db, {
+        await createAuditLog(tx, {
           eventType: 'ACCOUNT_CREATED',
           actor,
           accountRefId: id,
@@ -411,13 +418,9 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           },
         });
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
-      }
+        return inserted!;
+      });
 
-      const created = db.prepare('SELECT * FROM accounts WHERE id = ?').get(id) as unknown as AccountRow;
       res.status(201).json({
         account: sanitizeAccount(created),
         serverTime: new Date().toISOString(),
@@ -430,7 +433,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   // Update account
   router.patch('/accounts/:identifier', requireApiKey('accounts:write'), async (req: ApiV1Request, res, next) => {
     try {
-      const existing = findAccountByIdentifier(db, String(req.params.identifier || ''));
+      const existing = await findAccountByIdentifier(db, String(req.params.identifier || ''));
       if (!existing) {
         res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
         return;
@@ -443,19 +446,21 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       }
 
       const nextLogin = parsed.data.login ?? existing.login;
-      const nextAccountId = parsed.data.accountId ?? existing.account_id;
+      const nextAccountId = parsed.data.accountId ?? existing.accountId;
 
-      const duplicate = db
-        .prepare('SELECT id FROM accounts WHERE (login = ? OR account_id = ?) AND id != ?')
-        .get(nextLogin, nextAccountId, existing.id) as { id: string } | undefined;
+      const duplicates = await db
+        .select({ id: accounts.id })
+        .from(accounts)
+        .where(and(or(eq(accounts.login, nextLogin), eq(accounts.accountId, nextAccountId)), ne(accounts.id, existing.id)))
+        .limit(1);
 
-      if (duplicate) {
+      if (duplicates.length > 0) {
         res.status(409).json({ error: 'Inne konto używa już tego loginu lub identyfikatora.' });
         return;
       }
 
-      const nextStart = parsed.data.startDate ? new Date(parsed.data.startDate).toISOString() : existing.start_date;
-      const nextEnd = parsed.data.endDate ? new Date(parsed.data.endDate).toISOString() : existing.end_date;
+      const nextStart = parsed.data.startDate ? new Date(parsed.data.startDate).toISOString() : existing.startDate;
+      const nextEnd = parsed.data.endDate ? new Date(parsed.data.endDate).toISOString() : existing.endDate;
 
       if (Date.parse(nextEnd) <= Date.parse(nextStart)) {
         res.status(400).json({ error: 'Data zakończenia musi być późniejsza niż data rozpoczęcia.' });
@@ -464,12 +469,12 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
 
       const nextDurationDays = Math.max(
         1,
-        Math.min(3650, Math.round((Date.parse(nextEnd) - Date.parse(nextStart)) / DAY_MS))
+        Math.min(3650, Math.round((Date.parse(nextEnd) - Date.parse(nextStart)) / DAY_MS)),
       );
       const nextNotes = parsed.data.notes !== undefined ? parsed.data.notes : existing.notes;
       const nextPasswordHash = parsed.data.newPassword
         ? await hashPassword(parsed.data.newPassword)
-        : existing.password_hash;
+        : existing.passwordHash;
 
       let nextStatus = existing.status;
       if (existing.status === 'expired' && Date.parse(nextEnd) > Date.now()) {
@@ -481,27 +486,24 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       const actor = `api:${req.apiKey!.name}`;
       const timestamp = new Date().toISOString();
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        db.prepare(`
-          UPDATE accounts
-          SET login = ?, account_id = ?, password_hash = ?, start_date = ?, end_date = ?,
-              duration_days = ?, status = ?, notes = ?, updated_at = ?
-          WHERE id = ?
-        `).run(
-          nextLogin,
-          nextAccountId,
-          nextPasswordHash,
-          nextStart,
-          nextEnd,
-          nextDurationDays,
-          nextStatus,
-          nextNotes,
-          timestamp,
-          existing.id
-        );
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(accounts)
+          .set({
+            login: nextLogin,
+            accountId: nextAccountId,
+            passwordHash: nextPasswordHash,
+            startDate: nextStart,
+            endDate: nextEnd,
+            durationDays: nextDurationDays,
+            status: nextStatus,
+            notes: nextNotes,
+            updatedAt: timestamp,
+          })
+          .where(eq(accounts.id, existing.id))
+          .returning();
 
-        createAuditLog(db, {
+        await createAuditLog(tx, {
           eventType: 'ACCOUNT_UPDATED',
           actor,
           accountRefId: existing.id,
@@ -510,13 +512,9 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           details: { source: 'api_v1', keyPrefix: req.apiKey!.prefix },
         });
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
-      }
+        return row!;
+      });
 
-      const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(existing.id) as unknown as AccountRow;
       res.json({
         account: sanitizeAccount(updated),
         serverTime: new Date().toISOString(),
@@ -529,7 +527,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   // Renew subscription via API
   router.post('/accounts/:identifier/renew', requireApiKey('subscriptions:renew'), async (req: ApiV1Request, res, next) => {
     try {
-      const existing = findAccountByIdentifier(db, String(req.params.identifier || ''));
+      const existing = await findAccountByIdentifier(db, String(req.params.identifier || ''));
       if (!existing) {
         res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
         return;
@@ -542,13 +540,13 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       }
 
       const nowMs = Date.now();
-      const currentEndMs = Date.parse(existing.end_date);
+      const currentEndMs = Date.parse(existing.endDate);
       const baseMs =
         parsed.data.mode === 'extend' && Number.isFinite(currentEndMs) && currentEndMs > nowMs
           ? currentEndMs
           : nowMs;
 
-      const newStartIso = parsed.data.mode === 'from_now' ? new Date(nowMs).toISOString() : existing.start_date;
+      const newStartIso = parsed.data.mode === 'from_now' ? new Date(nowMs).toISOString() : existing.startDate;
       const durationMs = computeDurationMs(parsed.data);
       const storedDurationDays = durationToStoredDays(durationMs);
       const durationLabel = formatDurationPl(parsed.data);
@@ -556,42 +554,40 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       const actor = `api:${req.apiKey!.name}`;
 
       const adapterResult = await nuvioAdapter.unblockAccount({
-        accountId: existing.account_id,
+        accountId: existing.accountId,
         login: existing.login,
         reason: 'api_subscription_renewed',
       });
 
       const timestamp = new Date(nowMs).toISOString();
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        db.prepare(`
-          UPDATE accounts
-          SET start_date = ?, end_date = ?, duration_days = ?, status = 'active',
-              integration_status = ?, last_integration_sync = ?, updated_at = ?
-          WHERE id = ?
-        `).run(
-          newStartIso,
-          newEndIso,
-          storedDurationDays,
-          adapterResult.integrationStatus,
-          adapterResult.executed ? timestamp : existing.last_integration_sync,
-          timestamp,
-          existing.id
-        );
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(accounts)
+          .set({
+            startDate: newStartIso,
+            endDate: newEndIso,
+            durationDays: storedDurationDays,
+            status: 'active',
+            integrationStatus: adapterResult.integrationStatus,
+            lastIntegrationSync: adapterResult.executed ? timestamp : existing.lastIntegrationSync,
+            updatedAt: timestamp,
+          })
+          .where(eq(accounts.id, existing.id))
+          .returning();
 
-        createSubscriptionHistory(db, {
+        await createSubscriptionHistory(tx, {
           accountRefId: existing.id,
           accountLogin: existing.login,
-          accountCode: existing.account_id,
+          accountCode: existing.accountId,
           action: `Odnowiono przez API (+${durationLabel})`,
           durationDays: parsed.data.durationDays,
-          previousEndDate: existing.end_date,
+          previousEndDate: existing.endDate,
           newEndDate: newEndIso,
           performedBy: actor,
         });
 
-        createAuditLog(db, {
+        await createAuditLog(tx, {
           eventType: 'SUBSCRIPTION_RENEWED',
           actor,
           accountRefId: existing.id,
@@ -608,7 +604,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           },
         });
 
-        createNotification(db, {
+        await createNotification(tx, {
           type: 'info',
           title: `Odnowienie przez API: ${existing.login}`,
           message: `Klucz ${req.apiKey!.name} przedłużył abonament do ${new Date(newEndIso).toLocaleString('pl-PL')}.`,
@@ -616,13 +612,9 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           accountLogin: existing.login,
         });
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
-      }
+        return row!;
+      });
 
-      const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(existing.id) as unknown as AccountRow;
       res.json({
         account: sanitizeAccount(updated),
         serverTime: new Date().toISOString(),
@@ -635,7 +627,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   // Change status via API
   router.post('/accounts/:identifier/status', requireApiKey('accounts:write'), async (req: ApiV1Request, res, next) => {
     try {
-      const existing = findAccountByIdentifier(db, String(req.params.identifier || ''));
+      const existing = await findAccountByIdentifier(db, String(req.params.identifier || ''));
       if (!existing) {
         res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
         return;
@@ -647,7 +639,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
         return;
       }
 
-      if (parsed.data.status === 'active' && Date.parse(existing.end_date) <= Date.now()) {
+      if (parsed.data.status === 'active' && Date.parse(existing.endDate) <= Date.now()) {
         res.status(400).json({
           error: 'Nie można aktywować konta z wygasłą datą abonamentu. Użyj endpointu /renew.',
         });
@@ -657,12 +649,12 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       const adapterResult =
         parsed.data.status === 'active'
           ? await nuvioAdapter.unblockAccount({
-              accountId: existing.account_id,
+              accountId: existing.accountId,
               login: existing.login,
               reason: parsed.data.reason || 'api_activation',
             })
           : await nuvioAdapter.blockAccount({
-              accountId: existing.account_id,
+              accountId: existing.accountId,
               login: existing.login,
               reason: parsed.data.reason || `api_${parsed.data.status}`,
             });
@@ -670,21 +662,19 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
       const actor = `api:${req.apiKey!.name}`;
       const timestamp = new Date().toISOString();
 
-      db.exec('BEGIN IMMEDIATE;');
-      try {
-        db.prepare(`
-          UPDATE accounts
-          SET status = ?, integration_status = ?, last_integration_sync = ?, updated_at = ?
-          WHERE id = ?
-        `).run(
-          parsed.data.status,
-          adapterResult.integrationStatus,
-          adapterResult.executed ? timestamp : existing.last_integration_sync,
-          timestamp,
-          existing.id
-        );
+      const updated = await db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(accounts)
+          .set({
+            status: parsed.data.status,
+            integrationStatus: adapterResult.integrationStatus,
+            lastIntegrationSync: adapterResult.executed ? timestamp : existing.lastIntegrationSync,
+            updatedAt: timestamp,
+          })
+          .where(eq(accounts.id, existing.id))
+          .returning();
 
-        createAuditLog(db, {
+        await createAuditLog(tx, {
           eventType: 'STATUS_CHANGED',
           actor,
           accountRefId: existing.id,
@@ -693,13 +683,9 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           details: { source: 'api_v1', keyPrefix: req.apiKey!.prefix, reason: parsed.data.reason },
         });
 
-        db.exec('COMMIT;');
-      } catch (err) {
-        db.exec('ROLLBACK;');
-        throw err;
-      }
+        return row!;
+      });
 
-      const updated = db.prepare('SELECT * FROM accounts WHERE id = ?').get(existing.id) as unknown as AccountRow;
       res.json({
         account: sanitizeAccount(updated),
         serverTime: new Date().toISOString(),
@@ -710,82 +696,90 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
   });
 
   // Delete account via API
-  router.delete('/accounts/:identifier', requireApiKey('accounts:delete'), (req: ApiV1Request, res) => {
-    const existing = findAccountByIdentifier(db, String(req.params.identifier || ''));
-    if (!existing) {
-      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
-      return;
-    }
-
-    const actor = `api:${req.apiKey!.name}`;
-
-    db.exec('BEGIN IMMEDIATE;');
+  router.delete('/accounts/:identifier', requireApiKey('accounts:delete'), async (req: ApiV1Request, res, next) => {
     try {
-      createSubscriptionHistory(db, {
-        accountRefId: existing.id,
-        accountLogin: existing.login,
-        accountCode: existing.account_id,
-        action: 'Usunięto przez API',
-        durationDays: existing.duration_days,
-        previousEndDate: existing.end_date,
-        newEndDate: null,
-        performedBy: actor,
+      const existing = await findAccountByIdentifier(db, String(req.params.identifier || ''));
+      if (!existing) {
+        res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+        return;
+      }
+
+      const actor = `api:${req.apiKey!.name}`;
+
+      await db.transaction(async (tx) => {
+        await createSubscriptionHistory(tx, {
+          accountRefId: existing.id,
+          accountLogin: existing.login,
+          accountCode: existing.accountId,
+          action: 'Usunięto przez API',
+          durationDays: existing.durationDays,
+          previousEndDate: existing.endDate,
+          newEndDate: null,
+          performedBy: actor,
+        });
+
+        await createAuditLog(tx, {
+          eventType: 'ACCOUNT_DELETED',
+          actor,
+          accountRefId: null,
+          accountLogin: existing.login,
+          summary: `Usunięto konto ${existing.login} (${existing.accountId}) przez API v1.`,
+          details: { source: 'api_v1', keyPrefix: req.apiKey!.prefix },
+        });
+
+        await tx.delete(accounts).where(eq(accounts.id, existing.id));
       });
 
-      createAuditLog(db, {
-        eventType: 'ACCOUNT_DELETED',
-        actor,
-        accountRefId: null,
-        accountLogin: existing.login,
-        summary: `Usunięto konto ${existing.login} (${existing.account_id}) przez API v1.`,
-        details: { source: 'api_v1', keyPrefix: req.apiKey!.prefix },
+      res.json({
+        ok: true,
+        deletedAccountId: existing.accountId,
+        serverTime: new Date().toISOString(),
       });
-
-      db.prepare('DELETE FROM accounts WHERE id = ?').run(existing.id);
-      db.exec('COMMIT;');
     } catch (err) {
-      db.exec('ROLLBACK;');
-      throw err;
+      next(err);
     }
-
-    res.json({
-      ok: true,
-      deletedAccountId: existing.account_id,
-      serverTime: new Date().toISOString(),
-    });
   });
 
   // Read history via API
-  router.get('/history', requireApiKey('history:read'), (req: ApiV1Request, res) => {
-    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
-    const limitRaw = Number.parseInt(String(req.query.limit ?? '50'), 10);
-    const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, limitRaw)) : 50;
+  router.get('/history', requireApiKey('history:read'), async (req: ApiV1Request, res, next) => {
+    try {
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+      const limitRaw = Number.parseInt(String(req.query.limit ?? '50'), 10);
+      const limit = Number.isFinite(limitRaw) ? Math.max(1, Math.min(200, limitRaw)) : 50;
 
-    const subRows = search
-      ? (db
-          .prepare(
-            'SELECT * FROM subscription_history WHERE account_login LIKE ? OR account_code LIKE ? ORDER BY created_at DESC LIMIT ?'
-          )
-          .all(`%${search}%`, `%${search}%`, limit) as unknown as SubscriptionHistoryRow[])
-      : (db
-          .prepare('SELECT * FROM subscription_history ORDER BY created_at DESC LIMIT ?')
-          .all(limit) as unknown as SubscriptionHistoryRow[]);
+      const pattern = search ? `%${search}%` : '';
 
-    const logRows = search
-      ? (db
-          .prepare(
-            "SELECT * FROM audit_logs WHERE summary LIKE ? OR COALESCE(account_login, '') LIKE ? ORDER BY created_at DESC LIMIT ?"
-          )
-          .all(`%${search}%`, `%${search}%`, limit) as unknown as AuditLogRow[])
-      : (db
-          .prepare('SELECT * FROM audit_logs ORDER BY created_at DESC LIMIT ?')
-          .all(limit) as unknown as AuditLogRow[]);
+      const subRows = search
+        ? await db
+            .select()
+            .from(subscriptionHistory)
+            .where(or(ilike(subscriptionHistory.accountLogin, pattern), ilike(subscriptionHistory.accountCode, pattern)))
+            .orderBy(desc(subscriptionHistory.createdAt))
+            .limit(limit)
+        : await db.select().from(subscriptionHistory).orderBy(desc(subscriptionHistory.createdAt)).limit(limit);
 
-    res.json({
-      subscriptionHistory: subRows.map(sanitizeSubscriptionHistory),
-      auditLogs: logRows.map(sanitizeAuditLog),
-      serverTime: new Date().toISOString(),
-    });
+      const logRows = search
+        ? await db
+            .select()
+            .from(auditLogs)
+            .where(
+              or(
+                ilike(auditLogs.summary, pattern),
+                ilike(sql`COALESCE(${auditLogs.accountLogin}, '')`, pattern),
+              ),
+            )
+            .orderBy(desc(auditLogs.createdAt))
+            .limit(limit)
+        : await db.select().from(auditLogs).orderBy(desc(auditLogs.createdAt)).limit(limit);
+
+      res.json({
+        subscriptionHistory: subRows.map(sanitizeSubscriptionHistory),
+        auditLogs: logRows.map(sanitizeAuditLog),
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   return router;

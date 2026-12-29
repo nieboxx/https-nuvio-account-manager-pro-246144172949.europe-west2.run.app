@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Ban, CalendarPlus, CheckCircle2, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
+import { Ban, CalendarPlus, Check, CheckCircle2, Copy, KeyRound, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
 import type { Account, AuditLog, SubscriptionHistoryItem } from '../types';
 import { api, ApiError } from '../lib/api';
 import {
@@ -39,6 +39,8 @@ export function AccountDetailModal({
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState('');
   const [infoMsg, setInfoMsg] = useState('');
+  const [rotatedPassword, setRotatedPassword] = useState<string | null>(null);
+  const [copiedPassword, setCopiedPassword] = useState(false);
 
   async function loadDetail() {
     setLoading(true);
@@ -98,6 +100,43 @@ export function AccountDetailModal({
       setError(err instanceof ApiError ? err.message : 'Nie udało się uruchomić synchronizacji.');
     } finally {
       setActionBusy(false);
+    }
+  }
+
+  async function handleRotatePassword() {
+    if (!account) return;
+    setActionBusy(true);
+    setError('');
+    setInfoMsg('');
+    setRotatedPassword(null);
+    setCopiedPassword(false);
+    try {
+      const res = await api.rotateAccountPassword(account.id);
+      setAccount(res.account);
+      setRotatedPassword(res.newPassword);
+      setInfoMsg(res.integrationMessage);
+      onStatusUpdated(
+        res.remoteExecuted
+          ? `Zmieniono hasło i wylogowano sesje konta ${res.account.login}.`
+          : `Zrotowano lokalne hasło konta ${res.account.login}.`
+      );
+      onRefreshTrigger();
+      void loadDetail();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Nie udało się zrotować hasła.');
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleCopyRotatedPassword() {
+    if (!rotatedPassword) return;
+    try {
+      await navigator.clipboard.writeText(rotatedPassword);
+      setCopiedPassword(true);
+      setTimeout(() => setCopiedPassword(false), 2000);
+    } catch {
+      setError('Nie udało się skopiować hasła do schowka. Zaznacz je ręcznie.');
     }
   }
 
@@ -199,6 +238,39 @@ export function AccountDetailModal({
                 </div>
               )}
 
+              {rotatedPassword && (
+                <div className="rounded-lg bg-[#060A12] border border-[#2563EB] p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-[#93C5FD]">
+                      Nowe hasło (wyświetlane jednorazowo)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRotatedPassword(null)}
+                      className="text-[11px] text-slate-400 hover:text-slate-200"
+                    >
+                      Ukryj
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <code className="flex-1 px-3 py-2 rounded bg-[#0B1323] border border-[#1D2E4E] text-sm font-mono text-[#E6ECF5] select-all break-all">
+                      {rotatedPassword}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyRotatedPassword()}
+                      className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white flex items-center gap-1.5 whitespace-nowrap shrink-0"
+                    >
+                      {copiedPassword ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedPassword ? 'Skopiowano' : 'Kopiuj'}
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-slate-400 leading-relaxed">
+                    Zapisz hasło teraz — w bazie danych przechowywany jest wyłącznie skrót scrypt i nie będzie można go ponownie odczytać.
+                  </p>
+                </div>
+              )}
+
               {infoMsg && (
                 <div className="rounded-lg bg-[#101A2E] border border-[#1D2E4E] px-3.5 py-2.5 text-xs text-slate-300 leading-relaxed">
                   {infoMsg}
@@ -245,6 +317,15 @@ export function AccountDetailModal({
                     </button>
                   )
                 )}
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => void handleRotatePassword()}
+                  className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-medium text-[#93C5FD] flex items-center gap-1.5 transition-colors whitespace-nowrap disabled:opacity-60"
+                >
+                  <KeyRound className="w-3.5 h-3.5" />
+                  Zrotuj hasło i wyloguj
+                </button>
                 <button
                   type="button"
                   disabled={actionBusy}

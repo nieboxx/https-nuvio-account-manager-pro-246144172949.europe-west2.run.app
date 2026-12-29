@@ -10,23 +10,26 @@ import {
   Plus,
   Puzzle,
   Settings,
+  Tv,
   Users,
   X,
 } from 'lucide-react';
+import { onAuthStateChanged } from 'firebase/auth';
 import type {
   Account,
   ActiveTab,
   AdminUser,
-  AuthStatus,
   DashboardResponse,
   DashboardStats,
 } from './types';
-import { api, ApiError, setAuthToken, setUnauthorizedHandler } from './lib/api';
+import { auth, logOut } from './lib/firebase';
+import { api, ApiError, setUnauthorizedHandler } from './lib/api';
 import { BrandMark } from './components/BrandMark';
 import { AuthGate } from './components/AuthGate';
 import { AccountFormModal } from './components/AccountFormModal';
 import { RenewModal } from './components/RenewModal';
 import { AccountDetailModal } from './components/AccountDetailModal';
+import { Countdown } from './components/Countdown';
 import { ConfirmDialog } from './components/ConfirmDialog';
 import { DashboardView } from './components/views/DashboardView';
 import { AccountsView } from './components/views/AccountsView';
@@ -34,6 +37,7 @@ import { HistoryView } from './components/views/HistoryView';
 import { NotificationsView } from './components/views/NotificationsView';
 import { ApiView } from './components/views/ApiView';
 import { AddonView } from './components/views/AddonView';
+import { IptvView } from './components/views/IptvView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
 
@@ -42,6 +46,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'accounts', label: 'Konta', icon: Users },
   { id: 'history', label: 'Historia', icon: History },
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
+  { id: 'iptv', label: 'Telewizja IPTV', icon: Tv },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -49,9 +54,10 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
 ];
 
 export default function App() {
-  const [authStatus, setAuthStatus] = useState<AuthStatus | null>(null);
+  const [authReady, setAuthReady] = useState(false);
   const [admin, setAdmin] = useState<AdminUser | null>(null);
-  const [bootError, setBootError] = useState('');
+  const [authError, setAuthError] = useState('');
+  const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
 
   // Navigation & mobile drawer
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
@@ -106,28 +112,54 @@ export default function App() {
     }
   }, []);
 
-  const loadAuthStatus = useCallback(async () => {
-    setBootError('');
-    try {
-      const status = await api.getAuthStatus();
-      setAuthStatus(status);
-      syncServerClock(status.serverTime);
-    } catch (err) {
-      setBootError(err instanceof ApiError ? err.message : 'Nie można połączyć się z serwerem aplikacji.');
-    }
-  }, [syncServerClock]);
-
   useEffect(() => {
     setUnauthorizedHandler(() => {
-      setAuthToken(null);
       setAdmin(null);
       setDashboardData(null);
       setAccounts([]);
-      void loadAuthStatus();
+      void logOut().catch(() => {
+        // ignore sign out errors on expired session
+      });
     });
-    void loadAuthStatus();
-    return () => setUnauthorizedHandler(null);
-  }, [loadAuthStatus]);
+
+    const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
+      if (!firebaseUser) {
+        setAdmin(null);
+        setSignedInEmail(null);
+        setAuthError('');
+        setAuthReady(true);
+        return;
+      }
+
+      setSignedInEmail(firebaseUser.email ?? firebaseUser.uid);
+      setAuthError('');
+      setAuthReady(false);
+
+      void api
+        .me()
+        .then((res) => {
+          syncServerClock(res.serverTime);
+          setAdmin(res.admin);
+          setAuthError('');
+        })
+        .catch((err) => {
+          setAdmin(null);
+          if (err instanceof ApiError) {
+            setAuthError(err.message);
+          } else {
+            setAuthError('Nie udało się zweryfikować uprawnień administratora.');
+          }
+        })
+        .finally(() => {
+          setAuthReady(true);
+        });
+    });
+
+    return () => {
+      unsubscribe();
+      setUnauthorizedHandler(null);
+    };
+  }, [syncServerClock]);
 
   // 1-second live countdown tick synced with server offset
   useEffect(() => {
@@ -247,17 +279,16 @@ export default function App() {
 
   async function handleLogout() {
     try {
-      await api.logout();
+      await logOut();
     } catch {
       // Clear local session regardless
     }
-    setAuthToken(null);
     setAdmin(null);
+    setSignedInEmail(null);
     setDashboardData(null);
     setAccounts([]);
     setDetailAccountId(null);
     setMobileMenuOpen(false);
-    void loadAuthStatus();
   }
 
   async function handleExportCsv() {
@@ -309,43 +340,27 @@ export default function App() {
     }
   }
 
-  // Boot loading / error
-  if (!authStatus) {
+  // Boot loading
+  if (!authReady) {
     return (
       <div className="min-h-screen bg-[#060A12] text-[#E6ECF5] flex items-center justify-center p-6">
         <div className="max-w-sm w-full text-center space-y-4">
           <div className="flex justify-center">
             <BrandMark />
           </div>
-          {bootError ? (
-            <>
-              <p className="text-sm text-red-300">{bootError}</p>
-              <button
-                type="button"
-                onClick={() => void loadAuthStatus()}
-                className="min-h-[40px] px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white"
-              >
-                Spróbuj ponownie
-              </button>
-            </>
-          ) : (
-            <p className="text-sm text-slate-400">Łączenie z serwerem...</p>
-          )}
+          <p className="text-sm text-slate-400">Weryfikowanie sesji...</p>
         </div>
       </div>
     );
   }
 
-  // Unauthenticated gate (Setup or Login)
+  // Unauthenticated gate (Google Sign-In)
   if (!admin) {
     return (
       <AuthGate
-        authStatus={authStatus}
-        onAuthenticated={(user, serverTime) => {
-          syncServerClock(serverTime);
-          setAdmin(user);
-          setActiveTab('dashboard');
-        }}
+        externalError={authError}
+        signedInEmail={signedInEmail}
+        onClearError={() => setAuthError('')}
       />
     );
   }
@@ -489,7 +504,33 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
+            {(() => {
+              const headerAccount =
+                dashboardData?.activeCountdowns?.[0] ??
+                dashboardData?.expiringAccounts?.[0] ??
+                dashboardData?.latestExpiredAccount ??
+                null;
+              if (!headerAccount) return null;
+              return (
+                <button
+                  type="button"
+                  onClick={() => setDetailAccountId(headerAccount.id)}
+                  title={`${headerAccount.login} (${headerAccount.accountId})`}
+                  className="hidden sm:flex min-h-[36px] px-3 py-1 rounded-lg bg-[#060A12] border border-[#1D2E4E] hover:border-[#2B4677] items-center gap-2 text-xs transition-colors whitespace-nowrap"
+                >
+                  <span className="text-slate-400 max-w-[120px] truncate">{headerAccount.login}</span>
+                  <span className="text-slate-600" aria-hidden="true">·</span>
+                  <Countdown
+                    endDate={headerAccount.endDate}
+                    status={headerAccount.status}
+                    nowMs={nowMs}
+                    onExpire={() => void handleCheckExpirations()}
+                  />
+                </button>
+              );
+            })()}
+
             <button
               type="button"
               onClick={() => handleNavigate('notifications')}
@@ -567,6 +608,13 @@ export default function App() {
             <NotificationsView onUnreadCountChange={setUnreadNotifications} />
           )}
 
+          {activeTab === 'iptv' && (
+            <IptvView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
           {activeTab === 'addon' && (
             <AddonView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
@@ -583,12 +631,7 @@ export default function App() {
             />
           )}
 
-          {activeTab === 'settings' && (
-            <SettingsView
-              admin={admin}
-              onPasswordChanged={(message) => showToast(message)}
-            />
-          )}
+          {activeTab === 'settings' && <SettingsView admin={admin} />}
         </main>
       </div>
 

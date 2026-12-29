@@ -263,6 +263,99 @@ export const updateNuvioIntegrationSchema = z.object({
     .default(8000),
   blockOnExpire: z.boolean().default(true),
   unblockOnRenew: z.boolean().default(true),
+  rotatePasswordOnExpire: z.boolean().default(false),
+  revokeAddonOnExpire: z.boolean().default(false),
+});
+
+export const createProxiedAddonSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Nazwa dodatku musi mieć co najmniej 2 znaki.')
+    .max(80, 'Nazwa dodatku może mieć maksymalnie 80 znaków.'),
+  upstreamManifestUrl: z
+    .string()
+    .trim()
+    .min(12, 'Podaj pełny adres HTTPS zakończony na /manifest.json.')
+    .max(500, 'Adres URL jest zbyt długi.'),
+  isEnabled: z.boolean().optional().default(true),
+});
+
+export const updateProxiedAddonSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Nazwa dodatku musi mieć co najmniej 2 znaki.')
+    .max(80, 'Nazwa dodatku może mieć maksymalnie 80 znaków.')
+    .optional(),
+  upstreamManifestUrl: z
+    .string()
+    .trim()
+    .min(12, 'Podaj pełny adres HTTPS zakończony na /manifest.json.')
+    .max(500, 'Adres URL jest zbyt długi.')
+    .optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+export const createIptvPlaylistSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Nazwa playlisty musi mieć co najmniej 2 znaki.')
+    .max(80, 'Nazwa playlisty może mieć maksymalnie 80 znaków.'),
+  sourceType: z.enum(['m3u_url', 'm3u_text', 'manual']),
+  sourceUrl: z.string().trim().max(1000, 'Adres URL playlisty jest zbyt długi.').optional().default(''),
+  m3uContent: z.string().max(10 * 1024 * 1024, 'Playlista M3U przekracza limit 10 MB.').optional().default(''),
+  epgUrl: z.string().trim().max(1000, 'Adres EPG jest zbyt długi.').optional().default(''),
+  isEnabled: z.boolean().optional().default(true),
+});
+
+export const updateIptvPlaylistSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(2, 'Nazwa playlisty musi mieć co najmniej 2 znaki.')
+    .max(80, 'Nazwa playlisty może mieć maksymalnie 80 znaków.')
+    .optional(),
+  sourceUrl: z.string().trim().max(1000, 'Adres URL playlisty jest zbyt długi.').optional(),
+  epgUrl: z.string().trim().max(1000, 'Adres EPG jest zbyt długi.').optional(),
+  isEnabled: z.boolean().optional(),
+});
+
+export const createIptvChannelSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, 'Podaj nazwę kanału.')
+    .max(120, 'Nazwa kanału może mieć maksymalnie 120 znaków.'),
+  groupTitle: z.string().trim().max(80, 'Nazwa kategorii jest zbyt długa.').optional().default('Ogólne'),
+  logoUrl: z.string().trim().max(1000, 'Adres logo jest zbyt długi.').optional().default(''),
+  tvgId: z.string().trim().max(120, 'Identyfikator EPG jest zbyt długi.').optional().default(''),
+  streamUrl: z
+    .string()
+    .trim()
+    .min(8, 'Podaj pełny adres strumienia (http:// lub https://).')
+    .max(2048, 'Adres strumienia jest zbyt długi.'),
+  isEnabled: z.boolean().optional().default(true),
+});
+
+export const updateIptvChannelSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, 'Podaj nazwę kanału.')
+    .max(120, 'Nazwa kanału może mieć maksymalnie 120 znaków.')
+    .optional(),
+  groupTitle: z.string().trim().max(80, 'Nazwa kategorii jest zbyt długa.').optional(),
+  logoUrl: z.string().trim().max(1000, 'Adres logo jest zbyt długi.').optional(),
+  tvgId: z.string().trim().max(120, 'Identyfikator EPG jest zbyt długi.').optional(),
+  streamUrl: z
+    .string()
+    .trim()
+    .min(8, 'Podaj pełny adres strumienia (http:// lub https://).')
+    .max(2048, 'Adres strumienia jest zbyt długi.')
+    .optional(),
+  isEnabled: z.boolean().optional(),
 });
 
 export function formatZodError(error: z.ZodError): string {

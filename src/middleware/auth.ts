@@ -1,0 +1,99 @@
+import type { Request, Response, NextFunction } from 'express';
+import type { DecodedIdToken } from 'firebase-admin/auth';
+import { count, eq } from 'drizzle-orm';
+import { adminAuth } from '../lib/firebase-admin.ts';
+import { db } from '../db/index.ts';
+import { users } from '../db/schema.ts';
+
+export interface AuthRequest extends Request {
+  user?: DecodedIdToken;
+  appUser?: {
+    id: number;
+    uid: string;
+    email: string;
+    role: string;
+  };
+}
+
+export async function syncFirebaseUser(uid: string, email: string) {
+  try {
+    const existing = await db
+      .select({ id: users.id, uid: users.uid, email: users.email, role: users.role })
+      .from(users)
+      .where(eq(users.uid, uid))
+      .limit(1);
+
+    if (existing[0]) {
+      if (existing[0].email !== email) {
+        const updated = await db
+          .update(users)
+          .set({ email, updatedAt: new Date() })
+          .where(eq(users.uid, uid))
+          .returning({ id: users.id, uid: users.uid, email: users.email, role: users.role });
+        return updated[0]!;
+      }
+      return existing[0];
+    }
+
+    const totalRows = await db.select({ total: count() }).from(users);
+    const assignedRole = Number(totalRows[0]?.total ?? 0) === 0 ? 'admin' : 'viewer';
+
+    const inserted = await db
+      .insert(users)
+      .values({ uid, email, role: assignedRole })
+      .onConflictDoUpdate({
+        target: users.uid,
+        set: { email, updatedAt: new Date() },
+      })
+      .returning({ id: users.id, uid: users.uid, email: users.email, role: users.role });
+
+    return inserted[0]!;
+  } catch (error) {
+    console.error('Database user upsert failed:', error);
+    throw new Error('Nie udało się zweryfikować użytkownika w bazie danych.', { cause: error });
+  }
+}
+
+export const requireAuth = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  const authHeader = req.headers.authorization;
+  if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    res.status(401).json({ error: 'Wymagane zalogowanie przez konto Google.' });
+    return;
+  }
+
+  const token = authHeader.slice('Bearer '.length).trim();
+  if (!token) {
+    res.status(401).json({ error: 'Brak tokenu autoryzacyjnego.' });
+    return;
+  }
+
+  try {
+    const decoded = await adminAuth.verifyIdToken(token);
+    req.user = decoded;
+    req.appUser = await syncFirebaseUser(decoded.uid, decoded.email ?? decoded.uid);
+    next();
+  } catch (error) {
+    console.error('Error verifying Firebase ID token:', error);
+    res.status(401).json({ error: 'Sesja wygasła lub jest nieprawidłowa. Zaloguj się ponownie.' });
+  }
+};
+
+export const requireAdmin = async (
+  req: AuthRequest,
+  res: Response,
+  next: NextFunction,
+): Promise<void> => {
+  await requireAuth(req, res, () => {
+    if (!req.appUser || req.appUser.role !== 'admin') {
+      res.status(403).json({
+        error: 'Brak uprawnień administratora. Tylko pierwszy zarejestrowany administrator ma dostęp do tego panelu.',
+      });
+      return;
+    }
+    next();
+  });
+};

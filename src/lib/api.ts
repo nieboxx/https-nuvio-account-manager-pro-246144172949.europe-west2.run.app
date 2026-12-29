@@ -9,9 +9,15 @@ import type {
   AuthStatus,
   DashboardResponse,
   DashboardStats,
+  IptvChannel,
+  IptvPlaylist,
+  IptvSummary,
   NuvioAdapterInfo,
+  ProxiedAddon,
+  ProxyAddonLink,
   SubscriptionHistoryItem,
 } from '../types';
+import { getFirebaseIdToken } from './firebase';
 
 export class ApiError extends Error {
   status: number;
@@ -22,16 +28,7 @@ export class ApiError extends Error {
   }
 }
 
-let inMemoryToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
-
-export function setAuthToken(token: string | null): void {
-  inMemoryToken = token;
-}
-
-export function getAuthToken(): string | null {
-  return inMemoryToken;
-}
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorizedCallback = handler;
@@ -42,8 +39,13 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  if (inMemoryToken) {
-    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+
+  const isPublicAuth = path === '/api/auth/status';
+  if (!isPublicAuth) {
+    const token = await getFirebaseIdToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
+    }
   }
 
   const response = await fetch(path, {
@@ -52,7 +54,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     cache: 'no-store',
   });
 
-  if (response.status === 401 && !path.startsWith('/api/auth/login') && !path.startsWith('/api/auth/setup')) {
+  if (response.status === 401 && !isPublicAuth && path !== '/api/auth/me') {
     if (onUnauthorizedCallback) {
       onUnauthorizedCallback();
     }
@@ -62,7 +64,9 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   const data = contentType.includes('application/json') ? await response.json() : null;
 
   if (!response.ok) {
-    const message = (data && typeof data.error === 'string' && data.error) || 'Wystąpił błąd podczas komunikacji z serwerem.';
+    const message =
+      (data && typeof data.error === 'string' && data.error) ||
+      'Wystąpił błąd podczas komunikacji z serwerem.';
     throw new ApiError(message, response.status);
   }
 
@@ -72,27 +76,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 export const api = {
   getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
 
-  setupAdmin: (payload: { username: string; password: string; confirmPassword: string }) =>
-    request<{ token: string; expiresAt: string; admin: AdminUser; serverTime: string }>('/api/auth/setup', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  login: (payload: { username: string; password: string }) =>
-    request<{ token: string; expiresAt: string; admin: AdminUser; serverTime: string }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
-
-  logout: () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }),
-
   me: () => request<{ admin: AdminUser; serverTime: string }>('/api/auth/me'),
-
-  changePassword: (payload: { currentPassword: string; newPassword: string; confirmNewPassword: string }) =>
-    request<{ ok: boolean; message: string }>('/api/auth/change-password', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
 
   getDashboard: () => request<DashboardResponse>('/api/dashboard'),
 
@@ -124,10 +108,13 @@ export const api = {
     durationMinutes?: number;
     notes?: string;
   }) =>
-    request<{ account: Account; integrationMessage: string; stats: DashboardStats; serverTime: string }>('/api/accounts', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request<{ account: Account; integrationMessage: string; stats: DashboardStats; serverTime: string }>(
+      '/api/accounts',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
 
   updateAccount: (
     id: string,
@@ -138,14 +125,14 @@ export const api = {
       startDate?: string;
       endDate?: string;
       notes?: string;
-    }
+    },
   ) =>
     request<{ account: Account; stats: DashboardStats; serverTime: string }>(
       `/api/accounts/${encodeURIComponent(id)}`,
       {
         method: 'PATCH',
         body: JSON.stringify(payload),
-      }
+      },
     ),
 
   renewAccount: (
@@ -155,14 +142,14 @@ export const api = {
       durationHours?: number;
       durationMinutes?: number;
       mode: 'extend' | 'from_now';
-    }
+    },
   ) =>
     request<{ account: Account; integrationMessage: string; stats: DashboardStats; serverTime: string }>(
       `/api/accounts/${encodeURIComponent(id)}/renew`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
-      }
+      },
     ),
 
   changeAccountStatus: (id: string, payload: { status: 'active' | 'suspended' | 'expired'; reason?: string }) =>
@@ -171,13 +158,24 @@ export const api = {
       {
         method: 'POST',
         body: JSON.stringify(payload),
-      }
+      },
     ),
+
+  rotateAccountPassword: (id: string) =>
+    request<{
+      newPassword: string;
+      account: Account;
+      integrationMessage: string;
+      remoteExecuted: boolean;
+      serverTime: string;
+    }>(`/api/accounts/${encodeURIComponent(id)}/rotate-password`, {
+      method: 'POST',
+    }),
 
   deleteAccount: (id: string) =>
     request<{ ok: boolean; stats: DashboardStats; serverTime: string }>(
       `/api/accounts/${encodeURIComponent(id)}`,
-      { method: 'DELETE' }
+      { method: 'DELETE' },
     ),
 
   checkExpirations: () =>
@@ -195,8 +193,9 @@ export const api = {
     const suffix = qs.toString() ? `?${qs.toString()}` : '';
 
     const headers = new Headers();
-    if (inMemoryToken) {
-      headers.set('Authorization', `Bearer ${inMemoryToken}`);
+    const token = await getFirebaseIdToken();
+    if (token) {
+      headers.set('Authorization', `Bearer ${token}`);
     }
 
     const response = await fetch(`/api/accounts/export.csv${suffix}`, { headers, cache: 'no-store' });
@@ -263,13 +262,15 @@ export const api = {
     timeoutMs: number;
     blockOnExpire: boolean;
     unblockOnRenew: boolean;
+    rotatePasswordOnExpire: boolean;
+    revokeAddonOnExpire: boolean;
   }) =>
     request<{ integration: NuvioAdapterInfo; message: string; serverTime: string }>(
       '/api/integration/nuvio/config',
       {
         method: 'PUT',
         body: JSON.stringify(payload),
-      }
+      },
     ),
 
   runNuvioHealthCheck: () =>
@@ -295,11 +296,10 @@ export const api = {
   syncPendingNuvioAccounts: () =>
     request<{ total: number; syncedCount: number; failedCount: number; serverTime: string }>(
       '/api/integration/nuvio/sync-pending',
-      { method: 'POST' }
+      { method: 'POST' },
     ),
 
-  getApiKeys: () =>
-    request<{ apiKeys: ApiKeyInfo[]; serverTime: string }>('/api/api-keys'),
+  getApiKeys: () => request<{ apiKeys: ApiKeyInfo[]; serverTime: string }>('/api/api-keys'),
 
   createApiKey: (payload: { name: string; scopes: ApiKeyScope[]; expiresInDays: number | null }) =>
     request<{ apiKey: ApiKeyInfo; rawKey: string; serverTime: string }>('/api/api-keys', {
@@ -322,13 +322,38 @@ export const api = {
       links: AddonLinkInfo[];
       effectiveBaseUrl: string;
       envPublicUrl: string | null;
+      savedPublicUrl?: string | null;
       isPrivatePreviewHost: boolean;
       serverTime: string;
     }>('/api/addon/links'),
 
+  saveAddonPublicUrl: (publicBaseUrl: string) =>
+    request<{
+      savedPublicUrl: string | null;
+      effectiveBaseUrl: string;
+      isPrivatePreviewHost: boolean;
+      serverTime: string;
+    }>('/api/addon/public-url', {
+      method: 'PUT',
+      body: JSON.stringify({ publicBaseUrl }),
+    }),
+
+  checkAddonPublicUrl: () =>
+    request<{
+      configured: boolean;
+      url: string;
+      reachable: boolean;
+      isCurrentVersion: boolean;
+      httpStatus: number | null;
+      message: string;
+    }>('/api/addon/public-url/check'),
+
   generateAddonLink: (accountId: string, publicBaseUrl?: string) =>
     request<{
       manifestUrl: string;
+      iptvManifestUrl?: string;
+      iptvM3uUrl?: string;
+      proxyLinks: ProxyAddonLink[];
       effectiveBaseUrl: string;
       isPrivatePreviewHost: boolean;
       tokenPrefix: string;
@@ -340,10 +365,49 @@ export const api = {
       body: JSON.stringify(publicBaseUrl ? { publicBaseUrl } : {}),
     }),
 
+  getProxiedAddons: () => request<{ proxies: ProxiedAddon[]; serverTime: string }>('/api/addon/proxies'),
+
+  createProxiedAddon: (payload: { name: string; upstreamManifestUrl: string; isEnabled?: boolean }) =>
+    request<{ proxy: ProxiedAddon; serverTime: string }>('/api/addon/proxies', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateProxiedAddon: (
+    id: string,
+    payload: { name?: string; upstreamManifestUrl?: string; isEnabled?: boolean },
+  ) =>
+    request<{ proxy: ProxiedAddon; serverTime: string }>(
+      `/api/addon/proxies/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  testProxiedAddon: (id: string) =>
+    request<{
+      reachable: boolean;
+      upstreamName?: string;
+      resources?: string[];
+      types?: string[];
+      latencyMs: number;
+      message: string;
+      proxy: ProxiedAddon;
+    }>(`/api/addon/proxies/${encodeURIComponent(id)}/test`, {
+      method: 'POST',
+    }),
+
+  deleteProxiedAddon: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/addon/proxies/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
   revokeAddonLink: (accountId: string) =>
     request<{ ok: boolean; serverTime: string }>(
       `/api/addon/links/${encodeURIComponent(accountId)}/revoke`,
-      { method: 'POST' }
+      { method: 'POST' },
     ),
 
   previewAddonManifest: (accountId: string, publicBaseUrl?: string) => {
@@ -362,4 +426,116 @@ export const api = {
       };
     }>(`/api/addon/preview/${encodeURIComponent(accountId)}${qs}`);
   },
+
+  getIptvPlaylists: () =>
+    request<{ playlists: IptvPlaylist[]; summary: IptvSummary; serverTime: string }>('/api/iptv/playlists'),
+
+  createIptvPlaylist: (payload: {
+    name: string;
+    sourceType: 'm3u_url' | 'm3u_text' | 'manual';
+    sourceUrl?: string;
+    m3uContent?: string;
+    epgUrl?: string;
+    isEnabled?: boolean;
+  }) =>
+    request<{ playlist: IptvPlaylist; importedChannels: number; serverTime: string }>('/api/iptv/playlists', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateIptvPlaylist: (
+    id: string,
+    payload: { name?: string; sourceUrl?: string; epgUrl?: string; isEnabled?: boolean },
+  ) =>
+    request<{ playlist: IptvPlaylist; serverTime: string }>(
+      `/api/iptv/playlists/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  syncIptvPlaylist: (id: string) =>
+    request<{ playlist: IptvPlaylist; syncedChannels: number; latencyMs: number; serverTime: string }>(
+      `/api/iptv/playlists/${encodeURIComponent(id)}/sync`,
+      { method: 'POST' },
+    ),
+
+  deleteIptvPlaylist: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/iptv/playlists/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  getIptvChannels: (
+    playlistId: string,
+    params: { search?: string; group?: string; limit?: number; offset?: number } = {},
+  ) => {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.group && params.group !== 'all') qs.set('group', params.group);
+    if (params.limit) qs.set('limit', String(params.limit));
+    if (params.offset) qs.set('offset', String(params.offset));
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      channels: IptvChannel[];
+      total: number;
+      groups: Array<{ name: string; count: number }>;
+      limit: number;
+      offset: number;
+      serverTime: string;
+    }>(`/api/iptv/playlists/${encodeURIComponent(playlistId)}/channels${suffix}`);
+  },
+
+  createIptvChannel: (
+    playlistId: string,
+    payload: {
+      name: string;
+      groupTitle?: string;
+      logoUrl?: string;
+      tvgId?: string;
+      streamUrl: string;
+      isEnabled?: boolean;
+    },
+  ) =>
+    request<{ channel: IptvChannel; channelCount: number; serverTime: string }>(
+      `/api/iptv/playlists/${encodeURIComponent(playlistId)}/channels`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  updateIptvChannel: (
+    channelId: string,
+    payload: {
+      name?: string;
+      groupTitle?: string;
+      logoUrl?: string;
+      tvgId?: string;
+      streamUrl?: string;
+      isEnabled?: boolean;
+    },
+  ) =>
+    request<{ channel: IptvChannel; serverTime: string }>(
+      `/api/iptv/channels/${encodeURIComponent(channelId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteIptvChannel: (channelId: string) =>
+    request<{ ok: boolean; channelCount: number; serverTime: string }>(
+      `/api/iptv/channels/${encodeURIComponent(channelId)}`,
+      { method: 'DELETE' },
+    ),
+
+  previewIptvManifest: () =>
+    request<{
+      manifest: Record<string, unknown>;
+      sampleChannels: Array<{ id: string; name: string; groupTitle: string; logoUrl: string }>;
+      effectiveBaseUrl: string;
+      totalChannels: number;
+    }>('/api/iptv/preview'),
 };

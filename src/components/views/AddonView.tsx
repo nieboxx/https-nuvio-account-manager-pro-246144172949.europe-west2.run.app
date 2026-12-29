@@ -1,6 +1,6 @@
-import { useEffect, useState } from 'react';
-import { AlertTriangle, Ban, Check, Copy, ExternalLink, FileJson, Plus, Puzzle, RefreshCw, Tv, X } from 'lucide-react';
-import type { AddonLinkInfo } from '../../types';
+import { useEffect, useState, type FormEvent } from 'react';
+import { AlertTriangle, Ban, Check, Copy, ExternalLink, FileJson, Plus, Power, Puzzle, RefreshCw, ShieldCheck, Trash2, Tv, X } from 'lucide-react';
+import type { AddonLinkInfo, ProxiedAddon, ProxyAddonLink } from '../../types';
 import { api, ApiError } from '../../lib/api';
 import { formatDateTimePl } from '../../lib/format';
 import { StatusText } from '../StatusText';
@@ -16,6 +16,15 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
   const [effectiveBaseUrl, setEffectiveBaseUrl] = useState('');
   const [isPrivatePreviewHost, setIsPrivatePreviewHost] = useState(false);
   const [customBaseUrl, setCustomBaseUrl] = useState('');
+  const [savedPublicUrl, setSavedPublicUrl] = useState<string | null>(null);
+  const [savingBaseUrl, setSavingBaseUrl] = useState(false);
+  const [publicUrlCheck, setPublicUrlCheck] = useState<{
+    configured: boolean;
+    reachable: boolean;
+    isCurrentVersion: boolean;
+    httpStatus: number | null;
+    message: string;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [busyAccountId, setBusyAccountId] = useState<string | null>(null);
@@ -24,9 +33,19 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
     login: string;
     accountId: string;
     manifestUrl: string;
+    iptvManifestUrl?: string;
+    iptvM3uUrl?: string;
+    proxyLinks: ProxyAddonLink[];
     isPrivatePreviewHost: boolean;
   } | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
+
+  const [proxies, setProxies] = useState<ProxiedAddon[]>([]);
+  const [proxyName, setProxyName] = useState('');
+  const [proxyUrl, setProxyUrl] = useState('');
+  const [proxySubmitting, setProxySubmitting] = useState(false);
+  const [proxyBusyId, setProxyBusyId] = useState<string | null>(null);
+  const [proxyDeleteTarget, setProxyDeleteTarget] = useState<ProxiedAddon | null>(null);
 
   const [previewModal, setPreviewModal] = useState<{
     login: string;
@@ -49,17 +68,49 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
     setLoading(true);
     setError('');
     try {
-      const res = await api.getAddonLinks();
+      const [res, proxyRes] = await Promise.all([
+        api.getAddonLinks(),
+        api.getProxiedAddons(),
+      ]);
       setLinks(res.links);
+      setProxies(proxyRes.proxies);
       setEffectiveBaseUrl(res.effectiveBaseUrl);
       setIsPrivatePreviewHost(res.isPrivatePreviewHost);
-      if (res.envPublicUrl && !customBaseUrl) {
-        setCustomBaseUrl(res.envPublicUrl);
+      setSavedPublicUrl(res.savedPublicUrl ?? res.envPublicUrl ?? null);
+      if ((res.savedPublicUrl || res.envPublicUrl) && !customBaseUrl) {
+        setCustomBaseUrl(res.savedPublicUrl || res.envPublicUrl || '');
       }
+      void api
+        .checkAddonPublicUrl()
+        .then((check) => setPublicUrlCheck(check))
+        .catch(() => setPublicUrlCheck(null));
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Nie udało się pobrać listy linków dodatku.');
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function handleSavePublicUrl() {
+    setSavingBaseUrl(true);
+    try {
+      const res = await api.saveAddonPublicUrl(customBaseUrl.trim());
+      setSavedPublicUrl(res.savedPublicUrl);
+      setEffectiveBaseUrl(res.effectiveBaseUrl);
+      setIsPrivatePreviewHost(res.isPrivatePreviewHost);
+      onToast(
+        res.savedPublicUrl
+          ? `Zapisano adres serwera: ${res.savedPublicUrl}`
+          : 'Przywrócono domyślny adres serwera.',
+      );
+      void api
+        .checkAddonPublicUrl()
+        .then((check) => setPublicUrlCheck(check))
+        .catch(() => setPublicUrlCheck(null));
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się zapisać adresu serwera.', 'error');
+    } finally {
+      setSavingBaseUrl(false);
     }
   }
 
@@ -77,9 +128,12 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         login: res.accountLogin,
         accountId: res.accountId,
         manifestUrl: res.manifestUrl,
+        iptvManifestUrl: res.iptvManifestUrl,
+        iptvM3uUrl: res.iptvM3uUrl,
+        proxyLinks: res.proxyLinks || [],
         isPrivatePreviewHost: res.isPrivatePreviewHost,
       });
-      setCopied(false);
+      setCopiedUrl(null);
       void loadLinks();
     } catch (err) {
       onToast(err instanceof ApiError ? err.message : 'Nie udało się wygenerować linku dodatku.', 'error');
@@ -141,11 +195,72 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
   async function handleCopyUrl(url: string) {
     try {
       await navigator.clipboard.writeText(url);
-      setCopied(true);
+      setCopiedUrl(url);
       onToast('Skopiowano adres manifest.json do schowka.');
-      setTimeout(() => setCopied(false), 2500);
+      setTimeout(() => setCopiedUrl((prev) => (prev === url ? null : prev)), 2500);
     } catch {
       onToast('Nie udało się skopiować automatycznie. Zaznacz link ręcznie.', 'error');
+    }
+  }
+
+  async function handleAddProxy(event: FormEvent) {
+    event.preventDefault();
+    setProxySubmitting(true);
+    try {
+      await api.createProxiedAddon({
+        name: proxyName.trim(),
+        upstreamManifestUrl: proxyUrl.trim(),
+        isEnabled: true,
+      });
+      setProxyName('');
+      setProxyUrl('');
+      onToast('Dodano bramkę proxy dla dodatku.');
+      void loadLinks();
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się dodać bramki proxy.', 'error');
+    } finally {
+      setProxySubmitting(false);
+    }
+  }
+
+  async function handleToggleProxy(proxy: ProxiedAddon) {
+    setProxyBusyId(proxy.id);
+    try {
+      await api.updateProxiedAddon(proxy.id, { isEnabled: !proxy.isEnabled });
+      onToast(proxy.isEnabled ? `Wyłączono bramkę „${proxy.name}”.` : `Włączono bramkę „${proxy.name}”.`);
+      void loadLinks();
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się zmienić stanu bramki.', 'error');
+    } finally {
+      setProxyBusyId(null);
+    }
+  }
+
+  async function handleTestProxy(proxy: ProxiedAddon) {
+    setProxyBusyId(proxy.id);
+    try {
+      const res = await api.testProxiedAddon(proxy.id);
+      onToast(res.message, res.reachable ? 'info' : 'error');
+      void loadLinks();
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się przetestować bramki proxy.', 'error');
+    } finally {
+      setProxyBusyId(null);
+    }
+  }
+
+  async function handleConfirmDeleteProxy() {
+    if (!proxyDeleteTarget) return;
+    setProxyBusyId(proxyDeleteTarget.id);
+    try {
+      await api.deleteProxiedAddon(proxyDeleteTarget.id);
+      onToast(`Usunięto bramkę „${proxyDeleteTarget.name}”.`);
+      setProxyDeleteTarget(null);
+      void loadLinks();
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się usunąć bramki.', 'error');
+    } finally {
+      setProxyBusyId(null);
     }
   }
 
@@ -192,7 +307,10 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         <div className="mt-4 pt-4 border-t border-[#1D2E4E] flex flex-col sm:flex-row sm:items-end gap-3">
           <div className="flex-1 min-w-0">
             <label htmlFor="addon-public-url" className="block text-xs font-medium text-slate-300 mb-1">
-              Publiczny adres serwera dla linków (opcjonalny)
+              Publiczny adres serwera dla linków
+              {savedPublicUrl && (
+                <span className="ml-2 font-normal text-emerald-400">· Zapisany</span>
+              )}
             </label>
             <input
               id="addon-public-url"
@@ -203,17 +321,43 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
             />
           </div>
-          {customBaseUrl && (
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setCustomBaseUrl('')}
-              className="min-h-[38px] px-3 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs text-slate-300 whitespace-nowrap"
+              disabled={savingBaseUrl}
+              onClick={() => void handleSavePublicUrl()}
+              className="min-h-[38px] px-3.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-xs font-semibold text-white whitespace-nowrap"
             >
-              Użyj domyślnego
+              {savingBaseUrl ? 'Zapisywanie...' : 'Zapisz adres'}
             </button>
-          )}
+            {customBaseUrl && (
+              <button
+                type="button"
+                disabled={savingBaseUrl}
+                onClick={() => setCustomBaseUrl('')}
+                className="min-h-[38px] px-3 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs text-slate-300 whitespace-nowrap"
+              >
+                Wyczyść
+              </button>
+            )}
+          </div>
         </div>
       </section>
+
+      {publicUrlCheck && publicUrlCheck.configured && !publicUrlCheck.isCurrentVersion && (
+        <section
+          role="alert"
+          className="rounded-xl bg-red-950/40 border border-red-800/70 p-4 flex items-start gap-3"
+        >
+          <AlertTriangle className="w-5 h-5 text-red-400 shrink-0 mt-0.5" />
+          <div className="space-y-1 text-xs leading-relaxed text-red-100/95">
+            <p className="font-semibold text-red-300">
+              Publiczny serwer wymaga aktualizacji wdrożenia
+            </p>
+            <p>{publicUrlCheck.message}</p>
+          </div>
+        </section>
+      )}
 
       {isPrivatePreviewHost && !customBaseUrl.trim() && (
         <section
@@ -346,6 +490,133 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         )}
       </section>
 
+      {/* Proxy gate for external addons */}
+      <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] overflow-hidden">
+        <div className="px-5 py-4 border-b border-[#1D2E4E] space-y-1">
+          <div className="flex items-center gap-2">
+            <ShieldCheck className="w-4 h-4 text-[#60A5FA]" />
+            <h2 className="text-sm font-semibold text-[#E6ECF5]">
+              Bramka (proxy) dla Twoich dodatków ({proxies.length})
+            </h2>
+          </div>
+          <p className="text-xs text-slate-400 leading-relaxed">
+            Dodaj adres HTTPS zewnętrznego dodatku (<span className="font-mono text-slate-300">.../manifest.json</span>). Użytkownicy otrzymają link przez nasz serwer — po wygaśnięciu abonamentu dostęp do katalogu i strumieni jest natychmiast blokowany.
+          </p>
+        </div>
+
+        <form onSubmit={handleAddProxy} className="p-5 border-b border-[#1D2E4E] grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+          <div className="md:col-span-4">
+            <label htmlFor="proxy-name" className="block text-xs font-medium text-slate-300 mb-1">
+              Nazwa dodatku
+            </label>
+            <input
+              id="proxy-name"
+              type="text"
+              required
+              minLength={2}
+              maxLength={80}
+              value={proxyName}
+              onChange={(e) => setProxyName(e.target.value)}
+              placeholder="np. Filmy i Seriale HD"
+              className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+            />
+          </div>
+          <div className="md:col-span-6">
+            <label htmlFor="proxy-url" className="block text-xs font-medium text-slate-300 mb-1">
+              Adres źródłowy manifest.json (HTTPS)
+            </label>
+            <input
+              id="proxy-url"
+              type="url"
+              required
+              value={proxyUrl}
+              onChange={(e) => setProxyUrl(e.target.value)}
+              placeholder="https://twoj-dodatek.pl/manifest.json"
+              className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+            />
+          </div>
+          <div className="md:col-span-2">
+            <button
+              type="submit"
+              disabled={proxySubmitting}
+              className="w-full min-h-[38px] px-3 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-xs font-semibold text-white flex items-center justify-center gap-1.5 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              {proxySubmitting ? 'Dodawanie...' : 'Dodaj'}
+            </button>
+          </div>
+        </form>
+
+        {proxies.length === 0 ? (
+          <div className="px-5 py-8 text-center text-xs text-slate-500">
+            Brak skonfigurowanych bramek proxy. Po dodaniu dodatku powyżej, przy generowaniu linku dla konta otrzymasz również gotowy adres proxy.
+          </div>
+        ) : (
+          <div className="divide-y divide-[#1D2E4E]">
+            {proxies.map((proxy) => (
+              <div
+                key={proxy.id}
+                className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-[#E6ECF5]">{proxy.name}</span>
+                    <span className={`text-[11px] font-medium ${proxy.isEnabled ? 'text-emerald-400' : 'text-slate-500'}`}>
+                      {proxy.isEnabled ? 'Aktywna' : 'Wyłączona'}
+                    </span>
+                    {proxy.lastStatus && (
+                      <span className={`text-[11px] font-mono ${proxy.lastStatus === 'ok' ? 'text-[#60A5FA]' : 'text-red-400'}`}>
+                        · {proxy.lastStatus === 'ok' ? 'Test OK' : 'Błąd połączenia'}
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-xs font-mono text-slate-400 mt-1 break-all">
+                    {proxy.upstreamManifestUrl}
+                  </div>
+                  {proxy.lastError && (
+                    <div className="text-[11px] text-red-400 mt-1">{proxy.lastError}</div>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={proxyBusyId === proxy.id}
+                    onClick={() => void handleTestProxy(proxy)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${proxyBusyId === proxy.id ? 'animate-spin' : ''}`} />
+                    Testuj
+                  </button>
+                  <button
+                    type="button"
+                    disabled={proxyBusyId === proxy.id}
+                    onClick={() => void handleToggleProxy(proxy)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs font-medium text-slate-200 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                  >
+                    <Power className="w-3.5 h-3.5" />
+                    {proxy.isEnabled ? 'Wyłącz' : 'Włącz'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={proxyBusyId === proxy.id}
+                    onClick={() => setProxyDeleteTarget(proxy)}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-red-900/60 hover:bg-red-950/40 text-xs font-medium text-red-400 flex items-center gap-1.5 whitespace-nowrap disabled:opacity-60"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Usuń
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="px-5 py-3 bg-[#060A12] border-t border-[#1D2E4E] text-[11px] text-slate-400 leading-relaxed">
+          Wskazówka: jeśli w zakładce <strong className="text-slate-300">Integracja Nuvio</strong> wyłączysz opcję „Automatycznie unieważniaj link dodatku”, wygasłe linki proxy nadal będą się zgłaszać w Nuvio z planszą <span className="font-mono text-slate-300">[WYGASŁO]</span> i odetną strumienie. Jeśli ją włączysz, wygasły link od razu zwróci błąd <span className="font-mono text-slate-300">HTTP 404</span>.
+        </div>
+      </section>
+
       {/* Render deployment quick guide */}
       <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -377,9 +648,11 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
             <div className="text-slate-500 mt-1">Ustaw swój adres HTTPS (np. z Render)</div>
           </div>
           <div className="rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-            <div className="font-mono text-[#60A5FA] font-semibold mb-1">Baza SQLite</div>
-            <div className="font-mono text-slate-200">/app/data/nuvio.db</div>
-            <div className="text-slate-500 mt-1">Trwały dysk dla płatnych planów Render</div>
+            <div className="font-mono text-[#60A5FA] font-semibold mb-1">Trwały zapis</div>
+            <div className="font-mono text-slate-200 break-all">
+              {savedPublicUrl || 'Nie ustawiono adresu'}
+            </div>
+            <div className="text-slate-500 mt-1">Zapisany adres dla wszystkich linków</div>
           </div>
         </div>
       </section>
@@ -417,18 +690,95 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-              <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                {generatedModal.manifestUrl}
-              </code>
-              <button
-                type="button"
-                onClick={() => void handleCopyUrl(generatedModal.manifestUrl)}
-                className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white flex items-center justify-center gap-1.5 shrink-0"
-              >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                {copied ? 'Skopiowano' : 'Kopiuj URL'}
-              </button>
+            <div className="space-y-3">
+              <div>
+                <div className="text-[11px] font-medium text-slate-400 mb-1.5">
+                  Dodatek statusu abonamentu
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                  <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                    {generatedModal.manifestUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyUrl(generatedModal.manifestUrl)}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white flex items-center justify-center gap-1.5 shrink-0"
+                  >
+                    {copiedUrl === generatedModal.manifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    {copiedUrl === generatedModal.manifestUrl ? 'Skopiowano' : 'Kopiuj URL'}
+                  </button>
+                </div>
+              </div>
+
+              {(generatedModal.iptvManifestUrl || generatedModal.iptvM3uUrl) && (
+                <div className="space-y-2 pt-2 border-t border-[#1D2E4E]">
+                  <div className="text-[11px] font-medium text-slate-300">
+                    Dodatek Telewizji IPTV (z automatycznym odcięciem po wygaśnięciu)
+                  </div>
+                  {generatedModal.iptvManifestUrl && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-[#60A5FA] font-medium">Nuvio TV (manifest.json)</div>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                          {generatedModal.iptvManifestUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(generatedModal.iptvManifestUrl!)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          {copiedUrl === generatedModal.iptvManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl === generatedModal.iptvManifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {generatedModal.iptvM3uUrl && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-[#60A5FA] font-medium">Playlista M3U (VLC / TiviMate)</div>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                          {generatedModal.iptvM3uUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(generatedModal.iptvM3uUrl!)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          {copiedUrl === generatedModal.iptvM3uUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl === generatedModal.iptvM3uUrl ? 'Skopiowano' : 'Kopiuj'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {generatedModal.proxyLinks.length > 0 && (
+                <div className="space-y-2 pt-2 border-t border-[#1D2E4E]">
+                  <div className="text-[11px] font-medium text-slate-300">
+                    Linki przez bramkę proxy (odcinane po wygaśnięciu czasu)
+                  </div>
+                  {generatedModal.proxyLinks.map((pLink) => (
+                    <div key={pLink.proxyId} className="space-y-1">
+                      <div className="text-[11px] text-[#60A5FA] font-medium">{pLink.name}</div>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                          {pLink.manifestUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(pLink.manifestUrl)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          {copiedUrl === pLink.manifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl === pLink.manifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             <div className="text-xs text-slate-400 leading-relaxed">
@@ -554,12 +904,24 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
       {revokeTarget && (
         <ConfirmDialog
           title={`Unieważnić link dodatku dla „${revokeTarget.login}”?`}
-          description="Aplikacja Nuvio natychmiast straci możliwość pobierania statusu z tego adresu. Możesz w każdej chwili wygenerować nowy link."
+          description="Aplikacja Nuvio natychmiast straci możliwość pobierania statusu i treści z bramki proxy dla tego adresu. Możesz w każdej chwili wygenerować nowy link."
           confirmLabel="Unieważnij link"
           destructive
           busy={revoking}
           onCancel={() => setRevokeTarget(null)}
           onConfirm={() => void handleConfirmRevoke()}
+        />
+      )}
+
+      {proxyDeleteTarget && (
+        <ConfirmDialog
+          title={`Usunąć bramkę proxy „${proxyDeleteTarget.name}”?`}
+          description="Istniejące linki proxy wskazujące na ten dodatek przestaną działać. Zawsze możesz dodać go ponownie."
+          confirmLabel="Usuń bramkę"
+          destructive
+          busy={proxyBusyId === proxyDeleteTarget.id}
+          onCancel={() => setProxyDeleteTarget(null)}
+          onConfirm={() => void handleConfirmDeleteProxy()}
         />
       )}
     </div>

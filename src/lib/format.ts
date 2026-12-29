@@ -130,6 +130,16 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Wygenerowano dodatek Nuvio';
     case 'ADDON_LINK_REVOKED':
       return 'Unieważniono dodatek Nuvio';
+    case 'ADDON_PROXY_CREATED':
+      return 'Dodano bramkę proxy dodatku';
+    case 'ADDON_PROXY_UPDATED':
+      return 'Zaktualizowano bramkę proxy';
+    case 'ADDON_PROXY_DELETED':
+      return 'Usunięto bramkę proxy';
+    case 'PASSWORD_ROTATED_ON_EXPIRE':
+      return 'Rotacja hasła i wylogowanie (wygaśnięcie)';
+    case 'PASSWORD_ROTATED_MANUAL':
+      return 'Ręczna rotacja hasła i wylogowanie';
     default:
       return eventType;
   }
