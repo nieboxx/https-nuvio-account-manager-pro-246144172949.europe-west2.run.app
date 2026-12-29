@@ -122,21 +122,24 @@ export const integrationSettings = pgTable('integration_settings', {
   updatedAt: text('updated_at').notNull(),
 });
 
-export const addonTokens = pgTable('addon_tokens', {
-  id: text('id').primaryKey(),
-  accountRefId: text('account_ref_id')
-    .notNull()
-    .unique()
-    .references(() => accounts.id, { onDelete: 'cascade' }),
-  tokenPrefix: text('token_prefix').notNull(),
-  tokenHash: text('token_hash').notNull().unique(),
-  isActive: boolean('is_active').notNull().default(true),
-  lastAccessedAt: text('last_accessed_at'),
-  accessCount: integer('access_count').notNull().default(0),
-  createdBy: text('created_by').notNull(),
-  createdAt: text('created_at').notNull(),
-  revokedAt: text('revoked_at'),
-});
+export const addonTokens = pgTable(
+  'addon_tokens',
+  {
+    id: text('id').primaryKey(),
+    accountRefId: text('account_ref_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    tokenPrefix: text('token_prefix').notNull(),
+    tokenHash: text('token_hash').notNull().unique(),
+    isActive: boolean('is_active').notNull().default(true),
+    lastAccessedAt: text('last_accessed_at'),
+    accessCount: integer('access_count').notNull().default(0),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    revokedAt: text('revoked_at'),
+  },
+  (table) => [index('idx_addon_tokens_account_ref').on(table.accountRefId)],
+);
 
 export const proxiedAddons = pgTable(
   'proxied_addons',

@@ -1134,12 +1134,22 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
 
               {generatedModal.iptvManifestUrl && (
                 <div className="pt-2 border-t border-[#1D2E4E]">
-                  <div className="text-[11px] font-medium text-slate-400 mb-1">
-                    Dodatek IPTV (ten sam token)
+                  <div className="text-[11px] font-medium text-slate-300 mb-1.5">
+                    Dodatek IPTV — Telewizja na żywo (ten sam token)
                   </div>
-                  <code className="block font-mono text-[11px] text-slate-400 break-all select-all">
-                    {generatedModal.iptvManifestUrl}
-                  </code>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                    <code className="flex-1 min-w-0 font-mono text-[11px] text-[#93C5FD] break-all select-all">
+                      {generatedModal.iptvManifestUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyUrl(generatedModal.iptvManifestUrl!, 'link IPTV (manifest.json)')}
+                      className="min-h-[34px] px-3 py-1 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      {copiedUrl === generatedModal.iptvManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedUrl === generatedModal.iptvManifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                    </button>
+                  </div>
                 </div>
               )}
             </div>

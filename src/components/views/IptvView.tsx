@@ -127,6 +127,7 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
     accountId: string;
     iptvManifestUrl: string;
     iptvM3uUrl: string;
+    vodManifestUrl: string;
     statusManifestUrl: string;
     isPrivatePreviewHost: boolean;
   } | null>(null);
@@ -402,11 +403,13 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
       const base = res.effectiveBaseUrl.replace(/\/+$/, '');
       const fallbackIptv = res.manifestUrl.replace(/\/manifest\.json$/, '/iptv/manifest.json');
       const fallbackM3u = res.manifestUrl.replace(/\/manifest\.json$/, '/iptv/playlist.m3u');
+      const fallbackVod = res.manifestUrl.replace(/\/manifest\.json$/, '/vod/manifest.json');
       setGeneratedModal({
         login: res.accountLogin,
         accountId: res.accountId,
         iptvManifestUrl: res.iptvManifestUrl || (fallbackIptv.startsWith('http') ? fallbackIptv : `${base}/addon/iptv/manifest.json`),
         iptvM3uUrl: res.iptvM3uUrl || (fallbackM3u.startsWith('http') ? fallbackM3u : `${base}/addon/iptv/playlist.m3u`),
+        vodManifestUrl: res.vodManifestUrl || (fallbackVod.startsWith('http') ? fallbackVod : `${base}/addon/vod/manifest.json`),
         statusManifestUrl: res.manifestUrl,
         isPrivatePreviewHost: res.isPrivatePreviewHost,
       });
@@ -1292,13 +1295,33 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
                 </div>
               </div>
 
-              <div className="pt-2 border-t border-[#1D2E4E]">
-                <div className="text-[11px] font-medium text-slate-400 mb-1">
-                  Dodatek statusu abonamentu (ten sam token)
+              <div className="pt-2 border-t border-[#1D2E4E] space-y-2.5">
+                <div>
+                  <div className="text-[11px] font-medium text-slate-300 mb-1.5">
+                    Dodatek VOD — Filmy i Seriale (ten sam token)
+                  </div>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                    <code className="flex-1 min-w-0 font-mono text-[11px] text-[#93C5FD] break-all select-all">
+                      {generatedModal.vodManifestUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyUrl(generatedModal.vodManifestUrl, 'link VOD (manifest.json)')}
+                      className="min-h-[34px] px-3 py-1 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      {copiedUrl === generatedModal.vodManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedUrl === generatedModal.vodManifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                    </button>
+                  </div>
                 </div>
-                <code className="block font-mono text-[11px] text-slate-400 break-all select-all">
-                  {generatedModal.statusManifestUrl}
-                </code>
+                <div>
+                  <div className="text-[11px] font-medium text-slate-400 mb-1">
+                    Dodatek statusu abonamentu (ten sam token)
+                  </div>
+                  <code className="block font-mono text-[11px] text-slate-400 break-all select-all">
+                    {generatedModal.statusManifestUrl}
+                  </code>
+                </div>
               </div>
             </div>
 

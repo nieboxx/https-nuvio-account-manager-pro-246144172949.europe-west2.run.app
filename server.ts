@@ -1708,22 +1708,66 @@ app.get('/api/addon/links', requireAdmin, async (req: AuthRequest, res, next) =>
 
     const effectiveBaseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
 
+    // Deduplicate per account since one account can now hold multiple active addon tokens (e.g. IPTV + VOD).
+    const grouped = new Map<
+      string,
+      {
+        accountRefId: string;
+        login: string;
+        accountId: string;
+        accountStatus: string;
+        endDate: string;
+        hasToken: boolean;
+        isActive: boolean;
+        isRevoked: boolean;
+        tokenPrefix: string | null;
+        lastAccessedAt: string | null;
+        accessCount: number;
+        createdAt: string | null;
+        revokedAt: string | null;
+      }
+    >();
+
+    for (const row of rows) {
+      const rowActive = row.isActive === true && !row.revokedAt;
+      const existing = grouped.get(row.id);
+      if (!existing) {
+        grouped.set(row.id, {
+          accountRefId: row.id,
+          login: row.login,
+          accountId: row.accountId,
+          accountStatus: row.status,
+          endDate: row.endDate,
+          hasToken: Boolean(row.tokenId),
+          isActive: rowActive,
+          isRevoked: Boolean(row.tokenId) && !rowActive,
+          tokenPrefix: row.tokenPrefix,
+          lastAccessedAt: row.lastAccessedAt,
+          accessCount: Number(row.accessCount || 0),
+          createdAt: row.tokenCreatedAt,
+          revokedAt: row.revokedAt,
+        });
+        continue;
+      }
+
+      existing.hasToken = existing.hasToken || Boolean(row.tokenId);
+      existing.accessCount += Number(row.accessCount || 0);
+      if (row.lastAccessedAt && (!existing.lastAccessedAt || row.lastAccessedAt > existing.lastAccessedAt)) {
+        existing.lastAccessedAt = row.lastAccessedAt;
+      }
+      const existingIsActive = existing.isActive;
+      const rowIsNewer = (row.tokenCreatedAt || '') > (existing.createdAt || '');
+      if ((rowActive && !existingIsActive) || (rowActive === existingIsActive && rowIsNewer)) {
+        existing.tokenPrefix = row.tokenPrefix;
+        existing.createdAt = row.tokenCreatedAt;
+        existing.revokedAt = row.revokedAt;
+      }
+      existing.isActive = existing.isActive || rowActive;
+      existing.isRevoked = existing.hasToken && !existing.isActive;
+    }
+
     res.json({
-      links: rows.map((row) => ({
-        accountRefId: row.id,
-        login: row.login,
-        accountId: row.accountId,
-        accountStatus: row.status,
-        endDate: row.endDate,
-        hasToken: Boolean(row.tokenId),
-        isActive: row.isActive === true && !row.revokedAt,
-        isRevoked: Boolean(row.tokenId) && (row.isActive !== true || Boolean(row.revokedAt)),
-        tokenPrefix: row.tokenPrefix,
-        lastAccessedAt: row.lastAccessedAt,
-        accessCount: Number(row.accessCount || 0),
-        createdAt: row.tokenCreatedAt,
-        revokedAt: row.revokedAt,
-      })),
+      links: Array.from(grouped.values()),
       effectiveBaseUrl,
       envPublicUrl: savedPublicUrl,
       savedPublicUrl,
@@ -1759,39 +1803,33 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       return;
     }
 
+    const shouldRotate = req.body?.rotate === true;
     const { rawToken, prefix, hash } = generateAddonToken();
     const id = crypto.randomUUID();
     const nowIso = new Date().toISOString();
     const actor = getActor(req);
 
-    await db
-      .insert(addonTokens)
-      .values({
-        id,
-        accountRefId: account.id,
-        tokenPrefix: prefix,
-        tokenHash: hash,
-        isActive: true,
-        lastAccessedAt: null,
-        accessCount: 0,
-        createdBy: actor,
-        createdAt: nowIso,
-        revokedAt: null,
-      })
-      .onConflictDoUpdate({
-        target: addonTokens.accountRefId,
-        set: {
-          id,
-          tokenPrefix: prefix,
-          tokenHash: hash,
-          isActive: true,
-          lastAccessedAt: null,
-          accessCount: 0,
-          createdBy: actor,
-          createdAt: nowIso,
-          revokedAt: null,
-        },
-      });
+    // Only revoke previous tokens when rotation is explicitly requested so generating IPTV/VOD links
+    // separately never invalidates already-installed addons for the same account.
+    if (shouldRotate) {
+      await db
+        .update(addonTokens)
+        .set({ isActive: false, revokedAt: nowIso })
+        .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)));
+    }
+
+    await db.insert(addonTokens).values({
+      id,
+      accountRefId: account.id,
+      tokenPrefix: prefix,
+      tokenHash: hash,
+      isActive: true,
+      lastAccessedAt: null,
+      accessCount: 0,
+      createdBy: actor,
+      createdAt: nowIso,
+      revokedAt: null,
+    });
 
     await createAuditLog(db, {
       eventType: 'ADDON_LINK_GENERATED',
@@ -2061,11 +2099,9 @@ app.post('/api/addon/links/:accountId/revoke', requireAdmin, async (req: AuthReq
     const tokenRows = await db
       .select()
       .from(addonTokens)
-      .where(eq(addonTokens.accountRefId, account.id))
-      .limit(1);
-    const token = tokenRows[0];
+      .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)));
 
-    if (!token) {
+    if (tokenRows.length === 0) {
       res.status(404).json({ error: 'To konto nie posiada aktywnego linku dodatku.' });
       return;
     }
@@ -2074,15 +2110,15 @@ app.post('/api/addon/links/:accountId/revoke', requireAdmin, async (req: AuthReq
     await db
       .update(addonTokens)
       .set({ isActive: false, revokedAt: nowIso })
-      .where(eq(addonTokens.id, token.id));
+      .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)));
 
     await createAuditLog(db, {
       eventType: 'ADDON_LINK_REVOKED',
       actor: getActor(req),
       accountRefId: account.id,
       accountLogin: account.login,
-      summary: `Unieważniono link dodatku Nuvio dla konta ${account.login} (${token.tokenPrefix}...).`,
-      details: { prefix: token.tokenPrefix },
+      summary: `Unieważniono aktywne linki dodatku Nuvio (${tokenRows.length}) dla konta ${account.login}.`,
+      details: { count: tokenRows.length, prefixes: tokenRows.map((t) => t.tokenPrefix) },
     });
 
     res.json({ ok: true, serverTime: nowIso });
