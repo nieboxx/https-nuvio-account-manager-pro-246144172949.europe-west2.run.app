@@ -19,3 +19,7 @@ services:
         sync: false
       - key: FIREBASE_PROJECT_ID
         sync: false
+      - key: TMDB_API_KEY
+        sync: false
+      - key: TORBOX_API_KEY
+        sync: false

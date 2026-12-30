@@ -16,6 +16,11 @@ import type {
   ProxiedAddon,
   ProxyAddonLink,
   SubscriptionHistoryItem,
+  TmdbBuiltInCatalog,
+  TmdbCustomList,
+  TorboxAccountStatus,
+  TorboxSearchCandidate,
+  TorboxTorrentItem,
   VodItem,
   VodLibrary,
   VodSummary,
@@ -358,6 +363,8 @@ export const api = {
       iptvM3uUrl?: string;
       iptvEpgUrl?: string;
       vodManifestUrl?: string;
+      tmdbManifestUrl?: string;
+      torboxManifestUrl?: string;
       xtream?: {
         serverUrl: string;
         username: string;
@@ -730,4 +737,188 @@ export const api = {
       movieCount: number;
       seriesCount: number;
     }>('/api/vod/preview'),
+
+  getTmdbStatus: () =>
+    request<{
+      configured: boolean;
+      reachable: boolean;
+      message: string;
+      sampleCount: number;
+      serverTime: string;
+    }>('/api/tmdb/status'),
+
+  browseTmdb: (params: {
+    type?: 'movie' | 'series';
+    kind?: 'trending' | 'top_rated' | 'now_playing' | 'popular';
+    search?: string;
+    genre?: string;
+  } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.type) qs.set('type', params.type);
+    if (params.kind) qs.set('kind', params.kind);
+    if (params.search) qs.set('search', params.search);
+    if (params.genre) qs.set('genre', params.genre);
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      configured: boolean;
+      items: Array<{
+        id: string;
+        tmdbId: number;
+        imdbId: string | null;
+        type: 'movie' | 'series';
+        name: string;
+        poster: string;
+        background: string;
+        description: string;
+        releaseInfo: string;
+        imdbRating: string;
+        genres: string[];
+      }>;
+      genres: Array<{ id: number; name: string }>;
+      serverTime: string;
+    }>(`/api/tmdb/browse${suffix}`);
+  },
+
+  getTmdbLists: () =>
+    request<{
+      builtInCatalogs: TmdbBuiltInCatalog[];
+      lists: TmdbCustomList[];
+      tmdbConfigured: boolean;
+      serverTime: string;
+    }>('/api/tmdb/lists'),
+
+  createTmdbList: (payload: {
+    listUrlOrId: string;
+    name?: string;
+    description?: string;
+    contentType?: 'movie' | 'series' | 'both';
+    isEnabled?: boolean;
+  }) =>
+    request<{
+      list: TmdbCustomList;
+      tmdbConfigured: boolean;
+      serverTime: string;
+    }>('/api/tmdb/lists', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateTmdbList: (
+    id: string,
+    payload: {
+      name?: string;
+      description?: string;
+      contentType?: 'movie' | 'series' | 'both';
+      isEnabled?: boolean;
+      listUrlOrId?: string;
+    },
+  ) =>
+    request<{ list: TmdbCustomList; serverTime: string }>(
+      `/api/tmdb/lists/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  syncTmdbList: (id: string) =>
+    request<{ list: TmdbCustomList; fetchedCount: number; serverTime: string }>(
+      `/api/tmdb/lists/${encodeURIComponent(id)}/sync`,
+      { method: 'POST' },
+    ),
+
+  deleteTmdbList: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/tmdb/lists/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  previewTmdbManifest: () =>
+    request<{
+      configured: boolean;
+      manifest: Record<string, unknown>;
+      builtInCatalogs?: TmdbBuiltInCatalog[];
+      customListCount?: number;
+      sampleItems: Array<{
+        id: string;
+        tmdbId: number;
+        imdbId: string | null;
+        type: 'movie' | 'series';
+        name: string;
+        poster: string;
+        background: string;
+        description: string;
+        releaseInfo: string;
+        imdbRating: string;
+        genres: string[];
+      }>;
+      effectiveBaseUrl: string;
+    }>('/api/tmdb/preview'),
+
+  getTorboxStatus: (refresh = false) =>
+    request<TorboxAccountStatus & { serverTime: string }>(
+      `/api/torbox/status${refresh ? '?refresh=true' : ''}`,
+    ),
+
+  getTorboxLibrary: (params: { search?: string; plOnly?: boolean; refresh?: boolean } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.plOnly) qs.set('plOnly', 'true');
+    if (params.refresh) qs.set('refresh', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      configured: boolean;
+      items: TorboxTorrentItem[];
+      total: number;
+      plCount?: number;
+      serverTime: string;
+    }>(`/api/torbox/library${suffix}`);
+  },
+
+  addTorboxMagnet: (payload: { magnet: string; name?: string; addOnlyIfCached?: boolean }) =>
+    request<{ torrentId: number | null; hash: string; detail: string; serverTime: string }>(
+      '/api/torbox/torrents',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteTorboxTorrent: (id: number) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/torbox/torrents/${encodeURIComponent(String(id))}`,
+      { method: 'DELETE' },
+    ),
+
+  searchTorbox: (params: {
+    q: string;
+    type?: 'movie' | 'series';
+    season?: number;
+    episode?: number;
+    plOnly?: boolean;
+  }) => {
+    const qs = new URLSearchParams();
+    qs.set('q', params.q);
+    if (params.type) qs.set('type', params.type);
+    if (params.season) qs.set('season', String(params.season));
+    if (params.episode) qs.set('episode', String(params.episode));
+    if (params.plOnly) qs.set('plOnly', 'true');
+    return request<{
+      configured: boolean;
+      resolvedTitle: string | null;
+      resolvedImdbId: string | null;
+      libraryMatches: TorboxSearchCandidate[];
+      externalMatches: TorboxSearchCandidate[];
+      externalSearchAvailable: boolean;
+      externalNote: string | null;
+      serverTime: string;
+    }>(`/api/torbox/search?${qs.toString()}`);
+  },
+
+  previewTorboxManifest: () =>
+    request<{
+      configured: boolean;
+      manifest: Record<string, unknown>;
+      effectiveBaseUrl: string;
+    }>('/api/torbox/preview'),
 };

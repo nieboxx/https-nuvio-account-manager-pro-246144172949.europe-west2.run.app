@@ -297,6 +297,120 @@ export interface VodSummary {
   seriesGroups: Array<{ name: string; count: number }>;
 }
 
+export interface TmdbItem {
+  id: string;
+  tmdbId: number;
+  imdbId: string | null;
+  type: 'movie' | 'series';
+  name: string;
+  poster: string;
+  background: string;
+  description: string;
+  releaseInfo: string;
+  imdbRating: string;
+  genres: string[];
+}
+
+export interface TmdbBuiltInCatalog {
+  id: string;
+  type: 'movie' | 'series';
+  kind: 'trending' | 'top_rated' | 'now_playing' | 'popular';
+  name: string;
+  description: string;
+  supportsGenre: boolean;
+  supportsSearch: boolean;
+}
+
+export interface TmdbCustomList {
+  id: string;
+  name: string;
+  description: string;
+  tmdbListId: string;
+  contentType: 'movie' | 'series' | 'both';
+  isEnabled: boolean;
+  sortOrder: number;
+  itemCount: number;
+  lastSyncedAt: string | null;
+  lastSyncError: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type TorboxPolishTag = 'lektor' | 'dubbing' | 'napisy' | 'pl' | 'none';
+
+export interface TorboxAccountStatus {
+  configured: boolean;
+  reachable: boolean;
+  message: string;
+  planCode: number | null;
+  planLabel: string;
+  isSubscribed: boolean;
+  premiumExpiresAt: string | null;
+  totalDownloadedBytes: number;
+  cooldownUntil: string | null;
+  accountHint: string | null;
+  activeTorrentsCount: number;
+  plReadyCount: number;
+  tmdbConfigured?: boolean;
+}
+
+export interface TorboxFileEntry {
+  id: number;
+  name: string;
+  shortName: string;
+  sizeBytes: number;
+  isVideo: boolean;
+  isSubtitle: boolean;
+  isPolishSubtitle: boolean;
+  polishTag: TorboxPolishTag;
+  season: number | null;
+  episode: number | null;
+}
+
+export interface TorboxTorrentItem {
+  id: number;
+  hash: string;
+  name: string;
+  sizeBytes: number;
+  downloadState: string;
+  downloadFinished: boolean;
+  cached: boolean;
+  progress: number;
+  createdAt: string;
+  polishTag: TorboxPolishTag;
+  polishTags: TorboxPolishTag[];
+  polishLabel: string;
+  qualityLabel: string;
+  resolutionRank: number;
+  videoFiles: TorboxFileEntry[];
+  subtitleFiles: TorboxFileEntry[];
+  hasPolishSubtitleFile: boolean;
+}
+
+export interface TorboxSearchCandidate {
+  source: 'library' | 'external';
+  id: string;
+  torrentId?: number;
+  fileId?: number;
+  hash: string;
+  title: string;
+  fileName: string;
+  sizeBytes: number;
+  cached: boolean;
+  ready: boolean;
+  seeders: number | null;
+  tracker: string;
+  polishTag: TorboxPolishTag;
+  polishTags: TorboxPolishTag[];
+  polishLabel: string;
+  qualityLabel: string;
+  resolutionRank: number;
+  hasPolishSubtitleFile: boolean;
+  season: number | null;
+  episode: number | null;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
@@ -304,7 +418,9 @@ export type ActiveTab =
   | 'notifications'
   | 'iptv'
   | 'vod'
-  | 'api'
+  | 'tmdb'
+  | 'torbox'
   | 'addon'
+  | 'api'
   | 'integration'
   | 'settings';

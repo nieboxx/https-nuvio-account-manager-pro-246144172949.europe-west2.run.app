@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Clapperboard,
+  HardDrive,
+  Sparkles,
   History,
   KeyRound,
   LayoutDashboard,
@@ -40,6 +42,8 @@ import { ApiView } from './components/views/ApiView';
 import { AddonView } from './components/views/AddonView';
 import { IptvView } from './components/views/IptvView';
 import { VodView } from './components/views/VodView';
+import { TmdbView } from './components/views/TmdbView';
+import { TorboxView } from './components/views/TorboxView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
 
@@ -50,6 +54,8 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
   { id: 'iptv', label: 'Telewizja IPTV', icon: Tv },
   { id: 'vod', label: 'Filmy i Seriale VOD', icon: Clapperboard },
+  { id: 'tmdb', label: 'Katalog TMDB (PL)', icon: Sparkles },
+  { id: 'torbox', label: 'TorBox (PL)', icon: HardDrive },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -620,6 +626,20 @@ export default function App() {
 
           {activeTab === 'vod' && (
             <VodView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'tmdb' && (
+            <TmdbView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'torbox' && (
+            <TorboxView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
               onToast={showToast}
             />

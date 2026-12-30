@@ -36,6 +36,8 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
     iptvManifestUrl?: string;
     iptvM3uUrl?: string;
     vodManifestUrl?: string;
+    tmdbManifestUrl?: string;
+    torboxManifestUrl?: string;
     proxyLinks: ProxyAddonLink[];
     isPrivatePreviewHost: boolean;
   } | null>(null);
@@ -132,6 +134,8 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         iptvManifestUrl: res.iptvManifestUrl,
         iptvM3uUrl: res.iptvM3uUrl,
         vodManifestUrl: res.vodManifestUrl,
+        tmdbManifestUrl: res.tmdbManifestUrl,
+        torboxManifestUrl: res.torboxManifestUrl,
         proxyLinks: res.proxyLinks || [],
         isPrivatePreviewHost: res.isPrivatePreviewHost,
       });
@@ -767,6 +771,42 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                         >
                           {copiedUrl === generatedModal.vodManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           {copiedUrl === generatedModal.vodManifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {generatedModal.tmdbManifestUrl && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-[#60A5FA] font-medium">Katalog TMDB PL (manifest.json)</div>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                          {generatedModal.tmdbManifestUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(generatedModal.tmdbManifestUrl!)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          {copiedUrl === generatedModal.tmdbManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl === generatedModal.tmdbManifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {generatedModal.torboxManifestUrl && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-[#60A5FA] font-medium">TorBox PL — Chmura + wyszukiwanie (manifest.json)</div>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                          {generatedModal.torboxManifestUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(generatedModal.torboxManifestUrl!)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          {copiedUrl === generatedModal.torboxManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl === generatedModal.torboxManifestUrl ? 'Skopiowano' : 'Kopiuj'}
                         </button>
                       </div>
                     </div>

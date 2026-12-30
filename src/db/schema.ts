@@ -286,6 +286,26 @@ export const vodEpisodes = pgTable(
   ],
 );
 
+export const tmdbCustomLists = pgTable(
+  'tmdb_custom_lists',
+  {
+    id: text('id').primaryKey(),
+    name: text('name').notNull(),
+    description: text('description').notNull().default(''),
+    tmdbListId: text('tmdb_list_id').notNull(),
+    contentType: text('content_type').notNull().default('movie'), // 'movie' | 'series' | 'both'
+    isEnabled: boolean('is_enabled').notNull().default(true),
+    sortOrder: integer('sort_order').notNull().default(0),
+    itemCount: integer('item_count').notNull().default(0),
+    lastSyncedAt: text('last_synced_at'),
+    lastSyncError: text('last_sync_error'),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('idx_tmdb_custom_lists_enabled').on(table.isEnabled, table.sortOrder)],
+);
+
 export type UserRecord = typeof users.$inferSelect;
 export type AccountRecord = typeof accounts.$inferSelect;
 export type SubscriptionHistoryRecord = typeof subscriptionHistory.$inferSelect;
@@ -301,3 +321,4 @@ export type IptvChannelRecord = typeof iptvChannels.$inferSelect;
 export type VodLibraryRecord = typeof vodLibraries.$inferSelect;
 export type VodItemRecord = typeof vodItems.$inferSelect;
 export type VodEpisodeRecord = typeof vodEpisodes.$inferSelect;
+export type TmdbCustomListRecord = typeof tmdbCustomLists.$inferSelect;

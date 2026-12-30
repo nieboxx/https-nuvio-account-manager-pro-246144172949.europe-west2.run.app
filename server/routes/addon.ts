@@ -9,6 +9,7 @@ import {
   iptvChannels,
   iptvPlaylists,
   proxiedAddons,
+  tmdbCustomLists,
   vodEpisodes,
   vodItems,
   vodLibraries,
@@ -18,6 +19,7 @@ import type {
   AddonTokenRecord,
   IptvChannelRecord,
   ProxiedAddonRecord,
+  TmdbCustomListRecord,
   VodItemRecord,
 } from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
@@ -31,6 +33,25 @@ import {
   getRawXmltv,
   type ChannelEpgSchedule,
 } from '../services/epgService.ts';
+import {
+  BUILT_IN_TMDB_CATALOGS,
+  fetchTmdbCatalog,
+  fetchTmdbCustomList,
+  fetchTmdbMeta,
+  getTmdbGenres,
+  isTmdbConfigured,
+  type TmdbCatalogKind,
+} from '../services/tmdbService.ts';
+import {
+  formatBytesPl,
+  getTorboxLibrary,
+  getTorboxStreamRedirectUrl,
+  isTorboxConfigured,
+  isValidInfoHash,
+  resolveAndPlayByHash,
+  searchTorboxCombined,
+  type TorboxTorrentItem,
+} from '../services/torboxService.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -1955,5 +1976,754 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     }
   });
 
+  // =========================================================
+  // Subscription-gated TMDB (pl-PL) Catalog & Meta Addon
+  // =========================================================
+  router.get('/:token/tmdb/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const [savedPublicUrl, customLists] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        db
+          .select()
+          .from(tmdbCustomLists)
+          .where(eq(tmdbCustomLists.isEnabled, true))
+          .orderBy(asc(tmdbCustomLists.sortOrder), asc(tmdbCustomLists.createdAt)),
+      ]);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      let movieGenres: string[] = [];
+      let seriesGenres: string[] = [];
+      if (isTmdbConfigured()) {
+        const [mg, sg] = await Promise.all([
+          getTmdbGenres('movie').catch(() => []),
+          getTmdbGenres('series').catch(() => []),
+        ]);
+        movieGenres = mg.map((g) => g.name);
+        seriesGenres = sg.map((g) => g.name);
+      }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(
+        buildTmdbManifest(
+          req.addonAccount!,
+          baseUrl,
+          req.addonToken!.tokenPrefix,
+          movieGenres,
+          seriesGenres,
+          customLists,
+        ),
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleTmdbCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const type = String(req.params.type || '');
+      if (type !== 'movie' && type !== 'series') {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ metas: [buildBlockedProxyMeta(account, 'Nuvio TMDB (PL)', baseUrl, type)] });
+        return;
+      }
+
+      if (!isTmdbConfigured()) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const catalogId = String(req.params.id || '');
+      const extra = parseStremioExtra(String(req.params.extra || ''));
+
+      // Custom user-defined TMDB list
+      if (catalogId.startsWith('ntmdb-list-')) {
+        const listDbId = catalogId.slice('ntmdb-list-'.length);
+        const rows = await db
+          .select()
+          .from(tmdbCustomLists)
+          .where(and(eq(tmdbCustomLists.id, listDbId), eq(tmdbCustomLists.isEnabled, true)))
+          .limit(1);
+        const listRow = rows[0];
+        if (!listRow) {
+          res.json({ metas: [] });
+          return;
+        }
+        const filterType = listRow.contentType === 'both' ? type : (listRow.contentType as 'movie' | 'series');
+        if (filterType !== type) {
+          res.json({ metas: [] });
+          return;
+        }
+        const fetched = await fetchTmdbCustomList(listRow.tmdbListId, type);
+        let filtered = fetched.items;
+        if (extra.search) {
+          const needle = extra.search.toLowerCase();
+          filtered = filtered.filter((item) => item.name.toLowerCase().includes(needle));
+        }
+        const pageItems = filtered.slice(extra.skip, extra.skip + 20);
+        res.json({
+          metas: pageItems.map((item) => ({
+            id: item.id,
+            type: item.type,
+            name: item.name,
+            poster: item.poster || `${baseUrl}/addon/poster-active.png`,
+            background: item.background || `${baseUrl}/addon/banner.png`,
+            description: item.description,
+            releaseInfo: item.releaseInfo || undefined,
+            imdbRating: item.imdbRating || undefined,
+            genres: item.genres.length > 0 ? item.genres : undefined,
+          })),
+        });
+        return;
+      }
+
+      const builtIn = BUILT_IN_TMDB_CATALOGS.find((c) => c.id === catalogId && c.type === type);
+      if (!builtIn) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const items = await fetchTmdbCatalog({
+        type,
+        kind: builtIn.kind as TmdbCatalogKind,
+        skip: extra.skip,
+        genreName: extra.genre,
+        search: extra.search,
+      });
+
+      res.json({
+        metas: items.map((item) => ({
+          id: item.id,
+          type: item.type,
+          name: item.name,
+          poster: item.poster || `${baseUrl}/addon/poster-active.png`,
+          background: item.background || `${baseUrl}/addon/banner.png`,
+          description: item.description,
+          releaseInfo: item.releaseInfo || undefined,
+          imdbRating: item.imdbRating || undefined,
+          genres: item.genres.length > 0 ? item.genres : undefined,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/tmdb/catalog/:type/:id.json', resolveAddonToken, handleTmdbCatalog);
+  router.get('/:token/tmdb/catalog/:type/:id/:extra.json', resolveAddonToken, handleTmdbCatalog);
+
+  router.get('/:token/tmdb/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const type = String(req.params.type || '');
+      const rawId = String(req.params.id || '');
+      if (type !== 'movie' && type !== 'series') {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ meta: buildBlockedProxyMeta(account, 'Nuvio TMDB (PL)', baseUrl, type) });
+        return;
+      }
+
+      if (!isTmdbConfigured()) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const detail = await fetchTmdbMeta(rawId, type);
+      if (!detail) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      res.json({
+        meta: {
+          id: detail.id,
+          type: detail.type,
+          name: detail.name,
+          poster: detail.poster || `${baseUrl}/addon/poster-active.png`,
+          background: detail.background || `${baseUrl}/addon/banner.png`,
+          description: detail.description,
+          releaseInfo: detail.releaseInfo || undefined,
+          imdbRating: detail.imdbRating || undefined,
+          genres: detail.genres.length > 0 ? detail.genres : undefined,
+          ...(detail.runtime ? { runtime: detail.runtime } : {}),
+          ...(detail.director ? { director: detail.director } : {}),
+          ...(detail.cast ? { cast: detail.cast } : {}),
+          ...(detail.trailers ? { trailers: detail.trailers } : {}),
+          ...(detail.videos ? { videos: detail.videos } : {}),
+          behaviorHints: detail.type === 'movie' ? { defaultVideoId: detail.id } : undefined,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================
+  // Subscription-gated TorBox (PL) Library + External Search Addon
+  // =========================================================
+  function mapTorboxItemToMeta(item: TorboxTorrentItem, baseUrl: string, includeVideos = false) {
+    const primaryFile = item.videoFiles[0];
+    const sizeText = formatBytesPl(primaryFile?.sizeBytes || item.sizeBytes);
+    const metaId = `ntb:${item.id}`;
+    const meta: Record<string, unknown> = {
+      id: metaId,
+      type: 'other',
+      name: item.name,
+      poster: `${baseUrl}/addon/poster-active.png`,
+      background: `${baseUrl}/addon/banner.png`,
+      description: [
+        `Źródło: Chmura TorBox · ${item.polishLabel} · ${item.qualityLabel} · ${sizeText}`,
+        item.downloadFinished ? 'Status: Gotowy do odtwarzania' : `Status: Pobieranie (${Math.round(item.progress * 100)}%)`,
+        item.hasPolishSubtitleFile ? 'Zawiera polskie napisy w paczce.' : '',
+        item.videoFiles.length > 1 ? `Liczba plików wideo: ${item.videoFiles.length}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      genres: [item.polishLabel, item.qualityLabel, 'TorBox'].filter(Boolean),
+    };
+
+    if (includeVideos) {
+      meta.videos = item.videoFiles.map((vf, idx) => ({
+        id: `ntb:${item.id}:${vf.id}`,
+        title: vf.shortName,
+        season: vf.season ?? 1,
+        episode: vf.episode ?? idx + 1,
+        overview: `${formatBytesPl(vf.sizeBytes)}${vf.isPolishSubtitle ? ' · Polskie napisy' : ''}`,
+      }));
+    }
+
+    return meta;
+  }
+
+  router.get('/:token/torbox/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildTorboxManifest(req.addonAccount!, baseUrl, req.addonToken!.tokenPrefix));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleTorboxCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ metas: [buildBlockedProxyMeta(account, 'Nuvio TorBox (PL)', baseUrl, 'other')] });
+        return;
+      }
+
+      if (!isTorboxConfigured()) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const catalogId = String(req.params.id || '');
+      const extra = parseStremioExtra(String(req.params.extra || ''));
+      const library = await getTorboxLibrary();
+
+      let filtered = library.filter((item) => item.videoFiles.length > 0);
+      if (catalogId === 'ntb-pl') {
+        filtered = filtered.filter((item) => item.polishTag !== 'none');
+      } else if (catalogId !== 'ntb-library') {
+        res.json({ metas: [] });
+        return;
+      }
+
+      if (extra.search) {
+        const needle = extra.search.toLowerCase();
+        filtered = filtered.filter(
+          (item) =>
+            item.name.toLowerCase().includes(needle) ||
+            item.videoFiles.some((vf) => vf.shortName.toLowerCase().includes(needle)),
+        );
+      }
+
+      const pageItems = filtered.slice(extra.skip, extra.skip + 20);
+      res.json({
+        metas: pageItems.map((item) => mapTorboxItemToMeta(item, baseUrl, false)),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/torbox/catalog/:type/:id.json', resolveAddonToken, handleTorboxCatalog);
+  router.get('/:token/torbox/catalog/:type/:id/:extra.json', resolveAddonToken, handleTorboxCatalog);
+
+  router.get('/:token/torbox/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ meta: buildBlockedProxyMeta(account, 'Nuvio TorBox (PL)', baseUrl, 'other') });
+        return;
+      }
+
+      const rawId = String(req.params.id || '');
+      if (!isTorboxConfigured() || !rawId.startsWith('ntb:')) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const torrentId = Number(rawId.split(':')[1] || 0);
+      if (!Number.isInteger(torrentId) || torrentId <= 0) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      const library = await getTorboxLibrary();
+      const item = library.find((entry) => entry.id === torrentId);
+      if (!item) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+
+      res.json({ meta: mapTorboxItemToMeta(item, baseUrl, true) });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:token/torbox/stream/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const token = req.params.token;
+      res.setHeader('Cache-Control', 'no-store');
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({
+          streams: [
+            {
+              name: 'Nuvio TorBox',
+              title: 'Abonament wygasł lub konto zostało zablokowane.',
+              externalUrl: baseUrl,
+            },
+          ],
+        });
+        return;
+      }
+
+      if (!isTorboxConfigured()) {
+        res.json({ streams: [] });
+        return;
+      }
+
+      const type = String(req.params.type || 'movie');
+      const rawId = decodeURIComponent(String(req.params.id || ''));
+
+      // Direct playback from user's TorBox cloud catalog
+      if (rawId.startsWith('ntb:')) {
+        const parts = rawId.split(':');
+        const torrentId = Number(parts[1] || 0);
+        const explicitFileId = parts.length >= 3 ? Number(parts[2]) : null;
+        if (!Number.isInteger(torrentId) || torrentId <= 0) {
+          res.json({ streams: [] });
+          return;
+        }
+        const library = await getTorboxLibrary();
+        const item = library.find((entry) => entry.id === torrentId);
+        if (!item) {
+          res.json({ streams: [] });
+          return;
+        }
+        const filesToShow =
+          explicitFileId !== null && Number.isInteger(explicitFileId)
+            ? item.videoFiles.filter((vf) => vf.id === explicitFileId)
+            : item.videoFiles;
+
+        const plSubs = item.subtitleFiles
+          .filter((sf) => sf.isPolishSubtitle)
+          .map((sf) => ({
+            id: `ntb-sub-${item.id}-${sf.id}`,
+            lang: 'pol',
+            url: `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/sub/${item.id}/${sf.id}`,
+          }));
+
+        res.json({
+          streams: filesToShow.map((vf) => ({
+            name: `TorBox Chmura\n${item.qualityLabel} · ${item.polishLabel}`,
+            title: `${vf.shortName}\n${formatBytesPl(vf.sizeBytes)}${item.hasPolishSubtitleFile ? ' · Napisy PL w paczce' : ''}`,
+            url: `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play/${item.id}/${vf.id}`,
+            ...(plSubs.length > 0 ? { subtitles: plSubs } : {}),
+            behaviorHints: {
+              notWebReady: false,
+              filename: vf.shortName,
+            },
+          })),
+        });
+        return;
+      }
+
+      // External IMDb / TMDB lookup — searches BOTH TorBox cloud library AND external TorBox Search API
+      let imdbId = '';
+      let searchTitle = '';
+      let season: number | null = null;
+      let episode: number | null = null;
+
+      if (rawId.startsWith('tt')) {
+        const parts = rawId.split(':');
+        imdbId = parts[0] || '';
+        if (parts.length >= 3) {
+          season = Number(parts[1]) || null;
+          episode = Number(parts[2]) || null;
+        }
+        if (isTmdbConfigured() && (type === 'movie' || type === 'series')) {
+          const meta = await fetchTmdbMeta(imdbId, type).catch(() => null);
+          if (meta?.name) searchTitle = meta.name;
+        }
+      } else if (rawId.startsWith('tmdb:')) {
+        const parts = rawId.split(':');
+        const tmdbNum = parts[1] || '';
+        if (parts.length >= 4) {
+          season = Number(parts[2]) || null;
+          episode = Number(parts[3]) || null;
+        }
+        if (isTmdbConfigured() && (type === 'movie' || type === 'series')) {
+          const meta = await fetchTmdbMeta(`tmdb:${tmdbNum}`, type).catch(() => null);
+          if (meta) {
+            imdbId = meta.imdbId || '';
+            searchTitle = meta.name || '';
+          }
+        }
+      }
+
+      const combined = await searchTorboxCombined({
+        query: searchTitle,
+        imdbId,
+        season,
+        episode,
+      });
+
+      const streams: Array<Record<string, unknown>> = [];
+
+      for (const lib of combined.libraryMatches) {
+        if (!lib.torrentId || lib.fileId === undefined) continue;
+        streams.push({
+          name: `TorBox Chmura\n${lib.qualityLabel} · ${lib.polishLabel}`,
+          title: `[MOJA BIBLIOTEKA] ${lib.fileName}\n${formatBytesPl(lib.sizeBytes)}${lib.hasPolishSubtitleFile ? ' · Napisy PL' : ''}`,
+          url: `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play/${lib.torrentId}/${lib.fileId}`,
+          behaviorHints: {
+            bingeGroup: `torbox-lib-${lib.torrentId}`,
+            filename: lib.fileName,
+          },
+        });
+      }
+
+      for (const ext of combined.externalMatches.slice(0, 25)) {
+        const qs = new URLSearchParams();
+        if (season) qs.set('season', String(season));
+        if (episode) qs.set('episode', String(episode));
+        const qsSuffix = qs.toString() ? `?${qs.toString()}` : '';
+        const cacheTag = ext.cached ? 'CACHE' : 'SEED';
+        const seedText = ext.seeders !== null ? ` · Seed: ${ext.seeders}` : '';
+        streams.push({
+          name: `TorBox ${cacheTag}\n${ext.qualityLabel} · ${ext.polishLabel}`,
+          title: `[ZEWNĘTRZNE] ${ext.title}\n${formatBytesPl(ext.sizeBytes)}${seedText}${ext.tracker ? ` · ${ext.tracker}` : ''}`,
+          url: `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play-hash/${encodeURIComponent(ext.hash)}${qsSuffix}`,
+          behaviorHints: {
+            bingeGroup: `torbox-ext-${ext.hash.slice(0, 12)}`,
+          },
+        });
+      }
+
+      res.json({ streams });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/:token/torbox/play/:torrentId/:fileId', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).json({ error: 'Abonament wygasł lub konto zostało zablokowane.' });
+        return;
+      }
+      const torrentId = Number(req.params.torrentId);
+      const fileId = Number(req.params.fileId);
+      const cdnUrl = await getTorboxStreamRedirectUrl(torrentId, fileId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, cdnUrl);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Nie udało się uruchomić strumienia TorBox.',
+      });
+    }
+  });
+
+  router.get('/:token/torbox/sub/:torrentId/:fileId', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).end();
+        return;
+      }
+      const torrentId = Number(req.params.torrentId);
+      const fileId = Number(req.params.fileId);
+      const subUrl = await getTorboxStreamRedirectUrl(torrentId, fileId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, subUrl);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  router.get('/:token/torbox/play-hash/:hash', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).json({ error: 'Abonament wygasł lub konto zostało zablokowane.' });
+        return;
+      }
+      const hash = String(req.params.hash || '').trim();
+      if (!isValidInfoHash(hash)) {
+        res.status(400).json({ error: 'Nieprawidłowy hash torrenta.' });
+        return;
+      }
+      const season = req.query.season ? Number(req.query.season) || null : null;
+      const episode = req.query.episode ? Number(req.query.episode) || null : null;
+      const cdnUrl = await resolveAndPlayByHash(hash, season, episode);
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, cdnUrl);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Nie udało się pobrać źródła z cache TorBox.',
+      });
+    }
+  });
+
   return router;
+}
+
+export function buildTmdbManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+  movieGenres: string[] = [],
+  seriesGenres: string[] = [],
+  customLists: Array<Pick<TmdbCustomListRecord, 'id' | 'name' | 'description' | 'contentType'>> = [],
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'tmdb';
+
+  if (account) {
+    const isSuspended = account.status === 'suspended';
+    const isActive = account.status === 'active' && Date.parse(account.endDate) > Date.now();
+    if (!isActive) {
+      return {
+        id: `pro.nuvio.tmdb.${safeIdSuffix}.blocked`,
+        version: '1.0.0',
+        name: isSuspended ? '[ZABLOKOWANE] Nuvio TMDB' : '[WYGASŁO] Nuvio TMDB',
+        description: isSuspended
+          ? 'Dostęp do katalogu TMDB został zablokowany przez administratora.'
+          : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}).`,
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: ['catalog', 'meta'],
+        types: ['movie', 'series'],
+        idPrefixes: ['tmdb:', 'tt'],
+        catalogs: [
+          {
+            type: 'movie',
+            id: 'ntmdb-trending-movie',
+            name: isSuspended ? 'TMDB zablokowane' : 'TMDB wygasłe',
+          },
+        ],
+      };
+    }
+  }
+
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  const fullRemaining = account ? formatRemainingPl(account.endDate, account.status) : 'Aktywny podgląd';
+  const movieExtra = [
+    { name: 'search', isRequired: false },
+    { name: 'skip', isRequired: false },
+    ...(movieGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: movieGenres.slice(0, 30) }] : []),
+  ];
+  const seriesExtra = [
+    { name: 'search', isRequired: false },
+    { name: 'skip', isRequired: false },
+    ...(seriesGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: seriesGenres.slice(0, 30) }] : []),
+  ];
+
+  const builtInCatalogs = BUILT_IN_TMDB_CATALOGS.map((cat) => ({
+    type: cat.type,
+    id: cat.id,
+    name: cat.name,
+    description: cat.description,
+    extra: cat.supportsGenre
+      ? cat.type === 'series'
+        ? seriesExtra
+        : movieExtra
+      : [{ name: 'skip', isRequired: false }],
+  }));
+
+  const customCatalogs: Array<Record<string, unknown>> = [];
+  for (const list of customLists) {
+    const desc =
+      list.description.trim() ||
+      `Własna lista TMDB „${list.name}” — tytuły, plakaty, opisy i oceny po polsku.`;
+    const extra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+    ];
+    if (list.contentType === 'movie' || list.contentType === 'both') {
+      customCatalogs.push({
+        type: 'movie',
+        id: `ntmdb-list-${list.id}`,
+        name: list.contentType === 'both' ? `${list.name} (Filmy)` : list.name,
+        description: desc,
+        extra,
+      });
+    }
+    if (list.contentType === 'series' || list.contentType === 'both') {
+      customCatalogs.push({
+        type: 'series',
+        id: `ntmdb-list-${list.id}`,
+        name: list.contentType === 'both' ? `${list.name} (Seriale)` : list.name,
+        description: desc,
+        extra,
+      });
+    }
+  }
+
+  const catalogLines = [
+    ...BUILT_IN_TMDB_CATALOGS.map((c) => `• ${c.name}: ${c.description}`),
+    ...(customLists.length > 0
+      ? customLists.map((l) => `• ${l.name}: ${l.description || 'Własna lista TMDB po polsku.'}`)
+      : []),
+  ];
+
+  return {
+    id: `pro.nuvio.tmdb.${safeIdSuffix}`,
+    version: '1.1.0',
+    name: `Nuvio TMDB PL • ${shortRemaining}`,
+    description: [
+      account
+        ? `Polskie katalogi filmów i seriali z TMDB (pl-PL). Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`
+        : 'Polskie katalogi filmów i seriali z TMDB (pl-PL) dla aplikacji Nuvio TV.',
+      '',
+      'Dostępne katalogi:',
+      ...catalogLines,
+    ].join('\n'),
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog', 'meta'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tmdb:', 'tt'],
+    catalogs: [...builtInCatalogs, ...customCatalogs],
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
+}
+
+export function buildTorboxManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'torbox';
+
+  if (account) {
+    const isSuspended = account.status === 'suspended';
+    const isActive = account.status === 'active' && Date.parse(account.endDate) > Date.now();
+    if (!isActive) {
+      return {
+        id: `pro.nuvio.torbox.${safeIdSuffix}.blocked`,
+        version: '1.0.0',
+        name: isSuspended ? '[ZABLOKOWANE] Nuvio TorBox' : '[WYGASŁO] Nuvio TorBox',
+        description: isSuspended
+          ? 'Dostęp do dodatku TorBox został zablokowany przez administratora.'
+          : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}).`,
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: ['catalog', 'meta', 'stream'],
+        types: ['movie', 'series', 'other'],
+        idPrefixes: ['ntb:', 'tt', 'tmdb:'],
+        catalogs: [
+          {
+            type: 'other',
+            id: 'ntb-library',
+            name: isSuspended ? 'TorBox zablokowany' : 'TorBox wygasły',
+          },
+        ],
+      };
+    }
+  }
+
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  const fullRemaining = account ? formatRemainingPl(account.endDate, account.status) : 'Aktywny podgląd';
+
+  return {
+    id: `pro.nuvio.torbox.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio TorBox PL • ${shortRemaining}`,
+    description: [
+      account
+        ? `Chmura TorBox oraz wyszukiwarka źródeł filmów i seriali z priorytetem na Lektor PL, Dubbing PL i Napisy PL. Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`
+        : 'Chmura TorBox oraz wyszukiwarka źródeł filmów i seriali z priorytetem na Lektor PL, Dubbing PL i Napisy PL dla aplikacji Nuvio TV.',
+      '',
+      'Dostępne katalogi:',
+      '• Chmura TorBox — Moje pliki: Wszystkie filmy i seriale zapisane na Twoim koncie TorBox.',
+      '• Chmura TorBox — Lektor i napisy PL: Pozycje z Twojej chmury z wykrytym polskim lektorem, dubbingiem lub napisami.',
+      '• Strumienie (IMDb/TMDB): Automatyczne wyszukiwanie źródeł w Twojej bibliotece oraz poza nią (TorBox Search API) z sortowaniem Lektor PL > Dubbing PL > Napisy PL.',
+    ].join('\n'),
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog', 'meta', 'stream'],
+    types: ['movie', 'series', 'other'],
+    idPrefixes: ['ntb:', 'tt', 'tmdb:'],
+    catalogs: [
+      {
+        type: 'other',
+        id: 'ntb-library',
+        name: 'Chmura TorBox — Moje pliki',
+        description: 'Wszystkie filmy i seriale zapisane na koncie TorBox z wyszukiwarką i bezpośrednim odtwarzaniem.',
+        extra: [
+          { name: 'search', isRequired: false },
+          { name: 'skip', isRequired: false },
+        ],
+      },
+      {
+        type: 'other',
+        id: 'ntb-pl',
+        name: 'Chmura TorBox — Lektor i napisy PL',
+        description: 'Wyłącznie pozycje z konta TorBox z wykrytym polskim lektorem, dubbingiem lub napisami PL.',
+        extra: [
+          { name: 'search', isRequired: false },
+          { name: 'skip', isRequired: false },
+        ],
+      },
+    ],
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
 }

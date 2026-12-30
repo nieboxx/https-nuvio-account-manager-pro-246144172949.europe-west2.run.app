@@ -18,6 +18,7 @@ import {
   notifications,
   proxiedAddons,
   subscriptionHistory,
+  tmdbCustomLists,
   vodEpisodes,
   vodItems,
   vodLibraries,
@@ -42,6 +43,8 @@ import {
   buildAddonBaseUrl,
   buildIptvManifest,
   buildStatusCardMeta,
+  buildTmdbManifest,
+  buildTorboxManifest,
   buildVodManifest,
   createAddonRouter,
   fetchUpstreamJson,
@@ -57,6 +60,25 @@ import {
   getCachedEpgStatus,
   getEpgScheduleMap,
 } from './server/services/epgService.ts';
+import {
+  BUILT_IN_TMDB_CATALOGS,
+  fetchTmdbCatalog,
+  fetchTmdbCustomList,
+  fetchTmdbMeta,
+  getTmdbGenres,
+  isTmdbConfigured,
+  parseTmdbListId,
+  testTmdbConnection,
+  type TmdbCatalogKind,
+} from './server/services/tmdbService.ts';
+import {
+  addTorboxMagnet,
+  deleteTorboxTorrent,
+  getTorboxAccountStatus,
+  getTorboxLibrary,
+  isTorboxConfigured,
+  searchTorboxCombined,
+} from './server/services/torboxService.ts';
 import {
   generateAddonToken,
   generateApiKey,
@@ -1863,6 +1885,8 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       iptvM3uUrl: `${baseUrl}/addon/${rawToken}/iptv/playlist.m3u`,
       iptvEpgUrl: `${baseUrl}/addon/${rawToken}/iptv/epg.xml`,
       vodManifestUrl: `${baseUrl}/addon/${rawToken}/vod/manifest.json`,
+      tmdbManifestUrl: `${baseUrl}/addon/${rawToken}/tmdb/manifest.json`,
+      torboxManifestUrl: `${baseUrl}/addon/${rawToken}/torbox/manifest.json`,
       xtream: {
         serverUrl: baseUrl,
         username: 'nuvio',
@@ -3480,6 +3504,555 @@ app.get('/api/vod/preview', requireAdmin, async (req: AuthRequest, res, next) =>
       effectiveBaseUrl: baseUrl,
       movieCount: vodData.summary.enabledMovies,
       seriesCount: vodData.summary.enabledSeries,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin TMDB (pl-PL) Catalog Addon API
+// =========================================================
+app.get('/api/tmdb/status', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const status = await testTmdbConnection();
+    res.json({ ...status, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/tmdb/browse', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTmdbConfigured()) {
+      res.json({
+        configured: false,
+        items: [],
+        genres: [],
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const type = req.query.type === 'series' ? 'series' : 'movie';
+    const rawKind = String(req.query.kind || 'trending');
+    const kind: TmdbCatalogKind =
+      rawKind === 'top_rated' || rawKind === 'now_playing' || rawKind === 'popular'
+        ? rawKind
+        : 'trending';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().slice(0, 100) : '';
+    const genre = typeof req.query.genre === 'string' ? req.query.genre.trim().slice(0, 60) : '';
+
+    const [items, genres] = await Promise.all([
+      fetchTmdbCatalog({ type, kind, search, genreName: genre }),
+      getTmdbGenres(type),
+    ]);
+
+    res.json({
+      configured: true,
+      items,
+      genres,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+function sanitizeTmdbCustomList(row: typeof tmdbCustomLists.$inferSelect) {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    tmdbListId: row.tmdbListId,
+    contentType: (row.contentType === 'movie' || row.contentType === 'series' ? row.contentType : 'both') as
+      | 'movie'
+      | 'series'
+      | 'both',
+    isEnabled: row.isEnabled,
+    sortOrder: row.sortOrder,
+    itemCount: row.itemCount,
+    lastSyncedAt: row.lastSyncedAt,
+    lastSyncError: row.lastSyncError,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+app.get('/api/tmdb/lists', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const rows = await db
+      .select()
+      .from(tmdbCustomLists)
+      .orderBy(asc(tmdbCustomLists.sortOrder), desc(tmdbCustomLists.createdAt));
+
+    res.json({
+      builtInCatalogs: BUILT_IN_TMDB_CATALOGS,
+      lists: rows.map(sanitizeTmdbCustomList),
+      tmdbConfigured: isTmdbConfigured(),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/tmdb/lists', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const rawListRef = typeof req.body?.listUrlOrId === 'string' ? req.body.listUrlOrId.trim() : '';
+    const tmdbListId = parseTmdbListId(rawListRef);
+    if (!tmdbListId) {
+      res.status(400).json({
+        error: 'Podaj poprawny numer ID listy TMDB lub link z serwisu themoviedb.org/list/...',
+      });
+      return;
+    }
+
+    const rawName = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 120) : '';
+    const rawDescription =
+      typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 500) : '';
+    const rawContentType = req.body?.contentType;
+    const contentType: 'movie' | 'series' | 'both' =
+      rawContentType === 'movie' || rawContentType === 'series' ? rawContentType : 'both';
+    const isEnabled = req.body?.isEnabled !== false;
+
+    let finalName = rawName || `Lista TMDB #${tmdbListId}`;
+    let finalDescription = rawDescription;
+    let itemCount = 0;
+    let lastSyncedAt: string | null = null;
+    let lastSyncError: string | null = null;
+
+    if (isTmdbConfigured()) {
+      try {
+        const fetched = await fetchTmdbCustomList(tmdbListId, undefined, true);
+        if (!rawName && fetched.name) {
+          finalName = fetched.name.slice(0, 120);
+        }
+        if (!rawDescription && fetched.description) {
+          finalDescription = fetched.description.slice(0, 500);
+        }
+        itemCount = fetched.itemCount;
+        lastSyncedAt = new Date().toISOString();
+      } catch (err) {
+        lastSyncError =
+          err instanceof Error
+            ? err.message.slice(0, 240)
+            : 'Nie udało się odczytać listy z TMDB.';
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const id = crypto.randomUUID();
+    const [existingMax] = await db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(tmdbCustomLists);
+    const sortOrder = Number(existingMax?.count ?? 0);
+
+    const [created] = await db
+      .insert(tmdbCustomLists)
+      .values({
+        id,
+        name: finalName,
+        description: finalDescription,
+        tmdbListId,
+        contentType,
+        isEnabled,
+        sortOrder,
+        itemCount,
+        lastSyncedAt,
+        lastSyncError,
+        createdBy: getActor(req),
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .returning();
+
+    if (!created) {
+      res.status(500).json({ error: 'Nie udało się zapisać listy TMDB.' });
+      return;
+    }
+
+    await createAuditLog(db, {
+      eventType: 'TMDB_LIST_CREATED',
+      actor: getActor(req),
+      summary: `Dodano własną listę TMDB: ${finalName} (ID ${tmdbListId})`,
+      details: { listId: created.id, tmdbListId, contentType },
+    });
+
+    res.status(201).json({
+      list: sanitizeTmdbCustomList(created),
+      tmdbConfigured: isTmdbConfigured(),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/tmdb/lists/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const [existing] = await db
+      .select()
+      .from(tmdbCustomLists)
+      .where(eq(tmdbCustomLists.id, id))
+      .limit(1);
+
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono listy TMDB.' });
+      return;
+    }
+
+    const updates: Partial<typeof tmdbCustomLists.$inferInsert> = {
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (typeof req.body?.name === 'string') {
+      const trimmed = req.body.name.trim().slice(0, 120);
+      if (!trimmed) {
+        res.status(400).json({ error: 'Nazwa listy nie może być pusta.' });
+        return;
+      }
+      updates.name = trimmed;
+    }
+    if (typeof req.body?.description === 'string') {
+      updates.description = req.body.description.trim().slice(0, 500);
+    }
+    if (req.body?.contentType === 'movie' || req.body?.contentType === 'series' || req.body?.contentType === 'both') {
+      updates.contentType = req.body.contentType;
+    }
+    if (typeof req.body?.isEnabled === 'boolean') {
+      updates.isEnabled = req.body.isEnabled;
+    }
+    if (typeof req.body?.listUrlOrId === 'string' && req.body.listUrlOrId.trim()) {
+      const parsedId = parseTmdbListId(req.body.listUrlOrId);
+      if (!parsedId) {
+        res.status(400).json({ error: 'Nieprawidłowy numer ID lub link listy TMDB.' });
+        return;
+      }
+      updates.tmdbListId = parsedId;
+    }
+
+    const [updated] = await db
+      .update(tmdbCustomLists)
+      .set(updates)
+      .where(eq(tmdbCustomLists.id, id))
+      .returning();
+
+    res.json({
+      list: sanitizeTmdbCustomList(updated!),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/tmdb/lists/:id/sync', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const [existing] = await db
+      .select()
+      .from(tmdbCustomLists)
+      .where(eq(tmdbCustomLists.id, id))
+      .limit(1);
+
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono listy TMDB.' });
+      return;
+    }
+
+    if (!isTmdbConfigured()) {
+      res.status(400).json({
+        error: 'Klucz TMDB_API_KEY nie jest jeszcze ustawiony na serwerze. Lista zsynchronizuje się po jego dodaniu.',
+      });
+      return;
+    }
+
+    try {
+      const fetched = await fetchTmdbCustomList(existing.tmdbListId, undefined, true);
+      const nowIso = new Date().toISOString();
+      const [updated] = await db
+        .update(tmdbCustomLists)
+        .set({
+          itemCount: fetched.itemCount,
+          lastSyncedAt: nowIso,
+          lastSyncError: null,
+          updatedAt: nowIso,
+        })
+        .where(eq(tmdbCustomLists.id, id))
+        .returning();
+
+      res.json({
+        list: sanitizeTmdbCustomList(updated!),
+        fetchedCount: fetched.itemCount,
+        serverTime: nowIso,
+      });
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message.slice(0, 240) : 'Nie udało się zsynchronizować listy z TMDB.';
+      const nowIso = new Date().toISOString();
+      await db
+        .update(tmdbCustomLists)
+        .set({
+          lastSyncError: message,
+          updatedAt: nowIso,
+        })
+        .where(eq(tmdbCustomLists.id, id));
+      res.status(502).json({ error: message });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/tmdb/lists/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const [existing] = await db
+      .select()
+      .from(tmdbCustomLists)
+      .where(eq(tmdbCustomLists.id, id))
+      .limit(1);
+
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono listy TMDB.' });
+      return;
+    }
+
+    await db.delete(tmdbCustomLists).where(eq(tmdbCustomLists.id, id));
+    await createAuditLog(db, {
+      eventType: 'TMDB_LIST_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto własną listę TMDB: ${existing.name} (ID ${existing.tmdbListId})`,
+      details: { listId: id, tmdbListId: existing.tmdbListId },
+    });
+
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/tmdb/preview', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+    const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+    const enabledLists = await db
+      .select()
+      .from(tmdbCustomLists)
+      .where(eq(tmdbCustomLists.isEnabled, true))
+      .orderBy(asc(tmdbCustomLists.sortOrder), desc(tmdbCustomLists.createdAt));
+
+    let movieGenres: string[] = [];
+    let seriesGenres: string[] = [];
+    let sampleItems: Awaited<ReturnType<typeof fetchTmdbCatalog>> = [];
+    if (isTmdbConfigured()) {
+      const [mg, sg, movies] = await Promise.all([
+        getTmdbGenres('movie').catch(() => []),
+        getTmdbGenres('series').catch(() => []),
+        fetchTmdbCatalog({ type: 'movie', kind: 'trending' }).catch(() => []),
+      ]);
+      movieGenres = mg.map((g) => g.name);
+      seriesGenres = sg.map((g) => g.name);
+      sampleItems = movies.slice(0, 12);
+    }
+
+    res.json({
+      configured: isTmdbConfigured(),
+      manifest: buildTmdbManifest(null, baseUrl, 'preview', movieGenres, seriesGenres, enabledLists),
+      builtInCatalogs: BUILT_IN_TMDB_CATALOGS,
+      customListCount: enabledLists.length,
+      sampleItems,
+      effectiveBaseUrl: baseUrl,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin TorBox (PL) Account, Library & Unified Search API
+// =========================================================
+app.get('/api/torbox/status', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const refresh = req.query.refresh === 'true';
+    const status = await getTorboxAccountStatus(refresh);
+    res.json({
+      ...status,
+      tmdbConfigured: isTmdbConfigured(),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/torbox/library', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.json({ configured: false, items: [], total: 0, serverTime: new Date().toISOString() });
+      return;
+    }
+
+    const refresh = req.query.refresh === 'true';
+    const plOnly = req.query.plOnly === 'true';
+    const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+    const allItems = await getTorboxLibrary(refresh);
+
+    let filtered = allItems;
+    if (plOnly) {
+      filtered = filtered.filter((item) => item.polishTag !== 'none');
+    }
+    if (search) {
+      filtered = filtered.filter(
+        (item) =>
+          item.name.toLowerCase().includes(search) ||
+          item.videoFiles.some((vf) => vf.shortName.toLowerCase().includes(search)),
+      );
+    }
+
+    res.json({
+      configured: true,
+      items: filtered,
+      total: allItems.length,
+      plCount: allItems.filter((i) => i.polishTag !== 'none').length,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/torbox/torrents', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.status(400).json({ error: 'Najpierw ustaw zmienną TORBOX_API_KEY po stronie serwera.' });
+      return;
+    }
+
+    const magnet = typeof req.body?.magnet === 'string' ? req.body.magnet.trim() : '';
+    const name = typeof req.body?.name === 'string' ? req.body.name.trim().slice(0, 180) : undefined;
+    const addOnlyIfCached = Boolean(req.body?.addOnlyIfCached);
+
+    try {
+      const added = await addTorboxMagnet(magnet, { name, addOnlyIfCached });
+      await createAuditLog(db, {
+        eventType: 'TORBOX_TORRENT_ADDED',
+        actor: getActor(req),
+        summary: `Dodano pozycję do chmury TorBox (${added.hash.slice(0, 10)}...).`,
+        details: { torrentId: added.torrentId, hash: added.hash, addOnlyIfCached },
+      });
+      res.status(201).json({ ...added, serverTime: new Date().toISOString() });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Nie udało się dodać linku magnet do TorBox.',
+      });
+    }
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/torbox/torrents/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.status(400).json({ error: 'Brak klucza TORBOX_API_KEY po stronie serwera.' });
+      return;
+    }
+
+    const torrentId = Number(req.params.id);
+    if (!Number.isInteger(torrentId) || torrentId <= 0) {
+      res.status(400).json({ error: 'Nieprawidłowy identyfikator torrenta.' });
+      return;
+    }
+
+    await deleteTorboxTorrent(torrentId);
+    await createAuditLog(db, {
+      eventType: 'TORBOX_TORRENT_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto pozycję #${torrentId} z chmury TorBox.`,
+      details: { torrentId },
+    });
+
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/torbox/search', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.json({
+        configured: false,
+        resolvedTitle: null,
+        resolvedImdbId: null,
+        libraryMatches: [],
+        externalMatches: [],
+        externalSearchAvailable: false,
+        externalNote: 'Ustaw zmienną środowiskową TORBOX_API_KEY po stronie serwera.',
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const rawQ = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 120) : '';
+    const type: 'movie' | 'series' = req.query.type === 'series' ? 'series' : 'movie';
+    const season = req.query.season ? Number(req.query.season) || null : null;
+    const episode = req.query.episode ? Number(req.query.episode) || null : null;
+    const plOnly = req.query.plOnly === 'true';
+
+    let resolvedImdbId = /^tt\d{5,12}$/i.test(rawQ) ? rawQ.toLowerCase() : '';
+    let resolvedTitle = resolvedImdbId ? '' : rawQ;
+
+    // If user typed a Polish/English movie/series title and TMDB is configured, resolve to IMDb ID
+    if (!resolvedImdbId && rawQ && isTmdbConfigured()) {
+      const tmdbResults = await fetchTmdbCatalog({ type, kind: 'trending', search: rawQ }).catch(() => []);
+      const first = tmdbResults[0];
+      if (first) {
+        resolvedTitle = first.name;
+        if (first.imdbId && /^tt\d+$/i.test(first.imdbId)) {
+          resolvedImdbId = first.imdbId;
+        } else {
+          const detail = await fetchTmdbMeta(first.id, type).catch(() => null);
+          if (detail?.imdbId) resolvedImdbId = detail.imdbId;
+        }
+      }
+    } else if (resolvedImdbId && isTmdbConfigured()) {
+      const detail = await fetchTmdbMeta(resolvedImdbId, type).catch(() => null);
+      if (detail?.name) resolvedTitle = detail.name;
+    }
+
+    const results = await searchTorboxCombined({
+      query: resolvedTitle || rawQ,
+      imdbId: resolvedImdbId || undefined,
+      season,
+      episode,
+      plOnly,
+    });
+
+    res.json({
+      configured: true,
+      resolvedTitle: resolvedTitle || null,
+      resolvedImdbId: resolvedImdbId || null,
+      ...results,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/torbox/preview', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+    const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+    res.json({
+      configured: isTorboxConfigured(),
+      manifest: buildTorboxManifest(null, baseUrl, 'preview'),
+      effectiveBaseUrl: baseUrl,
     });
   } catch (err) {
     next(err);
