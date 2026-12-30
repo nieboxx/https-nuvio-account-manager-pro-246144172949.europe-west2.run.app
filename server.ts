@@ -54,6 +54,7 @@ import {
   validateUpstreamManifestUrl,
 } from './server/routes/addon.ts';
 import { createApiV1Router } from './server/routes/apiV1.ts';
+import { createExtrasRouter } from './server/routes/extras.ts';
 import { createXtreamRouter } from './server/routes/xtream.ts';
 import {
   ensureEpgCached,
@@ -266,6 +267,7 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
 
   const origin = req.headers.origin;
   if (origin && config.allowedOrigins.includes(origin)) {
@@ -282,6 +284,13 @@ app.use((req, res, next) => {
 });
 
 app.use(express.json({ limit: '100kb' }));
+
+// Block search engine indexing across the whole panel and addon routes
+app.get('/robots.txt', (_req, res) => {
+  res.type('text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.send('User-agent: *\nDisallow: /\n');
+});
 
 // Public health check
 app.get('/api/health', (_req, res) => {
@@ -1887,6 +1896,8 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       vodManifestUrl: `${baseUrl}/addon/${rawToken}/vod/manifest.json`,
       tmdbManifestUrl: `${baseUrl}/addon/${rawToken}/tmdb/manifest.json`,
       torboxManifestUrl: `${baseUrl}/addon/${rawToken}/torbox/manifest.json`,
+      subtitlesManifestUrl: `${baseUrl}/addon/${rawToken}/subtitles/manifest.json`,
+      traktManifestUrl: `${baseUrl}/addon/${rawToken}/trakt/manifest.json`,
       xtream: {
         serverUrl: baseUrl,
         username: 'nuvio',
@@ -4058,6 +4069,9 @@ app.get('/api/torbox/preview', requireAdmin, async (req: AuthRequest, res, next)
     next(err);
   }
 });
+
+// Mount admin extras API router (alerts, usage/limits, groups, favorites, backups, subtitles PL, Trakt)
+app.use('/api', createExtrasRouter({ db, getActor }));
 
 // Mount public Stremio/Nuvio-compatible addon router
 app.use('/addon', createAddonRouter({ db, nuvioAdapter }));

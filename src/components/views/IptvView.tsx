@@ -14,6 +14,7 @@ import {
   Power,
   RefreshCw,
   Search,
+  Star,
   Trash2,
   Tv,
   X,
@@ -87,6 +88,7 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
   const [channelGroup, setChannelGroup] = useState('all');
   const [channelOffset, setChannelOffset] = useState(0);
   const [busyChannelId, setBusyChannelId] = useState<string | null>(null);
+  const [favoriteIds, setFavoriteIds] = useState<Set<string>>(() => new Set());
   const [deleteChannelTarget, setDeleteChannelTarget] = useState<IptvChannel | null>(null);
 
   // Add channel form
@@ -159,14 +161,16 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
     setLoading(true);
     setError('');
     try {
-      const [iptvRes, linksRes, epgRes] = await Promise.all([
+      const [iptvRes, linksRes, epgRes, favRes] = await Promise.all([
         api.getIptvPlaylists(),
         api.getAddonLinks(),
         api.getIptvEpgStatus().catch(() => ({ statuses: [], serverTime: '' })),
+        api.getIptvFavorites().catch(() => ({ favorites: [] })),
       ]);
       setPlaylists(iptvRes.playlists);
       setSummary(iptvRes.summary);
       setEpgStatuses(epgRes.statuses);
+      setFavoriteIds(new Set(favRes.favorites.map((f) => f.channelId)));
       setLinks(linksRes.links);
       setEffectiveBaseUrl(linksRes.effectiveBaseUrl);
       setSavedPublicUrl(linksRes.savedPublicUrl ?? linksRes.envPublicUrl ?? null);
@@ -387,6 +391,28 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
       ]);
     } catch (err) {
       onToast(err instanceof ApiError ? err.message : 'Nie udało się zaktualizować kanału.', 'error');
+    } finally {
+      setBusyChannelId(null);
+    }
+  }
+
+  async function handleToggleFavorite(channel: IptvChannel) {
+    setBusyChannelId(channel.id);
+    try {
+      const res = await api.toggleIptvFavorite(channel.id);
+      setFavoriteIds((prev) => {
+        const next = new Set(prev);
+        if (res.isFavorite) next.add(channel.id);
+        else next.delete(channel.id);
+        return next;
+      });
+      onToast(
+        res.isFavorite
+          ? `Dodano „${channel.name}” do ulubionych kanałów.`
+          : `Usunięto „${channel.name}” z ulubionych kanałów.`,
+      );
+    } catch (err) {
+      onToast(err instanceof ApiError ? err.message : 'Nie udało się zmienić ulubionego kanału.', 'error');
     } finally {
       setBusyChannelId(null);
     }
@@ -1073,6 +1099,24 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busyChannelId === ch.id}
+                      onClick={() => void handleToggleFavorite(ch)}
+                      aria-label={
+                        favoriteIds.has(ch.id)
+                          ? `Usuń kanał ${ch.name} z ulubionych`
+                          : `Dodaj kanał ${ch.name} do ulubionych`
+                      }
+                      title={favoriteIds.has(ch.id) ? 'Usuń z ulubionych' : 'Dodaj do ulubionych'}
+                      className={`min-h-[34px] w-[34px] rounded-lg border inline-flex items-center justify-center disabled:opacity-60 transition-colors ${
+                        favoriteIds.has(ch.id)
+                          ? 'border-amber-500/60 bg-amber-500/15 text-amber-400 hover:bg-amber-500/25'
+                          : 'border-[#1D2E4E] hover:bg-[#101A2E] text-slate-400 hover:text-amber-300'
+                      }`}
+                    >
+                      <Star className={`w-3.5 h-3.5 ${favoriteIds.has(ch.id) ? 'fill-amber-400' : ''}`} />
+                    </button>
                     <button
                       type="button"
                       disabled={busyChannelId === ch.id}

@@ -306,6 +306,68 @@ export const tmdbCustomLists = pgTable(
   (table) => [index('idx_tmdb_custom_lists_enabled').on(table.isEnabled, table.sortOrder)],
 );
 
+export const channelGroupPrefs = pgTable(
+  'channel_group_prefs',
+  {
+    id: text('id').primaryKey(),
+    scope: text('scope').notNull(), // 'iptv' | 'vod_movie' | 'vod_series'
+    groupName: text('group_name').notNull(),
+    isHidden: boolean('is_hidden').notNull().default(false),
+    sortOrder: integer('sort_order').notNull().default(0),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [index('idx_channel_group_prefs_scope').on(table.scope, table.sortOrder)],
+);
+
+export const iptvFavorites = pgTable('iptv_favorites', {
+  channelId: text('channel_id')
+    .primaryKey()
+    .references(() => iptvChannels.id, { onDelete: 'cascade' }),
+  sortOrder: integer('sort_order').notNull().default(0),
+  createdAt: text('created_at').notNull(),
+});
+
+export const accountLimits = pgTable('account_limits', {
+  accountRefId: text('account_ref_id')
+    .primaryKey()
+    .references(() => accounts.id, { onDelete: 'cascade' }),
+  maxDevices: integer('max_devices').notNull().default(0), // 0 = unlimited
+  updatedAt: text('updated_at').notNull(),
+});
+
+export const accountDeviceSessions = pgTable(
+  'account_device_sessions',
+  {
+    id: text('id').primaryKey(),
+    accountRefId: text('account_ref_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    tokenPrefix: text('token_prefix').notNull(),
+    deviceHash: text('device_hash').notNull(),
+    addonKind: text('addon_kind').notNull(), // 'account' | 'iptv' | 'vod' | 'tmdb' | 'torbox' | 'subtitles' | 'trakt' | 'xtream'
+    userAgentShort: text('user_agent_short').notNull().default('Nuvio'),
+    requestCount: integer('request_count').notNull().default(1),
+    firstSeenAt: text('first_seen_at').notNull(),
+    lastSeenAt: text('last_seen_at').notNull(),
+  },
+  (table) => [
+    index('idx_device_sessions_account_seen').on(table.accountRefId, table.lastSeenAt),
+    index('idx_device_sessions_last_seen').on(table.lastSeenAt),
+  ],
+);
+
+export const alertSettings = pgTable('alert_settings', {
+  id: text('id').primaryKey(), // 'default'
+  daysBeforeExpiry: integer('days_before_expiry').notNull().default(3),
+  notifyTelegram: boolean('notify_telegram').notNull().default(false),
+  notifyDiscord: boolean('notify_discord').notNull().default(false),
+  notifyEmail: boolean('notify_email').notNull().default(false),
+  alertOnEpgError: boolean('alert_on_epg_error').notNull().default(true),
+  alertOnTorboxExpiry: boolean('alert_on_torbox_expiry').notNull().default(true),
+  lastSentSummaryJson: text('last_sent_summary_json').notNull().default('{}'),
+  updatedAt: text('updated_at').notNull(),
+});
+
 export type UserRecord = typeof users.$inferSelect;
 export type AccountRecord = typeof accounts.$inferSelect;
 export type SubscriptionHistoryRecord = typeof subscriptionHistory.$inferSelect;
@@ -322,3 +384,8 @@ export type VodLibraryRecord = typeof vodLibraries.$inferSelect;
 export type VodItemRecord = typeof vodItems.$inferSelect;
 export type VodEpisodeRecord = typeof vodEpisodes.$inferSelect;
 export type TmdbCustomListRecord = typeof tmdbCustomLists.$inferSelect;
+export type ChannelGroupPrefRecord = typeof channelGroupPrefs.$inferSelect;
+export type IptvFavoriteRecord = typeof iptvFavorites.$inferSelect;
+export type AccountLimitRecord = typeof accountLimits.$inferSelect;
+export type AccountDeviceSessionRecord = typeof accountDeviceSessions.$inferSelect;
+export type AlertSettingsRecord = typeof alertSettings.$inferSelect;

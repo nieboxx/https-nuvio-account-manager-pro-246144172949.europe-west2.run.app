@@ -6,7 +6,9 @@ import {
   accounts,
   addonTokens,
   appSettings,
+  channelGroupPrefs,
   iptvChannels,
+  iptvFavorites,
   iptvPlaylists,
   proxiedAddons,
   tmdbCustomLists,
@@ -52,6 +54,13 @@ import {
   searchTorboxCombined,
   type TorboxTorrentItem,
 } from '../services/torboxService.ts';
+import {
+  getOpenSubtitleDownloadLink,
+  isOpenSubtitlesConfigured,
+  searchPolishSubtitles,
+} from '../services/subtitlesService.ts';
+import { fetchTraktList, isTraktConfigured } from '../services/traktService.ts';
+import { recordAddonUsageAndCheckLimit } from '../services/usageService.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -421,6 +430,7 @@ export function buildIptvManifest(
   tokenPrefix: string,
   groups: string[],
   totalChannels: number,
+  favoritesCount = 0,
 ) {
   const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'iptv';
   const cleanGroups = Array.from(new Set(groups.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
@@ -473,6 +483,19 @@ export function buildIptvManifest(
     types: ['tv'],
     idPrefixes: ['niptv:'],
     catalogs: [
+      ...(favoritesCount > 0
+        ? [
+            {
+              type: 'tv',
+              id: 'niptv-fav',
+              name: '★ Ulubione kanały',
+              extra: [
+                { name: 'search', isRequired: false },
+                { name: 'skip', isRequired: false },
+              ],
+            },
+          ]
+        : []),
       {
         type: 'tv',
         id: 'niptv-all',
@@ -1247,29 +1270,68 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   // =========================================================
   // Subscription-gated IPTV Addon for Nuvio TV / Stremio v3
   // =========================================================
-  async function getEnabledIptvGroupsAndCount(): Promise<{ groups: string[]; totalChannels: number; epgUrl: string | null; epgUrls: string[] }> {
-    const groupRows = await db
-      .select({
-        groupTitle: iptvChannels.groupTitle,
-        cnt: sql<number>`count(*)::int`,
-      })
-      .from(iptvChannels)
-      .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
-      .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
-      .groupBy(iptvChannels.groupTitle)
-      .orderBy(asc(iptvChannels.groupTitle));
+  async function applyGroupPrefs(scope: 'iptv' | 'vod_movie' | 'vod_series', rawGroups: string[]) {
+    const prefs = await db
+      .select()
+      .from(channelGroupPrefs)
+      .where(eq(channelGroupPrefs.scope, scope));
+    const prefMap = new Map(prefs.map((p) => [p.groupName, p]));
+    const hiddenSet = new Set(prefs.filter((p) => p.isHidden).map((p) => p.groupName));
 
-    const epgRows = await db
-      .select({ epgUrl: iptvPlaylists.epgUrl })
-      .from(iptvPlaylists)
-      .where(eq(iptvPlaylists.isEnabled, true))
-      .orderBy(asc(iptvPlaylists.createdAt));
+    const visibleGroups = rawGroups
+      .filter((g) => !hiddenSet.has(g))
+      .sort((a, b) => {
+        const pa = prefMap.get(a)?.sortOrder ?? 9999;
+        const pb = prefMap.get(b)?.sortOrder ?? 9999;
+        if (pa !== pb) return pa - pb;
+        return a.localeCompare(b, 'pl');
+      });
 
-    const groups = groupRows.map((r) => r.groupTitle).filter(Boolean);
-    const totalChannels = groupRows.reduce((acc, r) => acc + Number(r.cnt || 0), 0);
+    return { visibleGroups, hiddenSet };
+  }
+
+  async function getEnabledIptvGroupsAndCount(): Promise<{
+    groups: string[];
+    hiddenGroups: Set<string>;
+    totalChannels: number;
+    favoritesCount: number;
+    epgUrl: string | null;
+    epgUrls: string[];
+  }> {
+    const [groupRows, epgRows, favAgg] = await Promise.all([
+      db
+        .select({
+          groupTitle: iptvChannels.groupTitle,
+          cnt: sql<number>`count(*)::int`,
+        })
+        .from(iptvChannels)
+        .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+        .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+        .groupBy(iptvChannels.groupTitle)
+        .orderBy(asc(iptvChannels.groupTitle)),
+      db
+        .select({ epgUrl: iptvPlaylists.epgUrl })
+        .from(iptvPlaylists)
+        .where(eq(iptvPlaylists.isEnabled, true))
+        .orderBy(asc(iptvPlaylists.createdAt)),
+      db.select({ cnt: sql<number>`count(*)::int` }).from(iptvFavorites),
+    ]);
+
+    const rawGroups = groupRows.map((r) => r.groupTitle).filter(Boolean);
+    const { visibleGroups, hiddenSet } = await applyGroupPrefs('iptv', rawGroups);
+    const totalChannels = groupRows
+      .filter((r) => !hiddenSet.has(r.groupTitle))
+      .reduce((acc, r) => acc + Number(r.cnt || 0), 0);
     const epgUrls = Array.from(new Set(epgRows.map((r) => (r.epgUrl || '').trim()).filter(Boolean)));
     const epgUrl = epgUrls[0] ?? null;
-    return { groups, totalChannels, epgUrl, epgUrls };
+    return {
+      groups: visibleGroups,
+      hiddenGroups: hiddenSet,
+      totalChannels,
+      favoritesCount: Number(favAgg[0]?.cnt || 0),
+      epgUrl,
+      epgUrls,
+    };
   }
 
   router.get('/:token/iptv/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
@@ -1287,6 +1349,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           req.addonToken!.tokenPrefix,
           summary.groups,
           summary.totalChannels,
+          summary.favoritesCount,
         ),
       );
     } catch (err) {
@@ -1312,19 +1375,69 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        account.id,
+        req.addonToken!.tokenPrefix,
+        'iptv',
+        req,
+      );
+      if (!usage.allowed) {
+        res.json({
+          metas: [
+            {
+              id: 'niptv:limit',
+              type: 'tv',
+              name: `Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices})`,
+              poster: `${baseUrl}/addon/poster-blocked.png`,
+              description: 'Zbyt wiele urządzeń korzysta jednocześnie z tego konta.',
+            },
+          ],
+        });
+        return;
+      }
+
       const catalogId = String(req.params.id || '');
       const extra = parseStremioExtra(String(req.params.extra || ''));
       const pageSize = 100;
+      const summary = await getEnabledIptvGroupsAndCount();
+
+      if (catalogId === 'niptv-fav') {
+        const favConditions = [eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)];
+        if (extra.search) {
+          favConditions.push(ilike(iptvChannels.name, `%${extra.search}%`));
+        }
+        const favRows = await db
+          .select({
+            id: iptvChannels.id,
+            name: iptvChannels.name,
+            groupTitle: iptvChannels.groupTitle,
+            logoUrl: iptvChannels.logoUrl,
+            tvgId: iptvChannels.tvgId,
+          })
+          .from(iptvFavorites)
+          .innerJoin(iptvChannels, eq(iptvFavorites.channelId, iptvChannels.id))
+          .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+          .where(and(...favConditions))
+          .orderBy(asc(iptvFavorites.sortOrder), asc(iptvChannels.name))
+          .limit(pageSize)
+          .offset(extra.skip);
+
+        const epgMap = await getEpgScheduleMap(summary.epgUrls, favRows, false);
+        res.json({
+          metas: favRows.map((ch) => buildIptvChannelMeta(ch, baseUrl, false, epgMap.get(ch.id))),
+        });
+        return;
+      }
 
       let targetGroup = extra.genre;
       if (catalogId.startsWith('niptv-g-')) {
         const idx = Number.parseInt(catalogId.slice('niptv-g-'.length), 10);
-        const { groups } = await getEnabledIptvGroupsAndCount();
-        if (!Number.isFinite(idx) || idx < 0 || idx >= groups.length) {
+        if (!Number.isFinite(idx) || idx < 0 || idx >= summary.groups.length) {
           res.json({ metas: [] });
           return;
         }
-        targetGroup = groups[idx]!;
+        targetGroup = summary.groups[idx]!;
       } else if (catalogId !== 'niptv-all') {
         res.json({ metas: [] });
         return;
@@ -1332,13 +1445,17 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
       const conditions = [eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)];
       if (targetGroup) {
+        if (summary.hiddenGroups.has(targetGroup)) {
+          res.json({ metas: [] });
+          return;
+        }
         conditions.push(eq(iptvChannels.groupTitle, targetGroup));
       }
       if (extra.search) {
         conditions.push(ilike(iptvChannels.name, `%${extra.search}%`));
       }
 
-      const rows = await db
+      const rawRows = await db
         .select({
           id: iptvChannels.id,
           name: iptvChannels.name,
@@ -1353,7 +1470,10 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         .limit(pageSize)
         .offset(extra.skip);
 
-      const summary = await getEnabledIptvGroupsAndCount();
+      const rows = targetGroup
+        ? rawRows
+        : rawRows.filter((ch) => !summary.hiddenGroups.has(ch.groupTitle));
+
       const epgMap = await getEpgScheduleMap(summary.epgUrls, rows, false);
 
       res.json({
@@ -1613,23 +1733,42 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       .groupBy(vodItems.type, vodItems.groupTitle)
       .orderBy(asc(vodItems.groupTitle));
 
-    const movieGenres: string[] = [];
-    const seriesGenres: string[] = [];
-    let movieCount = 0;
-    let seriesCount = 0;
+    const rawMovieGenres: string[] = [];
+    const rawSeriesGenres: string[] = [];
+    const movieCounts = new Map<string, number>();
+    const seriesCounts = new Map<string, number>();
 
     for (const r of rows) {
       const cnt = Number(r.cnt || 0);
       if (r.type === 'movie') {
-        movieCount += cnt;
-        if (r.groupTitle) movieGenres.push(r.groupTitle);
+        if (r.groupTitle) {
+          rawMovieGenres.push(r.groupTitle);
+          movieCounts.set(r.groupTitle, (movieCounts.get(r.groupTitle) || 0) + cnt);
+        }
       } else if (r.type === 'series') {
-        seriesCount += cnt;
-        if (r.groupTitle) seriesGenres.push(r.groupTitle);
+        if (r.groupTitle) {
+          rawSeriesGenres.push(r.groupTitle);
+          seriesCounts.set(r.groupTitle, (seriesCounts.get(r.groupTitle) || 0) + cnt);
+        }
       }
     }
 
-    return { movieGenres, seriesGenres, movieCount, seriesCount };
+    const [moviePrefs, seriesPrefs] = await Promise.all([
+      applyGroupPrefs('vod_movie', rawMovieGenres),
+      applyGroupPrefs('vod_series', rawSeriesGenres),
+    ]);
+
+    const movieCount = moviePrefs.visibleGroups.reduce((sum, g) => sum + (movieCounts.get(g) || 0), 0);
+    const seriesCount = seriesPrefs.visibleGroups.reduce((sum, g) => sum + (seriesCounts.get(g) || 0), 0);
+
+    return {
+      movieGenres: moviePrefs.visibleGroups,
+      seriesGenres: seriesPrefs.visibleGroups,
+      hiddenMovieGroups: moviePrefs.hiddenSet,
+      hiddenSeriesGroups: seriesPrefs.hiddenSet,
+      movieCount,
+      seriesCount,
+    };
   }
 
   router.get('/:token/vod/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
@@ -1675,12 +1814,31 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        account.id,
+        req.addonToken!.tokenPrefix,
+        'vod',
+        req,
+      );
+      if (!usage.allowed) {
+        res.json({ metas: [] });
+        return;
+      }
+
       if ((type === 'movie' && catalogId !== 'nvod-movies') || (type === 'series' && catalogId !== 'nvod-series')) {
         res.json({ metas: [] });
         return;
       }
 
+      const summary = await getEnabledVodSummary();
+      const hiddenSet = type === 'movie' ? summary.hiddenMovieGroups : summary.hiddenSeriesGroups;
       const extra = parseStremioExtra(String(req.params.extra || ''));
+      if (extra.genre && hiddenSet.has(extra.genre)) {
+        res.json({ metas: [] });
+        return;
+      }
+
       const pageSize = 60;
       const conditions = [
         eq(vodLibraries.isEnabled, true),
@@ -1694,7 +1852,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         conditions.push(ilike(vodItems.title, `%${extra.search}%`));
       }
 
-      const rows = await db
+      const rawRows = await db
         .select({
           id: vodItems.id,
           type: vodItems.type,
@@ -1718,6 +1876,8 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         .orderBy(desc(vodItems.addedTs), asc(vodItems.title))
         .limit(pageSize)
         .offset(extra.skip);
+
+      const rows = extra.genre ? rawRows : rawRows.filter((row) => !hiddenSet.has(row.groupTitle));
 
       res.json({
         metas: rows.map((row) => buildVodMetaSummary(row, baseUrl)),
@@ -2517,6 +2677,191 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     }
   });
 
+  // =========================================================
+  // Subscription-gated Polish Subtitles Addon (OpenSubtitles)
+  // =========================================================
+  router.get('/:token/subtitles/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildSubtitlesManifest(req.addonAccount!, baseUrl, req.addonToken!.tokenPrefix));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleSubtitlesRequest(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account) || !isOpenSubtitlesConfigured()) {
+        res.json({ subtitles: [] });
+        return;
+      }
+
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        account.id,
+        req.addonToken!.tokenPrefix,
+        'subtitles',
+        req,
+      );
+      if (!usage.allowed) {
+        res.json({ subtitles: [] });
+        return;
+      }
+
+      const type = String(req.params.type || 'movie');
+      const rawId = decodeURIComponent(String(req.params.id || ''));
+      let imdbId = '';
+      let season: number | null = null;
+      let episode: number | null = null;
+
+      if (rawId.startsWith('tt')) {
+        const parts = rawId.split(':');
+        imdbId = parts[0] || '';
+        if (parts.length >= 3) {
+          season = Number(parts[1]) || null;
+          episode = Number(parts[2]) || null;
+        }
+      } else if (rawId.startsWith('tmdb:') && isTmdbConfigured() && (type === 'movie' || type === 'series')) {
+        const parts = rawId.split(':');
+        if (parts.length >= 4) {
+          season = Number(parts[2]) || null;
+          episode = Number(parts[3]) || null;
+        }
+        const meta = await fetchTmdbMeta(`tmdb:${parts[1]}`, type).catch(() => null);
+        if (meta?.imdbId) imdbId = meta.imdbId;
+      }
+
+      if (!imdbId) {
+        res.json({ subtitles: [] });
+        return;
+      }
+
+      const items = await searchPolishSubtitles({ imdbId, season, episode });
+      const token = encodeURIComponent(req.params.token);
+      res.json({
+        subtitles: items.map((sub) => ({
+          id: `os-pl-${sub.fileId}`,
+          lang: 'pol',
+          url: `${baseUrl}/addon/${token}/subtitles/dl/${sub.fileId}`,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/subtitles/subtitles/:type/:id.json', resolveAddonToken, handleSubtitlesRequest);
+  router.get('/:token/subtitles/subtitles/:type/:id/:extra.json', resolveAddonToken, handleSubtitlesRequest);
+
+  router.get('/:token/subtitles/dl/:fileId', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).end();
+        return;
+      }
+      const fileId = Number(req.params.fileId);
+      const link = await getOpenSubtitleDownloadLink(fileId);
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, link);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  // =========================================================
+  // Subscription-gated Trakt Sync Addon (Watchlist & History)
+  // =========================================================
+  router.get('/:token/trakt/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildTraktManifest(req.addonAccount!, baseUrl, req.addonToken!.tokenPrefix));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleTraktCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ metas: [buildBlockedProxyMeta(account, 'Nuvio Trakt', baseUrl, 'movie')] });
+        return;
+      }
+
+      if (!isTraktConfigured()) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        account.id,
+        req.addonToken!.tokenPrefix,
+        'trakt',
+        req,
+      );
+      if (!usage.allowed) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const type = String(req.params.type || 'movie');
+      const catalogId = String(req.params.id || '');
+      if (type !== 'movie' && type !== 'series') {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const kind: 'watchlist' | 'history' | null = catalogId.startsWith('ntrakt-watch')
+        ? 'watchlist'
+        : catalogId.startsWith('ntrakt-hist')
+          ? 'history'
+          : null;
+      if (!kind) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const extra = parseStremioExtra(String(req.params.extra || ''));
+      let items = await fetchTraktList(kind, type);
+      if (extra.search) {
+        const needle = extra.search.toLowerCase();
+        items = items.filter((item) => item.title.toLowerCase().includes(needle));
+      }
+
+      res.json({
+        metas: items.slice(extra.skip, extra.skip + 20).map((item) => ({
+          id: item.id,
+          type: item.type,
+          name: item.title,
+          poster: item.poster || `${baseUrl}/addon/poster-active.png`,
+          background: item.background || `${baseUrl}/addon/banner.png`,
+          description: item.description || `Zsynchronizowane z Trakt (${kind === 'watchlist' ? 'Do obejrzenia' : 'Historia'}).`,
+          releaseInfo: item.year || undefined,
+        })),
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/trakt/catalog/:type/:id.json', resolveAddonToken, handleTraktCatalog);
+  router.get('/:token/trakt/catalog/:type/:id/:extra.json', resolveAddonToken, handleTraktCatalog);
+
   return router;
 }
 
@@ -2720,6 +3065,67 @@ export function buildTorboxManifest(
           { name: 'skip', isRequired: false },
         ],
       },
+    ],
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
+}
+
+export function buildSubtitlesManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'subs';
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  return {
+    id: `pro.nuvio.subtitles.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio Napisy PL • ${shortRemaining}`,
+    description:
+      'Automatyczne polskie napisy (OpenSubtitles) dopasowywane do filmów i seriali z TorBox, VOD, TMDB oraz Cinemeta.',
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['subtitles'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tt', 'tmdb:'],
+    catalogs: [],
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
+}
+
+export function buildTraktManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'trakt';
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  const extra = [
+    { name: 'search', isRequired: false },
+    { name: 'skip', isRequired: false },
+  ];
+  return {
+    id: `pro.nuvio.trakt.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio Trakt PL • ${shortRemaining}`,
+    description:
+      'Twoja lista „Do obejrzenia” oraz historia obejrzanych filmów i seriali z konta Trakt (wzbogacona o polskie plakaty TMDB).',
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tt', 'tmdb:'],
+    catalogs: [
+      { type: 'movie', id: 'ntrakt-watch-movie', name: 'Trakt: Filmy do obejrzenia', extra },
+      { type: 'series', id: 'ntrakt-watch-series', name: 'Trakt: Seriale do obejrzenia', extra },
+      { type: 'movie', id: 'ntrakt-hist-movie', name: 'Trakt: Obejrzane filmy', extra },
+      { type: 'series', id: 'ntrakt-hist-series', name: 'Trakt: Obejrzane seriale', extra },
     ],
     behaviorHints: {
       configurable: false,

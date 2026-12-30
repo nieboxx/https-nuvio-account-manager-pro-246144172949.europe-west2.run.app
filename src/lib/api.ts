@@ -365,6 +365,8 @@ export const api = {
       vodManifestUrl?: string;
       tmdbManifestUrl?: string;
       torboxManifestUrl?: string;
+      subtitlesManifestUrl?: string;
+      traktManifestUrl?: string;
       xtream?: {
         serverUrl: string;
         username: string;
@@ -921,4 +923,188 @@ export const api = {
       manifest: Record<string, unknown>;
       effectiveBaseUrl: string;
     }>('/api/torbox/preview'),
+
+  // Alerts
+  getAlertSettings: () =>
+    request<{
+      settings: {
+        daysBeforeExpiry: number;
+        notifyTelegram: boolean;
+        notifyDiscord: boolean;
+        notifyEmail: boolean;
+        alertOnEpgError: boolean;
+        alertOnTorboxExpiry: boolean;
+        updatedAt: string;
+        lastSentSummary: { at?: string; lines?: string[]; sent?: Array<{ channel: string; ok: boolean; error?: string }> } | null;
+      };
+      channels: {
+        telegramConfigured: boolean;
+        discordConfigured: boolean;
+        emailConfigured: boolean;
+      };
+      serverTime: string;
+    }>('/api/alerts/settings'),
+
+  saveAlertSettings: (payload: {
+    daysBeforeExpiry: number;
+    notifyTelegram: boolean;
+    notifyDiscord: boolean;
+    notifyEmail: boolean;
+    alertOnEpgError: boolean;
+    alertOnTorboxExpiry: boolean;
+  }) =>
+    request<{ ok?: boolean; settings: unknown; channels: unknown }>('/api/alerts/settings', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  testAlerts: () =>
+    request<{ sent: Array<{ channel: string; ok: boolean; error?: string }> }>('/api/alerts/test', {
+      method: 'POST',
+    }),
+
+  runAlertSweep: () =>
+    request<{
+      triggered: boolean;
+      summary: string;
+      dispatched: { sent: Array<{ channel: string; ok: boolean; error?: string }> };
+    }>('/api/alerts/run-sweep', { method: 'POST' }),
+
+  // Usage & Device Limits
+  getUsageSummary: () =>
+    request<{
+      accounts: Array<{
+        id: string;
+        login: string;
+        accountId: string;
+        status: string;
+        activeDevices: number;
+        maxDevices: number;
+      }>;
+      requestsByAddon: Array<{ addonKind: string; count: number }>;
+      recentSessions: Array<{
+        id: string;
+        accountLogin: string;
+        tokenPrefix: string;
+        addonKind: string;
+        userAgentShort: string;
+        requestCount: number;
+        lastSeenAt: string;
+      }>;
+    }>('/api/usage/summary'),
+
+  saveAccountDeviceLimit: (accountId: string, maxDevices: number) =>
+    request<{ ok: boolean; maxDevices: number }>(`/api/usage/limits/${encodeURIComponent(accountId)}`, {
+      method: 'PUT',
+      body: JSON.stringify({ maxDevices }),
+    }),
+
+  // Group preferences & IPTV Favorites
+  getGroupPrefs: (scope: 'iptv' | 'vod_movie' | 'vod_series') =>
+    request<{
+      scope: string;
+      groups: Array<{ groupName: string; count: number; isHidden: boolean; sortOrder: number }>;
+    }>(`/api/groups/${scope}`),
+
+  saveGroupPrefs: (
+    scope: 'iptv' | 'vod_movie' | 'vod_series',
+    groups: Array<{ groupName: string; isHidden: boolean }>,
+  ) =>
+    request<{ ok: boolean; savedCount: number }>(`/api/groups/${scope}`, {
+      method: 'PUT',
+      body: JSON.stringify({ groups }),
+    }),
+
+  getIptvFavorites: () =>
+    request<{
+      favorites: Array<{
+        channelId: string;
+        name: string;
+        groupTitle: string;
+        logoUrl: string;
+        sortOrder: number;
+      }>;
+    }>('/api/iptv/favorites'),
+
+  toggleIptvFavorite: (channelId: string) =>
+    request<{ ok: boolean; isFavorite: boolean }>(
+      `/api/iptv/favorites/${encodeURIComponent(channelId)}/toggle`,
+      { method: 'POST' },
+    ),
+
+  // Backup Export / Import
+  async downloadBackupJson(): Promise<void> {
+    const headers = new Headers();
+    const token = await getFirebaseIdToken();
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    const response = await fetch('/api/backup/export', { headers, cache: 'no-store' });
+    if (!response.ok) {
+      throw new ApiError('Nie udało się wyeksportować kopii zapasowej.', response.status);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `nuvio-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
+
+  importBackupJson: (payload: Record<string, unknown>) =>
+    request<{
+      ok: boolean;
+      restored: { tmdbLists: number; groupPrefs: number; alerts: boolean };
+    }>('/api/backup/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  // Subtitles PL (OpenSubtitles)
+  getSubtitlesStatus: () =>
+    request<{ configured: boolean; tmdbConfigured: boolean; message: string }>('/api/subtitles/status'),
+
+  searchSubtitlesPl: (params: { q: string; season?: number; episode?: number }) => {
+    const qs = new URLSearchParams({ q: params.q });
+    if (params.season) qs.set('season', String(params.season));
+    if (params.episode) qs.set('episode', String(params.episode));
+    return request<{
+      configured: boolean;
+      items: Array<{
+        id: string;
+        fileId: number;
+        release: string;
+        language: string;
+        downloadCount: number;
+        hearingImpaired: boolean;
+        fps: number | null;
+        fromTrusted: boolean;
+      }>;
+    }>(`/api/subtitles/search?${qs.toString()}`);
+  },
+
+  previewSubtitlesManifest: () =>
+    request<{ configured: boolean; manifest: Record<string, unknown> }>('/api/subtitles/preview'),
+
+  // Trakt
+  getTraktStatus: () =>
+    request<{
+      configured: boolean;
+      reachable: boolean;
+      username: string | null;
+      message: string;
+      watchlistCount: number;
+      historyCount: number;
+    }>('/api/trakt/status'),
+
+  getTraktLists: (refresh = false) =>
+    request<{
+      configured: boolean;
+      watchlist: Array<{ id: string; type: 'movie' | 'series'; title: string; year: string; poster?: string }>;
+      history: Array<{ id: string; type: 'movie' | 'series'; title: string; year: string; poster?: string; watchedAt?: string }>;
+    }>(`/api/trakt/lists${refresh ? '?refresh=true' : ''}`),
+
+  previewTraktManifest: () =>
+    request<{ configured: boolean; manifest: Record<string, unknown> }>('/api/trakt/preview'),
 };

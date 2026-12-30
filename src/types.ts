@@ -420,6 +420,8 @@ export type ActiveTab =
   | 'vod'
   | 'tmdb'
   | 'torbox'
+  | 'extras'
+  | 'tools'
   | 'addon'
   | 'api'
   | 'integration'

@@ -6,6 +6,7 @@ import {
   Sparkles,
   History,
   KeyRound,
+  Languages,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -13,6 +14,7 @@ import {
   Plus,
   Puzzle,
   Settings,
+  SlidersHorizontal,
   Tv,
   Users,
   X,
@@ -44,6 +46,8 @@ import { IptvView } from './components/views/IptvView';
 import { VodView } from './components/views/VodView';
 import { TmdbView } from './components/views/TmdbView';
 import { TorboxView } from './components/views/TorboxView';
+import { ExtrasView } from './components/views/ExtrasView';
+import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
 
@@ -56,6 +60,8 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'vod', label: 'Filmy i Seriale VOD', icon: Clapperboard },
   { id: 'tmdb', label: 'Katalog TMDB (PL)', icon: Sparkles },
   { id: 'torbox', label: 'TorBox (PL)', icon: HardDrive },
+  { id: 'extras', label: 'Napisy PL i Trakt', icon: Languages },
+  { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -644,6 +650,15 @@ export default function App() {
               onToast={showToast}
             />
           )}
+
+          {activeTab === 'extras' && (
+            <ExtrasView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'tools' && <ToolsView onToast={showToast} />}
 
           {activeTab === 'addon' && (
             <AddonView
