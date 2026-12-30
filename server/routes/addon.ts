@@ -1070,7 +1070,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/catalog/:type/:id/:extra.json', resolveAddonToken, handleCatalog);
 
   // Detailed meta endpoint
-  router.get('/:token/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  async function handleStatusMeta(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -1084,7 +1084,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
+
+  router.get('/:token/meta/:type/:id.json', resolveAddonToken, handleStatusMeta);
 
   function isAccountActive(account: AccountRecord): boolean {
     return account.status === 'active' && Date.parse(account.endDate) > Date.now();
@@ -1487,7 +1489,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/iptv/catalog/:type/:id.json', resolveAddonToken, handleIptvCatalog);
   router.get('/:token/iptv/catalog/:type/:id/:extra.json', resolveAddonToken, handleIptvCatalog);
 
-  router.get('/:token/iptv/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  async function handleIptvMeta(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -1542,9 +1544,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
 
-  router.get('/:token/iptv/stream/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  router.get('/:token/iptv/meta/:type/:id.json', resolveAddonToken, handleIptvMeta);
+
+  async function handleIptvStream(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -1643,7 +1647,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
+
+  router.get('/:token/iptv/stream/:type/:id.json', resolveAddonToken, handleIptvStream);
 
   // Subscription-gated M3U export for TiviMate / VLC / IPTV Smarters
   router.get('/:token/iptv/playlist.m3u', resolveAddonToken, async (req: AddonRequest, res, next) => {
@@ -1890,7 +1896,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/vod/catalog/:type/:id.json', resolveAddonToken, handleVodCatalog);
   router.get('/:token/vod/catalog/:type/:id/:extra.json', resolveAddonToken, handleVodCatalog);
 
-  router.get('/:token/vod/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  async function handleVodMeta(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -2010,9 +2016,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
 
-  router.get('/:token/vod/stream/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  router.get('/:token/vod/meta/:type/:id.json', resolveAddonToken, handleVodMeta);
+
+  async function handleVodStream(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -2134,7 +2142,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
+
+  router.get('/:token/vod/stream/:type/:id.json', resolveAddonToken, handleVodStream);
 
   // =========================================================
   // Subscription-gated TMDB (pl-PL) Catalog & Meta Addon
@@ -2278,7 +2288,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/tmdb/catalog/:type/:id.json', resolveAddonToken, handleTmdbCatalog);
   router.get('/:token/tmdb/catalog/:type/:id/:extra.json', resolveAddonToken, handleTmdbCatalog);
 
-  router.get('/:token/tmdb/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  async function handleTmdbMeta(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -2330,7 +2340,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
+
+  router.get('/:token/tmdb/meta/:type/:id.json', resolveAddonToken, handleTmdbMeta);
 
   // =========================================================
   // Subscription-gated TorBox (PL) Library + External Search Addon
@@ -2430,7 +2442,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/torbox/catalog/:type/:id.json', resolveAddonToken, handleTorboxCatalog);
   router.get('/:token/torbox/catalog/:type/:id/:extra.json', resolveAddonToken, handleTorboxCatalog);
 
-  router.get('/:token/torbox/meta/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  async function handleTorboxMeta(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -2465,9 +2477,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
 
-  router.get('/:token/torbox/stream/:type/:id.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+  router.get('/:token/torbox/meta/:type/:id.json', resolveAddonToken, handleTorboxMeta);
+
+  async function handleTorboxStream(req: AddonRequest, res: Response, next: NextFunction) {
     try {
       const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
@@ -2615,7 +2629,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     } catch (err) {
       next(err);
     }
-  });
+  }
+
+  router.get('/:token/torbox/stream/:type/:id.json', resolveAddonToken, handleTorboxStream);
 
   router.get('/:token/torbox/play/:torrentId/:fileId', resolveAddonToken, async (req: AddonRequest, res) => {
     try {
@@ -2861,6 +2877,100 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
   router.get('/:token/trakt/catalog/:type/:id.json', resolveAddonToken, handleTraktCatalog);
   router.get('/:token/trakt/catalog/:type/:id/:extra.json', resolveAddonToken, handleTraktCatalog);
+
+  // =========================================================
+  // Unified All-in-One Addon (Single install URL for Nuvio)
+  // Combines: Account Status, IPTV, VOD, TMDB PL, TorBox PL,
+  // Polish Subtitles (OpenSubtitles), and Trakt Sync
+  // =========================================================
+  router.get('/:token/all/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const tmdbReady = isTmdbConfigured();
+      const [savedPublicUrl, iptvSummary, vodSummary, customLists, mg, sg] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        getEnabledIptvGroupsAndCount(),
+        getEnabledVodSummary(),
+        tmdbReady
+          ? db
+              .select()
+              .from(tmdbCustomLists)
+              .where(eq(tmdbCustomLists.isEnabled, true))
+              .orderBy(asc(tmdbCustomLists.sortOrder), asc(tmdbCustomLists.createdAt))
+          : Promise.resolve([]),
+        tmdbReady ? getTmdbGenres('movie').catch(() => []) : Promise.resolve([]),
+        tmdbReady ? getTmdbGenres('series').catch(() => []) : Promise.resolve([]),
+      ]);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(
+        buildAllInOneManifest({
+          account: req.addonAccount!,
+          baseUrl,
+          tokenPrefix: req.addonToken!.tokenPrefix,
+          iptvGroups: iptvSummary.groups,
+          iptvTotalChannels: iptvSummary.totalChannels,
+          iptvFavoritesCount: iptvSummary.favoritesCount,
+          vodMovieGenres: vodSummary.movieGenres,
+          vodSeriesGenres: vodSummary.seriesGenres,
+          vodMovieCount: vodSummary.movieCount,
+          vodSeriesCount: vodSummary.seriesCount,
+          tmdbConfigured: tmdbReady,
+          tmdbMovieGenres: mg.map((g) => g.name),
+          tmdbSeriesGenres: sg.map((g) => g.name),
+          tmdbCustomLists: customLists,
+          torboxConfigured: isTorboxConfigured(),
+          subtitlesConfigured: isOpenSubtitlesConfigured(),
+          traktConfigured: isTraktConfigured(),
+        }),
+      );
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleUnifiedCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    const catalogId = String(req.params.id || '');
+    if (catalogId === 'nmp-status') return handleCatalog(req, res, next);
+    if (catalogId.startsWith('niptv-')) return handleIptvCatalog(req, res, next);
+    if (catalogId.startsWith('nvod-')) return handleVodCatalog(req, res, next);
+    if (catalogId.startsWith('ntmdb-')) return handleTmdbCatalog(req, res, next);
+    if (catalogId.startsWith('ntb-')) return handleTorboxCatalog(req, res, next);
+    if (catalogId.startsWith('ntrakt-')) return handleTraktCatalog(req, res, next);
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ metas: [] });
+  }
+
+  router.get('/:token/all/catalog/:type/:id.json', resolveAddonToken, handleUnifiedCatalog);
+  router.get('/:token/all/catalog/:type/:id/:extra.json', resolveAddonToken, handleUnifiedCatalog);
+
+  async function handleUnifiedMeta(req: AddonRequest, res: Response, next: NextFunction) {
+    const rawId = decodeURIComponent(String(req.params.id || ''));
+    if (rawId.startsWith('nmp:')) return handleStatusMeta(req, res, next);
+    if (rawId.startsWith('niptv:')) return handleIptvMeta(req, res, next);
+    if (rawId.startsWith('nvod:')) return handleVodMeta(req, res, next);
+    if (rawId.startsWith('ntb:')) return handleTorboxMeta(req, res, next);
+    if (rawId.startsWith('tmdb:') || rawId.startsWith('tt')) return handleTmdbMeta(req, res, next);
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(404).json({ meta: null });
+  }
+
+  router.get('/:token/all/meta/:type/:id.json', resolveAddonToken, handleUnifiedMeta);
+
+  async function handleUnifiedStream(req: AddonRequest, res: Response, next: NextFunction) {
+    const rawId = decodeURIComponent(String(req.params.id || ''));
+    if (rawId.startsWith('niptv:')) return handleIptvStream(req, res, next);
+    if (rawId.startsWith('nvod:')) return handleVodStream(req, res, next);
+    if (rawId.startsWith('ntb:') || rawId.startsWith('tt') || rawId.startsWith('tmdb:')) {
+      return handleTorboxStream(req, res, next);
+    }
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ streams: [] });
+  }
+
+  router.get('/:token/all/stream/:type/:id.json', resolveAddonToken, handleUnifiedStream);
+
+  router.get('/:token/all/subtitles/:type/:id.json', resolveAddonToken, handleSubtitlesRequest);
+  router.get('/:token/all/subtitles/:type/:id/:extra.json', resolveAddonToken, handleSubtitlesRequest);
 
   return router;
 }
@@ -3127,6 +3237,251 @@ export function buildTraktManifest(
       { type: 'movie', id: 'ntrakt-hist-movie', name: 'Trakt: Obejrzane filmy', extra },
       { type: 'series', id: 'ntrakt-hist-series', name: 'Trakt: Obejrzane seriale', extra },
     ],
+    behaviorHints: {
+      configurable: false,
+      configurationRequired: false,
+    },
+  };
+}
+
+export function buildAllInOneManifest(opts: {
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'>;
+  baseUrl: string;
+  tokenPrefix: string;
+  iptvGroups: string[];
+  iptvTotalChannels: number;
+  iptvFavoritesCount: number;
+  vodMovieGenres: string[];
+  vodSeriesGenres: string[];
+  vodMovieCount: number;
+  vodSeriesCount: number;
+  tmdbConfigured: boolean;
+  tmdbMovieGenres: string[];
+  tmdbSeriesGenres: string[];
+  tmdbCustomLists: Array<Pick<TmdbCustomListRecord, 'id' | 'name' | 'description' | 'contentType'>>;
+  torboxConfigured: boolean;
+  subtitlesConfigured: boolean;
+  traktConfigured: boolean;
+}) {
+  const { account, baseUrl, tokenPrefix } = opts;
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'all';
+  const isSuspended = account.status === 'suspended';
+  const isActive = account.status === 'active' && Date.parse(account.endDate) > Date.now();
+
+  if (!isActive) {
+    return {
+      id: `pro.nuvio.all.${safeIdSuffix}.blocked`,
+      version: '1.0.0',
+      name: isSuspended ? '[ZABLOKOWANE] Nuvio All-in-One' : '[WYGASŁO] Nuvio All-in-One',
+      description: isSuspended
+        ? 'Dostęp do wszystkich modułów Nuvio został zablokowany przez administratora.'
+        : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby przywrócić IPTV, VOD, katalogi, TorBox i napisy PL.`,
+      logo: `${baseUrl}/addon/logo.png`,
+      background: `${baseUrl}/addon/banner.png`,
+      resources: ['catalog', 'meta', 'stream', 'subtitles'],
+      types: ['movie', 'series', 'tv', 'other'],
+      idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:'],
+      catalogs: [
+        {
+          type: 'movie',
+          id: 'nmp-status',
+          name: isSuspended ? 'Konto zablokowane' : 'Abonament wygasł',
+        },
+      ],
+    };
+  }
+
+  const shortRemaining = formatRemainingShortPl(account.endDate, account.status);
+  const fullRemaining = formatRemainingPl(account.endDate, account.status);
+  const catalogs: Array<Record<string, unknown>> = [];
+  const activeModules: string[] = ['Status konta'];
+
+  // 1) Status abonamentu
+  catalogs.push({
+    type: 'movie',
+    id: 'nmp-status',
+    name: `Pozostały czas: ${shortRemaining}`,
+  });
+
+  // 2) Telewizja IPTV (+ ulubione)
+  if (opts.iptvTotalChannels > 0) {
+    const cleanGroups = Array.from(new Set(opts.iptvGroups.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
+    if (opts.iptvFavoritesCount > 0) {
+      catalogs.push({
+        type: 'tv',
+        id: 'niptv-fav',
+        name: '★ Ulubione kanały',
+        extra: [
+          { name: 'search', isRequired: false },
+          { name: 'skip', isRequired: false },
+        ],
+      });
+    }
+    catalogs.push({
+      type: 'tv',
+      id: 'niptv-all',
+      name: 'Wszystkie kanały IPTV',
+      extra: [
+        { name: 'search', isRequired: false },
+        { name: 'skip', isRequired: false },
+        ...(cleanGroups.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanGroups }] : []),
+      ],
+    });
+    for (const [idx, group] of cleanGroups.slice(0, 12).entries()) {
+      catalogs.push({
+        type: 'tv',
+        id: `niptv-g-${idx}`,
+        name: group,
+        extra: [
+          { name: 'search', isRequired: false },
+          { name: 'skip', isRequired: false },
+        ],
+      });
+    }
+    activeModules.push(`IPTV (${opts.iptvTotalChannels} kanałów)`);
+  }
+
+  // 3) Filmy i Seriale VOD
+  if (opts.vodMovieCount > 0) {
+    const cleanMovieGenres = Array.from(new Set(opts.vodMovieGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
+    catalogs.push({
+      type: 'movie',
+      id: 'nvod-movies',
+      name: 'Filmy VOD',
+      extra: [
+        { name: 'search', isRequired: false },
+        { name: 'skip', isRequired: false },
+        ...(cleanMovieGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanMovieGenres }] : []),
+      ],
+    });
+  }
+  if (opts.vodSeriesCount > 0) {
+    const cleanSeriesGenres = Array.from(new Set(opts.vodSeriesGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
+    catalogs.push({
+      type: 'series',
+      id: 'nvod-series',
+      name: 'Seriale VOD',
+      extra: [
+        { name: 'search', isRequired: false },
+        { name: 'skip', isRequired: false },
+        ...(cleanSeriesGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanSeriesGenres }] : []),
+      ],
+    });
+  }
+  if (opts.vodMovieCount > 0 || opts.vodSeriesCount > 0) {
+    activeModules.push(`VOD (${opts.vodMovieCount} filmów, ${opts.vodSeriesCount} seriali)`);
+  }
+
+  // 4) TMDB (PL) + własne listy
+  if (opts.tmdbConfigured) {
+    const movieExtra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+      ...(opts.tmdbMovieGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: opts.tmdbMovieGenres.slice(0, 30) }] : []),
+    ];
+    const seriesExtra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+      ...(opts.tmdbSeriesGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: opts.tmdbSeriesGenres.slice(0, 30) }] : []),
+    ];
+    for (const cat of BUILT_IN_TMDB_CATALOGS) {
+      catalogs.push({
+        type: cat.type,
+        id: cat.id,
+        name: cat.name,
+        description: cat.description,
+        extra: cat.supportsGenre
+          ? cat.type === 'series'
+            ? seriesExtra
+            : movieExtra
+          : [{ name: 'skip', isRequired: false }],
+      });
+    }
+    const listExtra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+    ];
+    for (const list of opts.tmdbCustomLists) {
+      const desc = list.description.trim() || `Własna lista TMDB „${list.name}” po polsku.`;
+      if (list.contentType === 'movie' || list.contentType === 'both') {
+        catalogs.push({
+          type: 'movie',
+          id: `ntmdb-list-${list.id}`,
+          name: list.contentType === 'both' ? `${list.name} (Filmy)` : list.name,
+          description: desc,
+          extra: listExtra,
+        });
+      }
+      if (list.contentType === 'series' || list.contentType === 'both') {
+        catalogs.push({
+          type: 'series',
+          id: `ntmdb-list-${list.id}`,
+          name: list.contentType === 'both' ? `${list.name} (Seriale)` : list.name,
+          description: desc,
+          extra: listExtra,
+        });
+      }
+    }
+    activeModules.push('TMDB PL');
+  }
+
+  // 5) TorBox PL (chmura + wyszukiwanie zewnętrzne)
+  if (opts.torboxConfigured) {
+    const extra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+    ];
+    catalogs.push(
+      {
+        type: 'other',
+        id: 'ntb-library',
+        name: 'Chmura TorBox — Moje pliki',
+        extra,
+      },
+      {
+        type: 'other',
+        id: 'ntb-pl',
+        name: 'Chmura TorBox — Lektor i napisy PL',
+        extra,
+      },
+    );
+    activeModules.push('TorBox PL');
+  }
+
+  // 6) Trakt (Watchlist + Historia)
+  if (opts.traktConfigured) {
+    const extra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+    ];
+    catalogs.push(
+      { type: 'movie', id: 'ntrakt-watch-movie', name: 'Trakt: Filmy do obejrzenia', extra },
+      { type: 'series', id: 'ntrakt-watch-series', name: 'Trakt: Seriale do obejrzenia', extra },
+      { type: 'movie', id: 'ntrakt-hist-movie', name: 'Trakt: Obejrzane filmy', extra },
+      { type: 'series', id: 'ntrakt-hist-series', name: 'Trakt: Obejrzane seriale', extra },
+    );
+    activeModules.push('Trakt');
+  }
+
+  if (opts.subtitlesConfigured) {
+    activeModules.push('Napisy PL (OpenSubtitles)');
+  }
+
+  return {
+    id: `pro.nuvio.all.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio All-in-One • ${shortRemaining}`,
+    description: [
+      `Jeden połączony dodatek dla konta ${account.login}. Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`,
+      `Aktywne moduły: ${activeModules.join(' · ')}.`,
+      'Obsługuje też automatyczne napisy PL i źródła TorBox (Lektor PL > Dubbing PL > Napisy PL) po dodaniu kluczy API na serwerze.',
+    ].join('\n'),
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog', 'meta', 'stream', 'subtitles'],
+    types: ['movie', 'series', 'tv', 'other'],
+    idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:'],
+    catalogs,
     behaviorHints: {
       configurable: false,
       configurationRequired: false,

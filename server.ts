@@ -1889,6 +1889,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
     const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl, savedPublicUrl);
 
     res.status(201).json({
+      allInOneManifestUrl: `${baseUrl}/addon/${rawToken}/all/manifest.json`,
       manifestUrl: `${baseUrl}/addon/${rawToken}/manifest.json`,
       iptvManifestUrl: `${baseUrl}/addon/${rawToken}/iptv/manifest.json`,
       iptvM3uUrl: `${baseUrl}/addon/${rawToken}/iptv/playlist.m3u`,

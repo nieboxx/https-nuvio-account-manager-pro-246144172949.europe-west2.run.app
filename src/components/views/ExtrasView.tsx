@@ -50,6 +50,7 @@ export function ExtrasView({ onCreateAccount, onToast }: ExtrasViewProps) {
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
   const [generatedModal, setGeneratedModal] = useState<{
     login: string;
+    allInOneManifestUrl: string;
     subtitlesManifestUrl: string;
     traktManifestUrl: string;
   } | null>(null);
@@ -101,6 +102,8 @@ export function ExtrasView({ onCreateAccount, onToast }: ExtrasViewProps) {
       const res = await api.generateAddonLink(item.accountRefId, savedPublicUrl || undefined);
       setGeneratedModal({
         login: res.accountLogin,
+        allInOneManifestUrl:
+          res.allInOneManifestUrl || res.manifestUrl.replace(/\/manifest\.json$/, '/all/manifest.json'),
         subtitlesManifestUrl:
           res.subtitlesManifestUrl || res.manifestUrl.replace(/\/manifest\.json$/, '/subtitles/manifest.json'),
         traktManifestUrl:
@@ -340,8 +343,9 @@ export function ExtrasView({ onCreateAccount, onToast }: ExtrasViewProps) {
               </button>
             </div>
             {[
-              { label: 'Dodatek Napisy PL (OpenSubtitles)', url: generatedModal.subtitlesManifestUrl },
-              { label: 'Dodatek Trakt (Do obejrzenia + Historia)', url: generatedModal.traktManifestUrl },
+              { label: '1 link — wszystko w jednym (zalecane)', url: generatedModal.allInOneManifestUrl },
+              { label: 'Osobno: Napisy PL (OpenSubtitles)', url: generatedModal.subtitlesManifestUrl },
+              { label: 'Osobno: Trakt (Do obejrzenia + Historia)', url: generatedModal.traktManifestUrl },
             ].map((entry) => (
               <div key={entry.url} className="space-y-1">
                 <div className="text-[11px] text-slate-300 font-medium">{entry.label}</div>

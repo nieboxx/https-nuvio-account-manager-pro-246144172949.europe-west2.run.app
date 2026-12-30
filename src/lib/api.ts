@@ -358,6 +358,7 @@ export const api = {
 
   generateAddonLink: (accountId: string, publicBaseUrl?: string) =>
     request<{
+      allInOneManifestUrl?: string;
       manifestUrl: string;
       iptvManifestUrl?: string;
       iptvM3uUrl?: string;

@@ -32,6 +32,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
   const [generatedModal, setGeneratedModal] = useState<{
     login: string;
     accountId: string;
+    allInOneManifestUrl?: string;
     manifestUrl: string;
     iptvManifestUrl?: string;
     iptvM3uUrl?: string;
@@ -132,6 +133,8 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
       setGeneratedModal({
         login: res.accountLogin,
         accountId: res.accountId,
+        allInOneManifestUrl:
+          res.allInOneManifestUrl || res.manifestUrl.replace(/\/manifest\.json$/, '/all/manifest.json'),
         manifestUrl: res.manifestUrl,
         iptvManifestUrl: res.iptvManifestUrl,
         iptvM3uUrl: res.iptvM3uUrl,
@@ -700,31 +703,58 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
               </div>
             )}
 
-            <div className="space-y-3">
-              <div>
-                <div className="text-[11px] font-medium text-slate-400 mb-1.5">
-                  Dodatek statusu abonamentu
-                </div>
-                <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                  <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                    {generatedModal.manifestUrl}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => void handleCopyUrl(generatedModal.manifestUrl)}
-                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white flex items-center justify-center gap-1.5 shrink-0"
-                  >
-                    {copiedUrl === generatedModal.manifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                    {copiedUrl === generatedModal.manifestUrl ? 'Skopiowano' : 'Kopiuj URL'}
-                  </button>
-                </div>
-              </div>
-
-              {(generatedModal.iptvManifestUrl || generatedModal.iptvM3uUrl) && (
-                <div className="space-y-2 pt-2 border-t border-[#1D2E4E]">
-                  <div className="text-[11px] font-medium text-slate-300">
-                    Dodatek Telewizji IPTV (z automatycznym odcięciem po wygaśnięciu)
+            <div className="space-y-3 max-h-[60vh] overflow-y-auto pr-1">
+              {generatedModal.allInOneManifestUrl && (
+                <div className="rounded-xl bg-[#0D1A33] border border-[#2563EB]/70 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-white">
+                      1 link — wszystko w jednym (zalecane)
+                    </span>
                   </div>
+                  <p className="text-[11px] text-slate-300 leading-relaxed">
+                    Wklej tylko ten jeden adres w Nuvio — zawiera jednocześnie status konta, IPTV (z ulubionymi), VOD, TMDB PL, TorBox PL, napisy PL i Trakt.
+                  </p>
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                    <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                      {generatedModal.allInOneManifestUrl}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyUrl(generatedModal.allInOneManifestUrl!)}
+                      className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white flex items-center justify-center gap-1.5 shrink-0"
+                    >
+                      {copiedUrl === generatedModal.allInOneManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                      {copiedUrl === generatedModal.allInOneManifestUrl ? 'Skopiowano' : 'Kopiuj 1 link'}
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <details className="rounded-lg border border-[#1D2E4E] bg-[#080F1D] p-3 space-y-3">
+                <summary className="text-xs font-medium text-slate-300 cursor-pointer select-none hover:text-white">
+                  Opcjonalnie: osobne linki dla poszczególnych modułów
+                </summary>
+
+                <div className="space-y-3 pt-2">
+                  <div>
+                    <div className="text-[11px] font-medium text-slate-400 mb-1.5">
+                      Dodatek statusu abonamentu
+                    </div>
+                    <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                      <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                        {generatedModal.manifestUrl}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyUrl(generatedModal.manifestUrl)}
+                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                      >
+                        {copiedUrl === generatedModal.manifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                        {copiedUrl === generatedModal.manifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                      </button>
+                    </div>
+                  </div>
+
                   {generatedModal.iptvManifestUrl && (
                     <div className="space-y-1">
                       <div className="text-[11px] text-[#60A5FA] font-medium">Nuvio TV (manifest.json)</div>
@@ -852,7 +882,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                     </div>
                   )}
                 </div>
-              )}
+              </details>
 
               {generatedModal.proxyLinks.length > 0 && (
                 <div className="space-y-2 pt-2 border-t border-[#1D2E4E]">
