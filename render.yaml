@@ -14,7 +14,7 @@ services:
       - key: PORT
         value: "3000"
       - key: ADDON_PUBLIC_URL
-        value: https://nuvio-account-timer-pro-1.onrender.com
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: FIREBASE_PROJECT_ID
