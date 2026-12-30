@@ -60,6 +60,13 @@ import {
   searchPolishSubtitles,
 } from '../services/subtitlesService.ts';
 import { fetchTraktList, isTraktConfigured } from '../services/traktService.ts';
+import {
+  getDebridlinkLibrary,
+  getDebridlinkStreamUrl,
+  isDebridlinkConfigured,
+  searchDebridlinkLibrary,
+  type DebridlinkTorrentItem,
+} from '../services/debridlinkService.ts';
 import { recordAddonUsageAndCheckLimit } from '../services/usageService.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
@@ -2879,9 +2886,225 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/trakt/catalog/:type/:id/:extra.json', resolveAddonToken, handleTraktCatalog);
 
   // =========================================================
+  // Subscription-gated Debrid-Link (PL) Cloud Addon
+  // =========================================================
+  function mapDebridlinkItemToMeta(item: DebridlinkTorrentItem, baseUrl: string, includeVideos = false) {
+    const primaryFile = item.videoFiles[0];
+    const sizeText = formatBytesPl(primaryFile?.sizeBytes || item.sizeBytes);
+    const metaId = `ndl:${item.id}`;
+    const meta: Record<string, unknown> = {
+      id: metaId,
+      type: 'other',
+      name: item.name,
+      poster: `${baseUrl}/addon/poster-active.png`,
+      background: `${baseUrl}/addon/banner.png`,
+      description: [
+        `Źródło: Chmura Debrid-Link · ${item.polishLabel} · ${item.qualityLabel} · ${sizeText}`,
+        item.downloadFinished ? 'Status: Gotowy do odtwarzania' : `Status: Pobieranie (${Math.round(item.progress * 100)}%)`,
+        item.hasPolishSubtitleFile ? 'Zawiera polskie napisy w paczce.' : '',
+        item.videoFiles.length > 1 ? `Liczba plików wideo: ${item.videoFiles.length}` : '',
+      ]
+        .filter(Boolean)
+        .join('\n'),
+      genres: [item.polishLabel, item.qualityLabel, 'Debrid-Link'].filter(Boolean),
+    };
+    if (includeVideos) {
+      meta.videos = item.videoFiles.map((vf, idx) => ({
+        id: `ndl:${item.id}:${vf.id}`,
+        title: vf.shortName,
+        season: vf.season ?? 1,
+        episode: vf.episode ?? idx + 1,
+        overview: `${formatBytesPl(vf.sizeBytes)}${vf.isPolishSubtitle ? ' · Polskie napisy' : ''}`,
+      }));
+    }
+    return meta;
+  }
+
+  router.get('/:token/debridlink/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(buildDebridlinkManifest(req.addonAccount!, baseUrl, req.addonToken!.tokenPrefix));
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  async function handleDebridlinkCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ metas: [buildBlockedProxyMeta(account, 'Nuvio Debrid-Link', baseUrl, 'other')] });
+        return;
+      }
+      if (!isDebridlinkConfigured()) {
+        res.json({ metas: [] });
+        return;
+      }
+
+      const catalogId = String(req.params.id || '');
+      const extra = parseStremioExtra(String(req.params.extra || ''));
+      const library = await getDebridlinkLibrary();
+      let filtered = library.filter((item) => item.videoFiles.length > 0);
+      if (catalogId === 'ndl-pl') {
+        filtered = filtered.filter((item) => item.polishTag !== 'none');
+      } else if (catalogId !== 'ndl-library') {
+        res.json({ metas: [] });
+        return;
+      }
+      if (extra.search) {
+        const needle = extra.search.toLowerCase();
+        filtered = filtered.filter(
+          (item) =>
+            item.name.toLowerCase().includes(needle) ||
+            item.videoFiles.some((vf) => vf.shortName.toLowerCase().includes(needle)),
+        );
+      }
+      const pageItems = filtered.slice(extra.skip, extra.skip + 20);
+      res.json({ metas: pageItems.map((item) => mapDebridlinkItemToMeta(item, baseUrl, false)) });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/debridlink/catalog/:type/:id.json', resolveAddonToken, handleDebridlinkCatalog);
+  router.get('/:token/debridlink/catalog/:type/:id/:extra.json', resolveAddonToken, handleDebridlinkCatalog);
+
+  async function handleDebridlinkMeta(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.json({ meta: buildBlockedProxyMeta(account, 'Nuvio Debrid-Link', baseUrl, 'other') });
+        return;
+      }
+      const rawId = decodeURIComponent(String(req.params.id || ''));
+      if (!isDebridlinkConfigured() || !rawId.startsWith('ndl:')) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      const torrentId = rawId.split(':')[1] || '';
+      const library = await getDebridlinkLibrary();
+      const item = library.find((entry) => entry.id === torrentId);
+      if (!item) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      res.json({ meta: mapDebridlinkItemToMeta(item, baseUrl, true) });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/debridlink/meta/:type/:id.json', resolveAddonToken, handleDebridlinkMeta);
+
+  async function buildDebridlinkStreamsForRequest(req: AddonRequest, baseUrl: string): Promise<Array<Record<string, unknown>>> {
+    if (!isDebridlinkConfigured()) return [];
+    const token = encodeURIComponent(req.params.token);
+    const type = String(req.params.type || 'movie');
+    const rawId = decodeURIComponent(String(req.params.id || ''));
+
+    if (rawId.startsWith('ndl:')) {
+      const parts = rawId.split(':');
+      const torrentId = parts[1] || '';
+      const explicitFileId = parts.length >= 3 ? parts[2] : null;
+      const library = await getDebridlinkLibrary();
+      const item = library.find((entry) => entry.id === torrentId);
+      if (!item) return [];
+      const filesToShow = explicitFileId ? item.videoFiles.filter((vf) => vf.id === explicitFileId) : item.videoFiles;
+      return filesToShow.map((vf) => ({
+        name: `Debrid-Link\n${item.qualityLabel} · ${item.polishLabel}`,
+        title: `${vf.shortName}\n${formatBytesPl(vf.sizeBytes)}${item.hasPolishSubtitleFile ? ' · Napisy PL w paczce' : ''}`,
+        url: `${baseUrl}/addon/${token}/debridlink/play/${encodeURIComponent(item.id)}/${encodeURIComponent(vf.id)}`,
+        behaviorHints: { notWebReady: false, filename: vf.shortName },
+      }));
+    }
+
+    let searchTitle = '';
+    let season: number | null = null;
+    let episode: number | null = null;
+    if ((rawId.startsWith('tt') || rawId.startsWith('tmdb:')) && isTmdbConfigured() && (type === 'movie' || type === 'series')) {
+      const parts = rawId.split(':');
+      if (rawId.startsWith('tt')) {
+        if (parts.length >= 3) {
+          season = Number(parts[1]) || null;
+          episode = Number(parts[2]) || null;
+        }
+        const meta = await fetchTmdbMeta(parts[0] || '', type).catch(() => null);
+        if (meta?.name) searchTitle = meta.name;
+      } else {
+        if (parts.length >= 4) {
+          season = Number(parts[2]) || null;
+          episode = Number(parts[3]) || null;
+        }
+        const meta = await fetchTmdbMeta(`tmdb:${parts[1]}`, type).catch(() => null);
+        if (meta?.name) searchTitle = meta.name;
+      }
+    }
+    if (!searchTitle) return [];
+
+    const matches = await searchDebridlinkLibrary({ query: searchTitle, season, episode });
+    return matches.map((lib) => ({
+      name: `Debrid-Link\n${lib.qualityLabel} · ${lib.polishLabel}`,
+      title: `[DEBRID-LINK] ${lib.fileName}\n${formatBytesPl(lib.sizeBytes)}${lib.hasPolishSubtitleFile ? ' · Napisy PL' : ''}`,
+      url: `${baseUrl}/addon/${token}/debridlink/play/${encodeURIComponent(lib.torrentId)}/${encodeURIComponent(lib.fileId)}`,
+      behaviorHints: { bingeGroup: `dl-${lib.torrentId}`, filename: lib.fileName },
+    }));
+  }
+
+  async function handleDebridlinkStream(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.setHeader('Cache-Control', 'no-store');
+      if (!isAccountActive(req.addonAccount!)) {
+        res.json({
+          streams: [
+            {
+              name: 'Nuvio Debrid-Link',
+              title: 'Abonament wygasł lub konto zostało zablokowane.',
+              externalUrl: baseUrl,
+            },
+          ],
+        });
+        return;
+      }
+      const streams = await buildDebridlinkStreamsForRequest(req, baseUrl);
+      res.json({ streams });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  router.get('/:token/debridlink/stream/:type/:id.json', resolveAddonToken, handleDebridlinkStream);
+
+  router.get('/:token/debridlink/play/:torrentId/:fileId', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      if (!isAccountActive(req.addonAccount!)) {
+        res.status(403).json({ error: 'Abonament wygasł lub konto zostało zablokowane.' });
+        return;
+      }
+      const streamUrl = await getDebridlinkStreamUrl(String(req.params.torrentId || ''), String(req.params.fileId || ''));
+      res.setHeader('Cache-Control', 'no-store');
+      res.redirect(302, streamUrl);
+    } catch (err) {
+      res.status(502).json({
+        error: err instanceof Error ? err.message : 'Nie udało się uruchomić strumienia Debrid-Link.',
+      });
+    }
+  });
+
+  // =========================================================
   // Unified All-in-One Addon (Single install URL for Nuvio)
   // Combines: Account Status, IPTV, VOD, TMDB PL, TorBox PL,
-  // Polish Subtitles (OpenSubtitles), and Trakt Sync
+  // Debrid-Link PL, Polish Subtitles (OpenSubtitles), and Trakt Sync
   // =========================================================
   router.get('/:token/all/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
     try {
@@ -2919,6 +3142,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           tmdbSeriesGenres: sg.map((g) => g.name),
           tmdbCustomLists: customLists,
           torboxConfigured: isTorboxConfigured(),
+          debridlinkConfigured: isDebridlinkConfigured(),
           subtitlesConfigured: isOpenSubtitlesConfigured(),
           traktConfigured: isTraktConfigured(),
         }),
@@ -2935,6 +3159,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     if (catalogId.startsWith('nvod-')) return handleVodCatalog(req, res, next);
     if (catalogId.startsWith('ntmdb-')) return handleTmdbCatalog(req, res, next);
     if (catalogId.startsWith('ntb-')) return handleTorboxCatalog(req, res, next);
+    if (catalogId.startsWith('ndl-')) return handleDebridlinkCatalog(req, res, next);
     if (catalogId.startsWith('ntrakt-')) return handleTraktCatalog(req, res, next);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ metas: [] });
@@ -2949,6 +3174,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     if (rawId.startsWith('niptv:')) return handleIptvMeta(req, res, next);
     if (rawId.startsWith('nvod:')) return handleVodMeta(req, res, next);
     if (rawId.startsWith('ntb:')) return handleTorboxMeta(req, res, next);
+    if (rawId.startsWith('ndl:')) return handleDebridlinkMeta(req, res, next);
     if (rawId.startsWith('tmdb:') || rawId.startsWith('tt')) return handleTmdbMeta(req, res, next);
     res.setHeader('Cache-Control', 'no-store');
     res.status(404).json({ meta: null });
@@ -2960,8 +3186,43 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     const rawId = decodeURIComponent(String(req.params.id || ''));
     if (rawId.startsWith('niptv:')) return handleIptvStream(req, res, next);
     if (rawId.startsWith('nvod:')) return handleVodStream(req, res, next);
-    if (rawId.startsWith('ntb:') || rawId.startsWith('tt') || rawId.startsWith('tmdb:')) {
-      return handleTorboxStream(req, res, next);
+    if (rawId.startsWith('ntb:')) return handleTorboxStream(req, res, next);
+    if (rawId.startsWith('ndl:')) return handleDebridlinkStream(req, res, next);
+    if (rawId.startsWith('tt') || rawId.startsWith('tmdb:')) {
+      if (!isDebridlinkConfigured()) {
+        return handleTorboxStream(req, res, next);
+      }
+      if (!isTorboxConfigured()) {
+        return handleDebridlinkStream(req, res, next);
+      }
+      // Merge both Debrid-Link library and TorBox streams in one response
+      try {
+        const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        if (!isAccountActive(req.addonAccount!)) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            streams: [
+              {
+                name: 'Nuvio All-in-One',
+                title: 'Abonament wygasł lub konto zostało zablokowane.',
+                externalUrl: baseUrl,
+              },
+            ],
+          });
+          return;
+        }
+        const dlStreams = await buildDebridlinkStreamsForRequest(req, baseUrl).catch(() => []);
+        const origJson = res.json.bind(res);
+        res.json = (payload: { streams?: Array<Record<string, unknown>> }) => {
+          const tbStreams = Array.isArray(payload?.streams) ? payload.streams : [];
+          return origJson({ streams: [...dlStreams, ...tbStreams] });
+        };
+        return handleTorboxStream(req, res, next);
+      } catch (err) {
+        next(err);
+        return;
+      }
     }
     res.setHeader('Cache-Control', 'no-store');
     res.json({ streams: [] });
@@ -3244,6 +3505,62 @@ export function buildTraktManifest(
   };
 }
 
+export function buildDebridlinkManifest(
+  account: Pick<AccountRecord, 'login' | 'status' | 'endDate'> | null,
+  baseUrl: string,
+  tokenPrefix: string,
+) {
+  const safeIdSuffix = tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'dl';
+  if (account) {
+    const isSuspended = account.status === 'suspended';
+    const isActive = account.status === 'active' && Date.parse(account.endDate) > Date.now();
+    if (!isActive) {
+      return {
+        id: `pro.nuvio.debridlink.${safeIdSuffix}.blocked`,
+        version: '1.0.0',
+        name: isSuspended ? '[ZABLOKOWANE] Nuvio Debrid-Link' : '[WYGASŁO] Nuvio Debrid-Link',
+        description: isSuspended
+          ? 'Dostęp do dodatku Debrid-Link został zablokowany przez administratora.'
+          : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}).`,
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: ['catalog', 'meta', 'stream'],
+        types: ['movie', 'series', 'other'],
+        idPrefixes: ['ndl:', 'tt', 'tmdb:'],
+        catalogs: [
+          {
+            type: 'other',
+            id: 'ndl-library',
+            name: isSuspended ? 'Debrid-Link zablokowany' : 'Debrid-Link wygasły',
+          },
+        ],
+      };
+    }
+  }
+  const shortRemaining = account ? formatRemainingShortPl(account.endDate, account.status) : 'Podgląd';
+  const extra = [
+    { name: 'search', isRequired: false },
+    { name: 'skip', isRequired: false },
+  ];
+  return {
+    id: `pro.nuvio.debridlink.${safeIdSuffix}`,
+    version: '1.0.0',
+    name: `Nuvio Debrid-Link PL • ${shortRemaining}`,
+    description:
+      'Chmura (Seedbox) Debrid-Link z priorytetem na Lektor PL, Dubbing PL i Napisy PL oraz bezpośrednim odtwarzaniem w Nuvio.',
+    logo: `${baseUrl}/addon/logo.png`,
+    background: `${baseUrl}/addon/banner.png`,
+    resources: ['catalog', 'meta', 'stream'],
+    types: ['movie', 'series', 'other'],
+    idPrefixes: ['ndl:', 'tt', 'tmdb:'],
+    catalogs: [
+      { type: 'other', id: 'ndl-library', name: 'Debrid-Link — Moje pliki', extra },
+      { type: 'other', id: 'ndl-pl', name: 'Debrid-Link — Lektor i napisy PL', extra },
+    ],
+    behaviorHints: { configurable: false, configurationRequired: false },
+  };
+}
+
 export function buildAllInOneManifest(opts: {
   account: Pick<AccountRecord, 'login' | 'status' | 'endDate'>;
   baseUrl: string;
@@ -3260,6 +3577,7 @@ export function buildAllInOneManifest(opts: {
   tmdbSeriesGenres: string[];
   tmdbCustomLists: Array<Pick<TmdbCustomListRecord, 'id' | 'name' | 'description' | 'contentType'>>;
   torboxConfigured: boolean;
+  debridlinkConfigured: boolean;
   subtitlesConfigured: boolean;
   traktConfigured: boolean;
 }) {
@@ -3275,12 +3593,12 @@ export function buildAllInOneManifest(opts: {
       name: isSuspended ? '[ZABLOKOWANE] Nuvio All-in-One' : '[WYGASŁO] Nuvio All-in-One',
       description: isSuspended
         ? 'Dostęp do wszystkich modułów Nuvio został zablokowany przez administratora.'
-        : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby przywrócić IPTV, VOD, katalogi, TorBox i napisy PL.`,
+        : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby przywrócić IPTV, VOD, katalogi, TorBox, Debrid-Link i napisy PL.`,
       logo: `${baseUrl}/addon/logo.png`,
       background: `${baseUrl}/addon/banner.png`,
       resources: ['catalog', 'meta', 'stream', 'subtitles'],
       types: ['movie', 'series', 'tv', 'other'],
-      idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:'],
+      idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:', 'ndl:'],
       catalogs: [
         {
           type: 'movie',
@@ -3448,6 +3766,29 @@ export function buildAllInOneManifest(opts: {
     activeModules.push('TorBox PL');
   }
 
+  // 5b) Debrid-Link PL (chmura Seedbox)
+  if (opts.debridlinkConfigured) {
+    const extra = [
+      { name: 'search', isRequired: false },
+      { name: 'skip', isRequired: false },
+    ];
+    catalogs.push(
+      {
+        type: 'other',
+        id: 'ndl-library',
+        name: 'Debrid-Link — Moje pliki',
+        extra,
+      },
+      {
+        type: 'other',
+        id: 'ndl-pl',
+        name: 'Debrid-Link — Lektor i napisy PL',
+        extra,
+      },
+    );
+    activeModules.push('Debrid-Link PL');
+  }
+
   // 6) Trakt (Watchlist + Historia)
   if (opts.traktConfigured) {
     const extra = [
@@ -3474,13 +3815,13 @@ export function buildAllInOneManifest(opts: {
     description: [
       `Jeden połączony dodatek dla konta ${account.login}. Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`,
       `Aktywne moduły: ${activeModules.join(' · ')}.`,
-      'Obsługuje też automatyczne napisy PL i źródła TorBox (Lektor PL > Dubbing PL > Napisy PL) po dodaniu kluczy API na serwerze.',
+      'Obsługuje też automatyczne napisy PL oraz źródła TorBox i Debrid-Link (Lektor PL > Dubbing PL > Napisy PL) po dodaniu kluczy API na serwerze.',
     ].join('\n'),
     logo: `${baseUrl}/addon/logo.png`,
     background: `${baseUrl}/addon/banner.png`,
     resources: ['catalog', 'meta', 'stream', 'subtitles'],
     types: ['movie', 'series', 'tv', 'other'],
-    idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:'],
+    idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:', 'ndl:'],
     catalogs,
     behaviorHints: {
       configurable: false,

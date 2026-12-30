@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Clapperboard,
+  Cloud,
   HardDrive,
   Sparkles,
   History,
@@ -46,6 +47,7 @@ import { IptvView } from './components/views/IptvView';
 import { VodView } from './components/views/VodView';
 import { TmdbView } from './components/views/TmdbView';
 import { TorboxView } from './components/views/TorboxView';
+import { DebridlinkView } from './components/views/DebridlinkView';
 import { ExtrasView } from './components/views/ExtrasView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
@@ -60,6 +62,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'vod', label: 'Filmy i Seriale VOD', icon: Clapperboard },
   { id: 'tmdb', label: 'Katalog TMDB (PL)', icon: Sparkles },
   { id: 'torbox', label: 'TorBox (PL)', icon: HardDrive },
+  { id: 'debridlink', label: 'Debrid-Link (PL)', icon: Cloud },
   { id: 'extras', label: 'Napisy PL i Trakt', icon: Languages },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
@@ -646,6 +649,13 @@ export default function App() {
 
           {activeTab === 'torbox' && (
             <TorboxView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'debridlink' && (
+            <DebridlinkView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
               onToast={showToast}
             />

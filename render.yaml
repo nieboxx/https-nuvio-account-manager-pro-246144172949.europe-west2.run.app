@@ -23,6 +23,8 @@ services:
         sync: false
       - key: TORBOX_API_KEY
         sync: false
+      - key: DEBRIDLINK_API_KEY
+        sync: false
       - key: OPENSUBTITLES_API_KEY
         sync: false
       - key: TRAKT_CLIENT_ID

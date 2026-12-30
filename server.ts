@@ -1897,6 +1897,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       vodManifestUrl: `${baseUrl}/addon/${rawToken}/vod/manifest.json`,
       tmdbManifestUrl: `${baseUrl}/addon/${rawToken}/tmdb/manifest.json`,
       torboxManifestUrl: `${baseUrl}/addon/${rawToken}/torbox/manifest.json`,
+      debridlinkManifestUrl: `${baseUrl}/addon/${rawToken}/debridlink/manifest.json`,
       subtitlesManifestUrl: `${baseUrl}/addon/${rawToken}/subtitles/manifest.json`,
       traktManifestUrl: `${baseUrl}/addon/${rawToken}/trakt/manifest.json`,
       xtream: {

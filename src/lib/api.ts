@@ -9,6 +9,8 @@ import type {
   AuthStatus,
   DashboardResponse,
   DashboardStats,
+  DebridlinkAccountStatus,
+  DebridlinkTorrentItem,
   IptvChannel,
   IptvPlaylist,
   IptvSummary,
@@ -366,6 +368,7 @@ export const api = {
       vodManifestUrl?: string;
       tmdbManifestUrl?: string;
       torboxManifestUrl?: string;
+      debridlinkManifestUrl?: string;
       subtitlesManifestUrl?: string;
       traktManifestUrl?: string;
       xtream?: {
@@ -1108,4 +1111,47 @@ export const api = {
 
   previewTraktManifest: () =>
     request<{ configured: boolean; manifest: Record<string, unknown> }>('/api/trakt/preview'),
+
+  // Debrid-Link (PL)
+  getDebridlinkStatus: (refresh = false) =>
+    request<DebridlinkAccountStatus & { serverTime: string }>(
+      `/api/debridlink/status${refresh ? '?refresh=true' : ''}`,
+    ),
+
+  getDebridlinkLibrary: (params: { search?: string; plOnly?: boolean; refresh?: boolean } = {}) => {
+    const qs = new URLSearchParams();
+    if (params.search) qs.set('search', params.search);
+    if (params.plOnly) qs.set('plOnly', 'true');
+    if (params.refresh) qs.set('refresh', 'true');
+    const suffix = qs.toString() ? `?${qs.toString()}` : '';
+    return request<{
+      configured: boolean;
+      items: DebridlinkTorrentItem[];
+      total: number;
+      plCount: number;
+      serverTime: string;
+    }>(`/api/debridlink/library${suffix}`);
+  },
+
+  addDebridlinkMagnet: (magnet: string) =>
+    request<{ torrentId: string | null; hash: string; detail: string; serverTime: string }>(
+      '/api/debridlink/torrents',
+      {
+        method: 'POST',
+        body: JSON.stringify({ magnet }),
+      },
+    ),
+
+  deleteDebridlinkTorrent: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/debridlink/torrents/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  previewDebridlinkManifest: () =>
+    request<{
+      configured: boolean;
+      manifest: Record<string, unknown>;
+      effectiveBaseUrl: string;
+    }>('/api/debridlink/preview'),
 };

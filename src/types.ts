@@ -411,6 +411,52 @@ export interface TorboxSearchCandidate {
   episode: number | null;
 }
 
+export interface DebridlinkAccountStatus {
+  configured: boolean;
+  reachable: boolean;
+  message: string;
+  accountType: number | null;
+  planLabel: string;
+  isPremium: boolean;
+  premiumExpiresAt: string | null;
+  points: number;
+  accountHint: string | null;
+  activeTorrentsCount: number;
+  plReadyCount: number;
+}
+
+export interface DebridlinkFileEntry {
+  id: string;
+  name: string;
+  shortName: string;
+  sizeBytes: number;
+  isVideo: boolean;
+  isSubtitle: boolean;
+  isPolishSubtitle: boolean;
+  polishTag: TorboxPolishTag;
+  season: number | null;
+  episode: number | null;
+  hasDownloadUrl: boolean;
+}
+
+export interface DebridlinkTorrentItem {
+  id: string;
+  hash: string;
+  name: string;
+  sizeBytes: number;
+  downloadFinished: boolean;
+  progress: number;
+  createdAt: string;
+  polishTag: TorboxPolishTag;
+  polishTags: TorboxPolishTag[];
+  polishLabel: string;
+  qualityLabel: string;
+  resolutionRank: number;
+  videoFiles: DebridlinkFileEntry[];
+  subtitleFiles: DebridlinkFileEntry[];
+  hasPolishSubtitleFile: boolean;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
@@ -420,6 +466,7 @@ export type ActiveTab =
   | 'vod'
   | 'tmdb'
   | 'torbox'
+  | 'debridlink'
   | 'extras'
   | 'tools'
   | 'addon'

@@ -35,7 +35,15 @@ import {
 import { fetchTmdbMeta, isTmdbConfigured } from '../services/tmdbService.ts';
 import { getUsageSummary } from '../services/usageService.ts';
 import {
+  addDebridlinkMagnet,
+  deleteDebridlinkTorrent,
+  getDebridlinkAccountStatus,
+  getDebridlinkLibrary,
+  isDebridlinkConfigured,
+} from '../services/debridlinkService.ts';
+import {
   buildAddonBaseUrl,
+  buildDebridlinkManifest,
   buildSubtitlesManifest,
   buildTraktManifest,
   resolveSavedAddonPublicUrl,
@@ -668,6 +676,91 @@ export function createExtrasRouter({ db, getActor }: ExtrasRouterDeps) {
       res.json({
         configured: isTraktConfigured(),
         manifest: buildTraktManifest(null, baseUrl, 'preview'),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // =========================================================
+  // 7. Debrid-Link (PL) Cloud / Seedbox
+  // =========================================================
+  router.get('/debridlink/status', requireAdmin, async (req: AuthRequest, res, next) => {
+    try {
+      const refresh = req.query.refresh === 'true';
+      const status = await getDebridlinkAccountStatus(refresh);
+      res.json({ ...status, serverTime: new Date().toISOString() });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.get('/debridlink/library', requireAdmin, async (req: AuthRequest, res, next) => {
+    try {
+      if (!isDebridlinkConfigured()) {
+        res.json({ configured: false, items: [], total: 0, plCount: 0, serverTime: new Date().toISOString() });
+        return;
+      }
+      const refresh = req.query.refresh === 'true';
+      const search = typeof req.query.search === 'string' ? req.query.search.trim().toLowerCase() : '';
+      const plOnly = req.query.plOnly === 'true';
+      const all = await getDebridlinkLibrary(refresh);
+      let items = all;
+      if (plOnly) items = items.filter((i) => i.polishTag !== 'none');
+      if (search) {
+        items = items.filter(
+          (i) => i.name.toLowerCase().includes(search) || i.videoFiles.some((vf) => vf.shortName.toLowerCase().includes(search)),
+        );
+      }
+      res.json({
+        configured: true,
+        items,
+        total: all.length,
+        plCount: all.filter((i) => i.polishTag !== 'none').length,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  router.post('/debridlink/torrents', requireAdmin, async (req: AuthRequest, res, next) => {
+    try {
+      if (!isDebridlinkConfigured()) {
+        res.status(400).json({ error: 'Najpierw ustaw zmienną DEBRIDLINK_API_KEY na serwerze.' });
+        return;
+      }
+      const magnet = typeof req.body?.magnet === 'string' ? req.body.magnet.trim() : '';
+      const result = await addDebridlinkMagnet(magnet);
+      res.status(201).json({ ...result, serverTime: new Date().toISOString() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Nie udało się dodać linku magnet.' });
+      void next;
+    }
+  });
+
+  router.delete('/debridlink/torrents/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+    try {
+      if (!isDebridlinkConfigured()) {
+        res.status(400).json({ error: 'Najpierw ustaw zmienną DEBRIDLINK_API_KEY na serwerze.' });
+        return;
+      }
+      await deleteDebridlinkTorrent(String(req.params.id || ''));
+      res.json({ ok: true, serverTime: new Date().toISOString() });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Nie udało się usunąć torrenta.' });
+      void next;
+    }
+  });
+
+  router.get('/debridlink/preview', requireAdmin, async (req: AuthRequest, res, next) => {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      res.json({
+        configured: isDebridlinkConfigured(),
+        manifest: buildDebridlinkManifest(null, baseUrl, 'preview'),
+        effectiveBaseUrl: baseUrl,
       });
     } catch (err) {
       next(err);
