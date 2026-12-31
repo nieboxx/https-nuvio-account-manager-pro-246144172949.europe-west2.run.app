@@ -710,11 +710,11 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                 <div className="rounded-xl bg-[#0D1A33] border border-[#2563EB]/70 p-3.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-white">
-                      1 wspólny link do wszystkich dodatków (All-in-One)
+                      1 wspólny link AIO & Stream (All-in-One)
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Wklej tylko ten jeden adres w Nuvio — łączy status konta, IPTV (z ulubionymi), VOD, TMDB PL, TorBox PL i Debrid-Link PL (z plakatami z TMDB) oraz podłączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata).
+                    Wklej tylko ten jeden adres w Nuvio — łączy status konta oraz wyłącznie podłączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata) z pamięcią podręczną dla maksymalnej stabilności.
                   </p>
                   <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
                     <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
@@ -756,115 +756,6 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                       </button>
                     </div>
                   </div>
-
-                  {generatedModal.iptvManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Nuvio TV (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.iptvManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.iptvManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.iptvManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.iptvManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.iptvM3uUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Playlista M3U (VLC / TiviMate)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.iptvM3uUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.iptvM3uUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.iptvM3uUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.iptvM3uUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.vodManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Filmy i Seriale VOD (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.vodManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.vodManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.vodManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.vodManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.tmdbManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Katalog TMDB PL (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.tmdbManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.tmdbManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.tmdbManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.tmdbManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.torboxManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">TorBox PL — Chmura + wyszukiwanie (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.torboxManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.torboxManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.torboxManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.torboxManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.debridlinkManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Debrid-Link PL — Chmura Seedbox + plakaty TMDB (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.debridlinkManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.debridlinkManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.debridlinkManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.debridlinkManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
                 </div>
               </details>
 

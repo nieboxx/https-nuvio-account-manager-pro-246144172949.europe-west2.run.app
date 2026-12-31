@@ -1,10 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
-  Clapperboard,
-  Cloud,
-  HardDrive,
-  Sparkles,
   History,
   KeyRound,
   LayoutDashboard,
@@ -15,7 +11,6 @@ import {
   Puzzle,
   Settings,
   SlidersHorizontal,
-  Tv,
   Users,
   X,
 } from 'lucide-react';
@@ -42,11 +37,6 @@ import { HistoryView } from './components/views/HistoryView';
 import { NotificationsView } from './components/views/NotificationsView';
 import { ApiView } from './components/views/ApiView';
 import { AddonView } from './components/views/AddonView';
-import { IptvView } from './components/views/IptvView';
-import { VodView } from './components/views/VodView';
-import { TmdbView } from './components/views/TmdbView';
-import { TorboxView } from './components/views/TorboxView';
-import { DebridlinkView } from './components/views/DebridlinkView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -56,11 +46,6 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'accounts', label: 'Konta', icon: Users },
   { id: 'history', label: 'Historia', icon: History },
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
-  { id: 'iptv', label: 'Telewizja IPTV', icon: Tv },
-  { id: 'vod', label: 'Filmy i Seriale VOD', icon: Clapperboard },
-  { id: 'tmdb', label: 'Katalog TMDB (PL)', icon: Sparkles },
-  { id: 'torbox', label: 'TorBox (PL)', icon: HardDrive },
-  { id: 'debridlink', label: 'Debrid-Link (PL)', icon: Cloud },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
@@ -653,41 +638,6 @@ export default function App() {
 
           {activeTab === 'notifications' && (
             <NotificationsView onUnreadCountChange={setUnreadNotifications} />
-          )}
-
-          {activeTab === 'iptv' && (
-            <IptvView
-              onCreateAccount={() => setAccountModal({ mode: 'create' })}
-              onToast={showToast}
-            />
-          )}
-
-          {activeTab === 'vod' && (
-            <VodView
-              onCreateAccount={() => setAccountModal({ mode: 'create' })}
-              onToast={showToast}
-            />
-          )}
-
-          {activeTab === 'tmdb' && (
-            <TmdbView
-              onCreateAccount={() => setAccountModal({ mode: 'create' })}
-              onToast={showToast}
-            />
-          )}
-
-          {activeTab === 'torbox' && (
-            <TorboxView
-              onCreateAccount={() => setAccountModal({ mode: 'create' })}
-              onToast={showToast}
-            />
-          )}
-
-          {activeTab === 'debridlink' && (
-            <DebridlinkView
-              onCreateAccount={() => setAccountModal({ mode: 'create' })}
-              onToast={showToast}
-            />
           )}
 
           {activeTab === 'tools' && <ToolsView onToast={showToast} />}

@@ -3142,14 +3142,40 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   });
 
   // =========================================================
-  // Unified All-in-One Addon (Single install URL for Nuvio)
-  // Combines: Account Status, IPTV, VOD, TMDB PL, TorBox PL,
-  // Debrid-Link PL, and enabled external addons (AIOStreams, AIOMetadata, etc.)
+  // Unified All-in-One Addon (Single stable AIO & Stream URL)
+  // Serves Account Status + enabled external addons (AIOStreams, AIOMetadata, etc.)
+  // with bounded caching to keep responses fast and avoid upstream rate limits.
   // =========================================================
   const proxyManifestCache = new Map<
     string,
     { expiresAt: number; manifest: Record<string, unknown> | null; upstreamBaseUrl: string }
   >();
+  const proxyResourceCache = new Map<string, { expiresAt: number; value: unknown }>();
+  const MAX_PROXY_RESOURCE_CACHE = 400;
+
+  function getCachedProxyResource<T>(key: string): T | null {
+    const entry = proxyResourceCache.get(key);
+    if (!entry) return null;
+    if (entry.expiresAt <= Date.now()) {
+      proxyResourceCache.delete(key);
+      return null;
+    }
+    return entry.value as T;
+  }
+
+  function setCachedProxyResource(key: string, value: unknown, ttlMs: number) {
+    if (proxyResourceCache.size >= MAX_PROXY_RESOURCE_CACHE) {
+      const now = Date.now();
+      for (const [k, v] of proxyResourceCache.entries()) {
+        if (v.expiresAt <= now) proxyResourceCache.delete(k);
+      }
+      if (proxyResourceCache.size >= MAX_PROXY_RESOURCE_CACHE) {
+        const oldest = proxyResourceCache.keys().next().value;
+        if (oldest !== undefined) proxyResourceCache.delete(oldest);
+      }
+    }
+    proxyResourceCache.set(key, { expiresAt: Date.now() + ttlMs, value });
+  }
 
   async function loadEnabledProxyManifests(): Promise<
     Array<{
@@ -3176,7 +3202,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         if (cached && cached.expiresAt > Date.now() && cached.upstreamBaseUrl === validated.upstreamBaseUrl) {
           manifest = cached.manifest;
         } else {
-          const fetched = await fetchUpstreamJson(validated.manifestUrl, 3500);
+          const fetched = await fetchUpstreamJson(validated.manifestUrl, 4500);
           manifest =
             fetched.ok && fetched.data && typeof fetched.data === 'object'
               ? (fetched.data as Record<string, unknown>)
@@ -3205,38 +3231,54 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     type: string,
     rawId: string,
   ): Promise<Array<Record<string, unknown>>> {
+    const cacheKey = `stream:${type}:${rawId}`;
+    const cached = getCachedProxyResource<Array<Record<string, unknown>>>(cacheKey);
+    if (cached) return cached;
+
     const loaded = await loadEnabledProxyManifests();
     const streamProxies = loaded.filter(
       (entry) => entry.upstreamBaseUrl && (entry.resources.size === 0 || entry.resources.has('stream')),
     );
     if (streamProxies.length === 0) return [];
+    let anySucceeded = false;
     const results = await Promise.all(
       streamProxies.map(async (entry) => {
         const targetUrl = `${entry.upstreamBaseUrl}/stream/${encodeURIComponent(type)}/${encodeURIComponent(rawId)}.json`;
-        const fetched = await fetchUpstreamJson(targetUrl, 6000);
+        const fetched = await fetchUpstreamJson(targetUrl, 8000);
         if (!fetched.ok || !fetched.data || typeof fetched.data !== 'object') return [];
+        anySucceeded = true;
         const streams = (fetched.data as { streams?: unknown }).streams;
         return Array.isArray(streams) ? (streams as Array<Record<string, unknown>>) : [];
       }),
     );
-    return results.flat();
+    const merged = results.flat();
+    if (anySucceeded && merged.length > 0) {
+      setCachedProxyResource(cacheKey, merged, 45 * 1000);
+    }
+    return merged;
   }
 
   async function fetchExternalMetaFallback(
     type: string,
     rawId: string,
   ): Promise<Record<string, unknown> | null> {
+    const cacheKey = `meta:${type}:${rawId}`;
+    const cached = getCachedProxyResource<Record<string, unknown>>(cacheKey);
+    if (cached) return cached;
+
     const loaded = await loadEnabledProxyManifests();
     const metaProxies = loaded.filter(
       (entry) => entry.upstreamBaseUrl && (entry.resources.size === 0 || entry.resources.has('meta')),
     );
     for (const entry of metaProxies) {
       const targetUrl = `${entry.upstreamBaseUrl}/meta/${encodeURIComponent(type)}/${encodeURIComponent(rawId)}.json`;
-      const fetched = await fetchUpstreamJson(targetUrl, 5000);
+      const fetched = await fetchUpstreamJson(targetUrl, 6000);
       if (fetched.ok && fetched.data && typeof fetched.data === 'object') {
         const meta = (fetched.data as { meta?: unknown }).meta;
         if (meta && typeof meta === 'object') {
-          return meta as Record<string, unknown>;
+          const obj = meta as Record<string, unknown>;
+          setCachedProxyResource(cacheKey, obj, 10 * 60 * 1000);
+          return obj;
         }
       }
     }
@@ -3245,20 +3287,8 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
   router.get('/:token/all/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
     try {
-      const tmdbReady = isTmdbConfigured();
-      const [savedPublicUrl, iptvSummary, vodSummary, customLists, mg, sg, loadedProxies] = await Promise.all([
+      const [savedPublicUrl, loadedProxies] = await Promise.all([
         resolveSavedAddonPublicUrl(db),
-        getEnabledIptvGroupsAndCount(),
-        getEnabledVodSummary(),
-        tmdbReady
-          ? db
-              .select()
-              .from(tmdbCustomLists)
-              .where(eq(tmdbCustomLists.isEnabled, true))
-              .orderBy(asc(tmdbCustomLists.sortOrder), asc(tmdbCustomLists.createdAt))
-          : Promise.resolve([]),
-        tmdbReady ? getTmdbGenres('movie').catch(() => []) : Promise.resolve([]),
-        tmdbReady ? getTmdbGenres('series').catch(() => []) : Promise.resolve([]),
         loadEnabledProxyManifests().catch(() => []),
       ]);
       const externalCatalogs: Array<Record<string, unknown>> = [];
@@ -3274,7 +3304,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           }
         }
         const rawCatalogs = Array.isArray(manifest?.catalogs) ? manifest!.catalogs : [];
-        for (const cat of rawCatalogs.slice(0, 15)) {
+        for (const cat of rawCatalogs.slice(0, 30)) {
           if (!cat || typeof cat !== 'object') continue;
           const c = cat as Record<string, unknown>;
           const catType = typeof c.type === 'string' ? c.type : 'movie';
@@ -3295,21 +3325,6 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           account: req.addonAccount!,
           baseUrl,
           tokenPrefix: req.addonToken!.tokenPrefix,
-          iptvGroups: iptvSummary.groups,
-          iptvTotalChannels: iptvSummary.totalChannels,
-          iptvFavoritesCount: iptvSummary.favoritesCount,
-          vodMovieGenres: vodSummary.movieGenres,
-          vodSeriesGenres: vodSummary.seriesGenres,
-          vodMovieCount: vodSummary.movieCount,
-          vodSeriesCount: vodSummary.seriesCount,
-          tmdbConfigured: tmdbReady,
-          tmdbMovieGenres: mg.map((g) => g.name),
-          tmdbSeriesGenres: sg.map((g) => g.name),
-          tmdbCustomLists: customLists,
-          torboxConfigured: isTorboxConfigured(),
-          debridlinkConfigured: isDebridlinkConfigured(),
-          subtitlesConfigured: isOpenSubtitlesConfigured(),
-          traktConfigured: isTraktConfigured(),
           externalAddonNames: externalNames,
           externalCatalogs,
           extraIdPrefixes: Array.from(extraIdPrefixes),
@@ -3322,6 +3337,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
   async function handleUnifiedCatalog(req: AddonRequest, res: Response, next: NextFunction) {
     const catalogId = decodeURIComponent(String(req.params.id || ''));
+    if (catalogId === 'nmp-status') return handleCatalog(req, res, next);
     if (catalogId.startsWith('npx:')) {
       try {
         if (!isAccountActive(req.addonAccount!)) {
@@ -3339,6 +3355,16 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         }
         const proxyId = catalogId.slice(firstSep + 1, secondSep);
         const upstreamCatalogId = catalogId.slice(secondSep + 1);
+        const type = String(req.params.type || 'movie');
+        const extraParam = req.params.extra ? String(req.params.extra) : '';
+        const cacheKey = `cat:${proxyId}:${type}:${upstreamCatalogId}:${extraParam}`;
+        const cached = getCachedProxyResource<Record<string, unknown>>(cacheKey);
+        if (cached) {
+          res.setHeader('Cache-Control', 'no-store');
+          res.json(cached);
+          return;
+        }
+
         const [proxyRow] = await db
           .select()
           .from(proxiedAddons)
@@ -3353,24 +3379,21 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           res.json({ metas: [] });
           return;
         }
-        const type = encodeURIComponent(String(req.params.type || 'movie'));
-        const extraRaw = req.params.extra ? `/${encodeURIComponent(String(req.params.extra))}` : '';
-        const targetUrl = `${validated.upstreamBaseUrl}/catalog/${type}/${encodeURIComponent(upstreamCatalogId)}${extraRaw}.json`;
+        const extraRaw = extraParam ? `/${encodeURIComponent(extraParam)}` : '';
+        const targetUrl = `${validated.upstreamBaseUrl}/catalog/${encodeURIComponent(type)}/${encodeURIComponent(upstreamCatalogId)}${extraRaw}.json`;
         const fetched = await fetchUpstreamJson(targetUrl, 8000);
         res.setHeader('Cache-Control', 'no-store');
-        res.json(fetched.ok && fetched.data ? fetched.data : { metas: [] });
+        if (fetched.ok && fetched.data && typeof fetched.data === 'object') {
+          setCachedProxyResource(cacheKey, fetched.data, 2 * 60 * 1000);
+          res.json(fetched.data);
+          return;
+        }
+        res.json({ metas: [] });
       } catch (err) {
         next(err);
       }
       return;
     }
-    if (catalogId === 'nmp-status') return handleCatalog(req, res, next);
-    if (catalogId.startsWith('niptv-')) return handleIptvCatalog(req, res, next);
-    if (catalogId.startsWith('nvod-')) return handleVodCatalog(req, res, next);
-    if (catalogId.startsWith('ntmdb-')) return handleTmdbCatalog(req, res, next);
-    if (catalogId.startsWith('ntb-')) return handleTorboxCatalog(req, res, next);
-    if (catalogId.startsWith('ndl-')) return handleDebridlinkCatalog(req, res, next);
-    if (catalogId.startsWith('ntrakt-')) return handleTraktCatalog(req, res, next);
     res.setHeader('Cache-Control', 'no-store');
     res.json({ metas: [] });
   }
@@ -3382,48 +3405,24 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     const rawId = decodeURIComponent(String(req.params.id || ''));
     const type = String(req.params.type || 'movie');
     if (rawId.startsWith('nmp:')) return handleStatusMeta(req, res, next);
-    if (rawId.startsWith('niptv:')) return handleIptvMeta(req, res, next);
-    if (rawId.startsWith('nvod:')) return handleVodMeta(req, res, next);
-    if (rawId.startsWith('ntb:')) return handleTorboxMeta(req, res, next);
-    if (rawId.startsWith('ndl:')) return handleDebridlinkMeta(req, res, next);
-    if (rawId.startsWith('tmdb:') || rawId.startsWith('tt')) {
-      if (isTmdbConfigured()) {
-        return handleTmdbMeta(req, res, next);
-      }
-      // Fallback to external metadata proxy (e.g. AIOMetadata) when TMDB_API_KEY is unset
-      try {
-        if (!isAccountActive(req.addonAccount!)) {
-          const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
-          const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
-          res.setHeader('Cache-Control', 'no-store');
-          res.json({ meta: buildBlockedProxyMeta(req.addonAccount!, 'Nuvio All-in-One', baseUrl, type) });
-          return;
-        }
-        const extMeta = await fetchExternalMetaFallback(type, rawId);
-        res.setHeader('Cache-Control', 'no-store');
-        if (extMeta) {
-          res.json({ meta: extMeta });
-        } else {
-          res.status(404).json({ meta: null });
-        }
-      } catch (err) {
-        next(err);
-      }
-      return;
-    }
-    // Custom ID prefixes from external metadata addons (e.g. AIOMetadata)
     try {
+      if (!isAccountActive(req.addonAccount!)) {
+        const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ meta: buildBlockedProxyMeta(req.addonAccount!, 'Nuvio All-in-One', baseUrl, type) });
+        return;
+      }
       const extMeta = await fetchExternalMetaFallback(type, rawId);
       res.setHeader('Cache-Control', 'no-store');
       if (extMeta) {
         res.json({ meta: extMeta });
         return;
       }
-    } catch {
-      // fall through
+      res.status(404).json({ meta: null });
+    } catch (err) {
+      next(err);
     }
-    res.setHeader('Cache-Control', 'no-store');
-    res.status(404).json({ meta: null });
   }
 
   router.get('/:token/all/meta/:type/:id.json', resolveAddonToken, handleUnifiedMeta);
@@ -3431,15 +3430,10 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   async function handleUnifiedStream(req: AddonRequest, res: Response, next: NextFunction) {
     const rawId = decodeURIComponent(String(req.params.id || ''));
     const type = String(req.params.type || 'movie');
-    if (rawId.startsWith('niptv:')) return handleIptvStream(req, res, next);
-    if (rawId.startsWith('nvod:')) return handleVodStream(req, res, next);
-    if (rawId.startsWith('ntb:')) return handleTorboxStream(req, res, next);
-    if (rawId.startsWith('ndl:')) return handleDebridlinkStream(req, res, next);
-    // Merge Debrid-Link PL + TorBox PL + enabled external stream proxies (e.g. AIOStreams)
     try {
-      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
-      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
       if (!isAccountActive(req.addonAccount!)) {
+        const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
         res.setHeader('Cache-Control', 'no-store');
         res.json({
           streams: [
@@ -3452,23 +3446,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         });
         return;
       }
-      const isMediaId = rawId.startsWith('tt') || rawId.startsWith('tmdb:');
-      const [dlStreams, externalStreams] = await Promise.all([
-        isMediaId && isDebridlinkConfigured()
-          ? buildDebridlinkStreamsForRequest(req, baseUrl).catch(() => [])
-          : Promise.resolve([]),
-        fetchMergedExternalStreams(type, rawId).catch(() => []),
-      ]);
-      if (isMediaId && isTorboxConfigured()) {
-        const origJson = res.json.bind(res);
-        res.json = (payload: { streams?: Array<Record<string, unknown>> }) => {
-          const tbStreams = Array.isArray(payload?.streams) ? payload.streams : [];
-          return origJson({ streams: [...dlStreams, ...tbStreams, ...externalStreams] });
-        };
-        return handleTorboxStream(req, res, next);
-      }
+      const externalStreams = await fetchMergedExternalStreams(type, rawId).catch(() => []);
       res.setHeader('Cache-Control', 'no-store');
-      res.json({ streams: [...dlStreams, ...externalStreams] });
+      res.json({ streams: externalStreams });
     } catch (err) {
       next(err);
     }
@@ -3813,21 +3793,21 @@ export function buildAllInOneManifest(opts: {
   account: Pick<AccountRecord, 'login' | 'status' | 'endDate'>;
   baseUrl: string;
   tokenPrefix: string;
-  iptvGroups: string[];
-  iptvTotalChannels: number;
-  iptvFavoritesCount: number;
-  vodMovieGenres: string[];
-  vodSeriesGenres: string[];
-  vodMovieCount: number;
-  vodSeriesCount: number;
-  tmdbConfigured: boolean;
-  tmdbMovieGenres: string[];
-  tmdbSeriesGenres: string[];
-  tmdbCustomLists: Array<Pick<TmdbCustomListRecord, 'id' | 'name' | 'description' | 'contentType'>>;
-  torboxConfigured: boolean;
-  debridlinkConfigured: boolean;
-  subtitlesConfigured: boolean;
-  traktConfigured: boolean;
+  iptvGroups?: string[];
+  iptvTotalChannels?: number;
+  iptvFavoritesCount?: number;
+  vodMovieGenres?: string[];
+  vodSeriesGenres?: string[];
+  vodMovieCount?: number;
+  vodSeriesCount?: number;
+  tmdbConfigured?: boolean;
+  tmdbMovieGenres?: string[];
+  tmdbSeriesGenres?: string[];
+  tmdbCustomLists?: Array<Pick<TmdbCustomListRecord, 'id' | 'name' | 'description' | 'contentType'>>;
+  torboxConfigured?: boolean;
+  debridlinkConfigured?: boolean;
+  subtitlesConfigured?: boolean;
+  traktConfigured?: boolean;
   externalAddonNames?: string[];
   externalCatalogs?: Array<Record<string, unknown>>;
   extraIdPrefixes?: string[];
@@ -3840,16 +3820,16 @@ export function buildAllInOneManifest(opts: {
   if (!isActive) {
     return {
       id: `pro.nuvio.all.${safeIdSuffix}.blocked`,
-      version: '1.0.0',
-      name: isSuspended ? '[ZABLOKOWANE] Nuvio All-in-One' : '[WYGASŁO] Nuvio All-in-One',
+      version: '2.0.0',
+      name: isSuspended ? '[ZABLOKOWANE] Nuvio AIO & Stream' : '[WYGASŁO] Nuvio AIO & Stream',
       description: isSuspended
-        ? 'Dostęp do wszystkich modułów Nuvio został zablokowany przez administratora.'
-        : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby przywrócić IPTV, VOD, katalogi, TorBox, Debrid-Link oraz podłączone dodatki (AIOStreams, AIOMetadata).`,
+        ? 'Dostęp do połączonych dodatków AIO i Stream został zablokowany przez administratora.'
+        : `Abonament konta ${account.login} wygasł (${formatDatePl(account.endDate)}). Odnów dostęp, aby przywrócić listę AIO i Stream.`,
       logo: `${baseUrl}/addon/logo.png`,
       background: `${baseUrl}/addon/banner.png`,
       resources: ['catalog', 'meta', 'stream'],
-      types: ['movie', 'series', 'tv', 'other'],
-      idPrefixes: ['nmp:', 'niptv:', 'nvod:', 'tmdb:', 'tt', 'ntb:', 'ndl:'],
+      types: ['movie', 'series', 'other'],
+      idPrefixes: ['nmp:', 'tt', 'tmdb:'],
       catalogs: [
         {
           type: 'movie',
@@ -3865,185 +3845,19 @@ export function buildAllInOneManifest(opts: {
   const catalogs: Array<Record<string, unknown>> = [];
   const activeModules: string[] = ['Status konta'];
 
-  // 1) Status abonamentu
+  // 1) Status abonamentu (lekka karta informacyjna bez zapytań zewnętrznych)
   catalogs.push({
     type: 'movie',
     id: 'nmp-status',
     name: `Pozostały czas: ${shortRemaining}`,
   });
 
-  // 2) Telewizja IPTV (+ ulubione)
-  if (opts.iptvTotalChannels > 0) {
-    const cleanGroups = Array.from(new Set(opts.iptvGroups.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
-    if (opts.iptvFavoritesCount > 0) {
-      catalogs.push({
-        type: 'tv',
-        id: 'niptv-fav',
-        name: '★ Ulubione kanały',
-        extra: [
-          { name: 'search', isRequired: false },
-          { name: 'skip', isRequired: false },
-        ],
-      });
-    }
-    catalogs.push({
-      type: 'tv',
-      id: 'niptv-all',
-      name: 'Wszystkie kanały IPTV',
-      extra: [
-        { name: 'search', isRequired: false },
-        { name: 'skip', isRequired: false },
-        ...(cleanGroups.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanGroups }] : []),
-      ],
-    });
-    for (const [idx, group] of cleanGroups.slice(0, 12).entries()) {
-      catalogs.push({
-        type: 'tv',
-        id: `niptv-g-${idx}`,
-        name: group,
-        extra: [
-          { name: 'search', isRequired: false },
-          { name: 'skip', isRequired: false },
-        ],
-      });
-    }
-    activeModules.push(`IPTV (${opts.iptvTotalChannels} kanałów)`);
-  }
-
-  // 3) Filmy i Seriale VOD
-  if (opts.vodMovieCount > 0) {
-    const cleanMovieGenres = Array.from(new Set(opts.vodMovieGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
-    catalogs.push({
-      type: 'movie',
-      id: 'nvod-movies',
-      name: 'Filmy VOD',
-      extra: [
-        { name: 'search', isRequired: false },
-        { name: 'skip', isRequired: false },
-        ...(cleanMovieGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanMovieGenres }] : []),
-      ],
-    });
-  }
-  if (opts.vodSeriesCount > 0) {
-    const cleanSeriesGenres = Array.from(new Set(opts.vodSeriesGenres.map((g) => g.trim()).filter(Boolean))).slice(0, 60);
-    catalogs.push({
-      type: 'series',
-      id: 'nvod-series',
-      name: 'Seriale VOD',
-      extra: [
-        { name: 'search', isRequired: false },
-        { name: 'skip', isRequired: false },
-        ...(cleanSeriesGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: cleanSeriesGenres }] : []),
-      ],
-    });
-  }
-  if (opts.vodMovieCount > 0 || opts.vodSeriesCount > 0) {
-    activeModules.push(`VOD (${opts.vodMovieCount} filmów, ${opts.vodSeriesCount} seriali)`);
-  }
-
-  // 4) TMDB (PL) + własne listy
-  if (opts.tmdbConfigured) {
-    const movieExtra = [
-      { name: 'search', isRequired: false },
-      { name: 'skip', isRequired: false },
-      ...(opts.tmdbMovieGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: opts.tmdbMovieGenres.slice(0, 30) }] : []),
-    ];
-    const seriesExtra = [
-      { name: 'search', isRequired: false },
-      { name: 'skip', isRequired: false },
-      ...(opts.tmdbSeriesGenres.length > 0 ? [{ name: 'genre', isRequired: false, options: opts.tmdbSeriesGenres.slice(0, 30) }] : []),
-    ];
-    for (const cat of BUILT_IN_TMDB_CATALOGS) {
-      catalogs.push({
-        type: cat.type,
-        id: cat.id,
-        name: cat.name,
-        description: cat.description,
-        extra: cat.supportsGenre
-          ? cat.type === 'series'
-            ? seriesExtra
-            : movieExtra
-          : [{ name: 'skip', isRequired: false }],
-      });
-    }
-    const listExtra = [
-      { name: 'search', isRequired: false },
-      { name: 'skip', isRequired: false },
-    ];
-    for (const list of opts.tmdbCustomLists) {
-      const desc = list.description.trim() || `Własna lista TMDB „${list.name}” po polsku.`;
-      if (list.contentType === 'movie' || list.contentType === 'both') {
-        const needsSuffix = list.contentType === 'both' && !/film/i.test(list.name);
-        catalogs.push({
-          type: 'movie',
-          id: `ntmdb-list-${list.id}`,
-          name: needsSuffix ? `${list.name} (Filmy)` : list.name,
-          description: desc,
-          extra: listExtra,
-        });
-      }
-      if (list.contentType === 'series' || list.contentType === 'both') {
-        const needsSuffix = list.contentType === 'both' && !/serial/i.test(list.name);
-        catalogs.push({
-          type: 'series',
-          id: `ntmdb-list-${list.id}`,
-          name: needsSuffix ? `${list.name} (Seriale)` : list.name,
-          description: desc,
-          extra: listExtra,
-        });
-      }
-    }
-    activeModules.push('TMDB PL');
-  }
-
-  // 5) TorBox PL (chmura + plakaty TMDB + wyszukiwanie zewnętrzne)
-  if (opts.torboxConfigured) {
-    const extra = [
-      { name: 'search', isRequired: false },
-      { name: 'skip', isRequired: false },
-    ];
-    catalogs.push(
-      {
-        type: 'other',
-        id: 'ntb-library',
-        name: 'Chmura TorBox — Moje pliki',
-        extra,
-      },
-      {
-        type: 'other',
-        id: 'ntb-pl',
-        name: 'Chmura TorBox — Lektor i napisy PL',
-        extra,
-      },
-    );
-    activeModules.push('TorBox PL');
-  }
-
-  // 5b) Debrid-Link PL (chmura Seedbox + plakaty TMDB)
-  if (opts.debridlinkConfigured) {
-    const extra = [
-      { name: 'search', isRequired: false },
-      { name: 'skip', isRequired: false },
-    ];
-    catalogs.push(
-      {
-        type: 'other',
-        id: 'ndl-library',
-        name: 'Debrid-Link — Moje pliki',
-        extra,
-      },
-      {
-        type: 'other',
-        id: 'ndl-pl',
-        name: 'Debrid-Link — Lektor i napisy PL',
-        extra,
-      },
-    );
-    activeModules.push('Debrid-Link PL');
-  }
-
-  // 6) Połączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata)
+  // 2) Połączone dodatki zewnętrzne (AIOStreams, AIOMetadata i inne aktywne dodatki Stream)
+  const externalTypes = new Set<string>(['movie', 'series', 'other']);
   if (opts.externalCatalogs && opts.externalCatalogs.length > 0) {
+    for (const cat of opts.externalCatalogs) {
+      if (typeof cat.type === 'string' && cat.type.trim()) externalTypes.add(cat.type.trim());
+    }
     catalogs.push(...opts.externalCatalogs);
   }
   if (opts.externalAddonNames && opts.externalAddonNames.length > 0) {
@@ -4053,29 +3867,25 @@ export function buildAllInOneManifest(opts: {
   const idPrefixes = Array.from(
     new Set([
       'nmp:',
-      'niptv:',
-      'nvod:',
       'tmdb:',
       'tt',
-      'ntb:',
-      'ndl:',
       ...(opts.extraIdPrefixes || []),
     ]),
   );
 
   return {
     id: `pro.nuvio.all.${safeIdSuffix}`,
-    version: '1.1.0',
-    name: `Nuvio All-in-One • ${shortRemaining}`,
+    version: '2.0.0',
+    name: `Nuvio AIO & Stream • ${shortRemaining}`,
     description: [
-      `Jeden połączony link dla konta ${account.login}. Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`,
-      `Aktywne moduły: ${activeModules.join(' · ')}.`,
-      'Łączy IPTV, VOD, TMDB PL, TorBox PL i Debrid-Link PL (z plakatami z TMDB) oraz podłączone dodatki zewnętrzne (AIOStreams, AIOMetadata).',
+      `Stabilny połączony link dla konta ${account.login}. Pozostało: ${fullRemaining} (do ${formatDatePl(account.endDate)}).`,
+      `Aktywne dodatki: ${activeModules.join(' · ')}.`,
+      'Zawiera wyłącznie podłączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata) dla maksymalnej stabilności.',
     ].join('\n'),
     logo: `${baseUrl}/addon/logo.png`,
     background: `${baseUrl}/addon/banner.png`,
     resources: ['catalog', 'meta', 'stream'],
-    types: ['movie', 'series', 'tv', 'other'],
+    types: Array.from(externalTypes),
     idPrefixes,
     catalogs,
     behaviorHints: {
