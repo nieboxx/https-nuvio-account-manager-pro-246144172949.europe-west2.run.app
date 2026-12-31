@@ -190,7 +190,7 @@ export interface ProxyAddonLink {
 export interface IptvPlaylist {
   id: string;
   name: string;
-  sourceType: 'm3u_url' | 'm3u_text' | 'manual';
+  sourceType: 'm3u_url' | 'm3u_text' | 'manual' | 'xtream';
   sourceUrl: string | null;
   sourceHost: string;
   epgUrl: string | null;

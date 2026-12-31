@@ -10,6 +10,7 @@ import type {
   VodItemRecord,
   VodLibraryRecord,
 } from '../src/db/schema.ts';
+import { redactUrlPassword } from './services/xtreamClient.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -125,10 +126,10 @@ export function sanitizeIptvPlaylist(row: IptvPlaylistRecord) {
   return {
     id: row.id,
     name: row.name,
-    sourceType: row.sourceType as 'm3u_url' | 'm3u_text' | 'manual',
-    sourceUrl: row.sourceUrl,
+    sourceType: row.sourceType as 'm3u_url' | 'm3u_text' | 'manual' | 'xtream',
+    sourceUrl: redactUrlPassword(row.sourceUrl),
     sourceHost,
-    epgUrl: row.epgUrl,
+    epgUrl: redactUrlPassword(row.epgUrl),
     isEnabled: row.isEnabled,
     channelCount: row.channelCount,
     lastSyncedAt: row.lastSyncedAt,

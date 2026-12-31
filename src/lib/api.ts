@@ -484,10 +484,14 @@ export const api = {
 
   createIptvPlaylist: (payload: {
     name: string;
-    sourceType: 'm3u_url' | 'm3u_text' | 'manual';
+    sourceType: 'm3u_url' | 'm3u_text' | 'manual' | 'xtream';
     sourceUrl?: string;
     m3uContent?: string;
     epgUrl?: string;
+    xtreamServerUrl?: string;
+    xtreamUsername?: string;
+    xtreamPassword?: string;
+    xtreamOutput?: 'ts' | 'm3u8';
     isEnabled?: boolean;
   }) =>
     request<{ playlist: IptvPlaylist; importedChannels: number; serverTime: string }>('/api/iptv/playlists', {

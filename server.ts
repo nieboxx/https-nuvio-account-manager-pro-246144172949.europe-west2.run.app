@@ -70,6 +70,13 @@ import {
   getEpgScheduleMap,
 } from './server/services/epgService.ts';
 import {
+  buildXtreamEpgUrl,
+  buildXtreamM3uUrl,
+  fetchXtreamLiveChannels,
+  isRedactedUrl,
+  parseXtreamCredentialsFromUrl,
+} from './server/services/xtreamClient.ts';
+import {
   BUILT_IN_TMDB_CATALOGS,
   fetchTmdbCatalog,
   fetchTmdbCustomList,
@@ -2394,7 +2401,34 @@ app.post('/api/iptv/playlists', requireAdmin, async (req: AuthRequest, res, next
       /^https?:\/\/\S+$/i.test(trimmedM3uContent) &&
       !trimmedM3uContent.includes('\n');
 
-    if (sourceType === 'm3u_url' || looksLikeSingleUrl) {
+    if (sourceType === 'xtream') {
+      const xtreamResult = await fetchXtreamLiveChannels(
+        {
+          serverUrl: parsed.data.xtreamServerUrl,
+          username: parsed.data.xtreamUsername,
+          password: parsed.data.xtreamPassword,
+          output: parsed.data.xtreamOutput,
+        },
+        15_000,
+      );
+      if (!xtreamResult.ok || !xtreamResult.channels || !xtreamResult.normalizedServerUrl) {
+        res.status(400).json({ error: xtreamResult.error || 'Nie udało się pobrać listy z serwera Xtream Codes.' });
+        return;
+      }
+      const normalizedCreds = {
+        serverUrl: xtreamResult.normalizedServerUrl,
+        username: parsed.data.xtreamUsername.trim(),
+        password: parsed.data.xtreamPassword,
+        output: parsed.data.xtreamOutput,
+      };
+      effectiveSourceType = 'xtream';
+      sourceUrl = buildXtreamM3uUrl(normalizedCreds);
+      if (!epgUrl) {
+        epgUrl = buildXtreamEpgUrl(normalizedCreds);
+      }
+      parsedChannels = xtreamResult.channels;
+      lastSyncedAt = nowIso;
+    } else if (sourceType === 'm3u_url' || looksLikeSingleUrl) {
       effectiveSourceType = 'm3u_url';
       const candidateUrl = sourceType === 'm3u_url' ? parsed.data.sourceUrl : trimmedM3uContent;
       const urlCheck = validateExternalMediaUrl(candidateUrl);
@@ -2498,7 +2532,7 @@ app.patch('/api/iptv/playlists/:id', requireAdmin, async (req: AuthRequest, res,
       const trimmed = parsed.data.sourceUrl.trim();
       if (!trimmed) {
         nextSourceUrl = null;
-      } else {
+      } else if (!isRedactedUrl(trimmed)) {
         const check = validateExternalMediaUrl(trimmed);
         if (!check.valid || !check.url) {
           res.status(400).json({ error: check.reason || 'Nieprawidłowy adres playlisty M3U.' });
@@ -2513,7 +2547,7 @@ app.patch('/api/iptv/playlists/:id', requireAdmin, async (req: AuthRequest, res,
       const trimmed = parsed.data.epgUrl.trim();
       if (!trimmed) {
         nextEpgUrl = null;
-      } else {
+      } else if (!isRedactedUrl(trimmed)) {
         const check = validateExternalMediaUrl(trimmed);
         if (!check.valid || !check.url) {
           res.status(400).json({ error: check.reason || 'Nieprawidłowy adres EPG.' });
@@ -2556,35 +2590,59 @@ app.post('/api/iptv/playlists/:id/sync', requireAdmin, async (req: AuthRequest, 
       return;
     }
 
-    const fetched = await fetchM3uContent(existing.sourceUrl, 15_000);
     const nowIso = new Date().toISOString();
-    if (!fetched.ok || !fetched.content) {
-      const errMsg = fetched.error || 'Nie udało się pobrać playlisty M3U.';
-      const [updated] = await db
-        .update(iptvPlaylists)
-        .set({ lastSyncError: errMsg, updatedAt: nowIso })
-        .where(eq(iptvPlaylists.id, existing.id))
-        .returning();
-      res.status(502).json({
-        error: errMsg,
-        playlist: sanitizeIptvPlaylist(updated!),
-      });
-      return;
-    }
+    let parsedChannels: ReturnType<typeof parseM3uPlaylist> = [];
+    let latencyMs = 0;
 
-    const parsedChannels = parseM3uPlaylist(fetched.content);
-    if (parsedChannels.length === 0) {
-      const errMsg = 'Pobrany plik M3U nie zawiera żadnych prawidłowych kanałów.';
-      const [updated] = await db
-        .update(iptvPlaylists)
-        .set({ lastSyncError: errMsg, updatedAt: nowIso })
-        .where(eq(iptvPlaylists.id, existing.id))
-        .returning();
-      res.status(400).json({
-        error: errMsg,
-        playlist: sanitizeIptvPlaylist(updated!),
-      });
-      return;
+    const xtreamCreds = existing.sourceType === 'xtream' ? parseXtreamCredentialsFromUrl(existing.sourceUrl) : null;
+    if (xtreamCreds) {
+      const xtreamResult = await fetchXtreamLiveChannels(xtreamCreds, 15_000);
+      latencyMs = xtreamResult.latencyMs;
+      if (!xtreamResult.ok || !xtreamResult.channels) {
+        const errMsg = xtreamResult.error || 'Nie udało się odświeżyć listy z serwera Xtream Codes.';
+        const [updated] = await db
+          .update(iptvPlaylists)
+          .set({ lastSyncError: errMsg, updatedAt: nowIso })
+          .where(eq(iptvPlaylists.id, existing.id))
+          .returning();
+        res.status(502).json({
+          error: errMsg,
+          playlist: sanitizeIptvPlaylist(updated!),
+        });
+        return;
+      }
+      parsedChannels = xtreamResult.channels;
+    } else {
+      const fetched = await fetchM3uContent(existing.sourceUrl, 15_000);
+      latencyMs = fetched.latencyMs;
+      if (!fetched.ok || !fetched.content) {
+        const errMsg = fetched.error || 'Nie udało się pobrać playlisty M3U.';
+        const [updated] = await db
+          .update(iptvPlaylists)
+          .set({ lastSyncError: errMsg, updatedAt: nowIso })
+          .where(eq(iptvPlaylists.id, existing.id))
+          .returning();
+        res.status(502).json({
+          error: errMsg,
+          playlist: sanitizeIptvPlaylist(updated!),
+        });
+        return;
+      }
+
+      parsedChannels = parseM3uPlaylist(fetched.content);
+      if (parsedChannels.length === 0) {
+        const errMsg = 'Pobrany plik M3U nie zawiera żadnych prawidłowych kanałów.';
+        const [updated] = await db
+          .update(iptvPlaylists)
+          .set({ lastSyncError: errMsg, updatedAt: nowIso })
+          .where(eq(iptvPlaylists.id, existing.id))
+          .returning();
+        res.status(400).json({
+          error: errMsg,
+          playlist: sanitizeIptvPlaylist(updated!),
+        });
+        return;
+      }
     }
 
     const updated = await db.transaction(async (tx) => {
@@ -2613,7 +2671,7 @@ app.post('/api/iptv/playlists/:id/sync', requireAdmin, async (req: AuthRequest, 
     res.json({
       playlist: sanitizeIptvPlaylist(updated),
       syncedChannels: parsedChannels.length,
-      latencyMs: fetched.latencyMs,
+      latencyMs,
       serverTime: nowIso,
     });
   } catch (err) {

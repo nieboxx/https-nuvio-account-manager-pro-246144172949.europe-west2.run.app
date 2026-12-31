@@ -6,6 +6,8 @@ import {
   ChevronRight,
   Copy,
   Edit3,
+  Eye,
+  EyeOff,
   FileJson,
   FileText,
   Link2,
@@ -14,6 +16,7 @@ import {
   Power,
   RefreshCw,
   Search,
+  Server,
   Star,
   Trash2,
   Tv,
@@ -30,7 +33,7 @@ interface IptvViewProps {
   onToast: (message: string, tone?: 'info' | 'error') => void;
 }
 
-type PlaylistSourceMode = 'm3u_url' | 'm3u_text' | 'manual';
+type PlaylistSourceMode = 'm3u_url' | 'xtream' | 'm3u_text' | 'manual';
 
 const CHANNEL_PAGE_SIZE = 50;
 
@@ -76,6 +79,11 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
   const [sourceUrl, setSourceUrl] = useState('');
   const [m3uContent, setM3uContent] = useState('');
   const [epgUrl, setEpgUrl] = useState('');
+  const [xtreamServerUrl, setXtreamServerUrl] = useState('');
+  const [xtreamUsername, setXtreamUsername] = useState('');
+  const [xtreamPassword, setXtreamPassword] = useState('');
+  const [xtreamOutput, setXtreamOutput] = useState<'ts' | 'm3u8'>('ts');
+  const [showXtreamPassword, setShowXtreamPassword] = useState(false);
   const [creatingPlaylist, setCreatingPlaylist] = useState(false);
 
   // Channel browser
@@ -241,6 +249,10 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
         sourceUrl: sourceMode === 'm3u_url' ? sourceUrl.trim() : undefined,
         m3uContent: sourceMode === 'm3u_text' ? m3uContent : undefined,
         epgUrl: epgUrl.trim() || undefined,
+        xtreamServerUrl: sourceMode === 'xtream' ? xtreamServerUrl.trim() : undefined,
+        xtreamUsername: sourceMode === 'xtream' ? xtreamUsername.trim() : undefined,
+        xtreamPassword: sourceMode === 'xtream' ? xtreamPassword : undefined,
+        xtreamOutput: sourceMode === 'xtream' ? xtreamOutput : undefined,
         isEnabled: true,
       };
       const res = await api.createIptvPlaylist(payload);
@@ -248,6 +260,10 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
       setSourceUrl('');
       setM3uContent('');
       setEpgUrl('');
+      setXtreamServerUrl('');
+      setXtreamUsername('');
+      setXtreamPassword('');
+      setShowXtreamPassword(false);
       setSelectedPlaylistId(res.playlist.id);
       setChannelOffset(0);
       setChannelGroup('all');
@@ -619,13 +635,14 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
           <div>
             <h2 className="text-sm font-semibold text-[#E6ECF5]">Dodaj playlistę IPTV</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Obsługuje listy M3U/M3U8 (HLS, MPEG-TS) z metadanymi <span className="font-mono text-slate-300">tvg-logo</span> i <span className="font-mono text-slate-300">group-title</span>.
+              Obsługuje listy M3U/M3U8 (HLS, MPEG-TS) oraz konta <span className="font-mono text-slate-300">Xtream Codes</span> z automatycznym EPG.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5 bg-[#060A12] border border-[#1D2E4E] p-1 rounded-lg">
             {(
               [
                 { id: 'm3u_url', label: 'Link M3U', icon: Link2 },
+                { id: 'xtream', label: 'Xtream Codes', icon: Server },
                 { id: 'm3u_text', label: 'Wklej M3U', icon: FileText },
                 { id: 'manual', label: 'Ręczna lista', icon: ListPlus },
               ] as const
@@ -701,6 +718,89 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
             </div>
           )}
 
+          {sourceMode === 'xtream' && (
+            <div className="space-y-3">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="iptv-xtream-server" className="block text-xs font-medium text-slate-300 mb-1">
+                    Adres serwera Xtream Codes (Host / URL)
+                  </label>
+                  <input
+                    id="iptv-xtream-server"
+                    type="text"
+                    required
+                    value={xtreamServerUrl}
+                    onChange={(e) => setXtreamServerUrl(e.target.value)}
+                    placeholder="http://tv.dostawca.pl:8080"
+                    autoComplete="off"
+                    className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="iptv-xtream-output" className="block text-xs font-medium text-slate-300 mb-1">
+                    Format strumienia
+                  </label>
+                  <select
+                    id="iptv-xtream-output"
+                    value={xtreamOutput}
+                    onChange={(e) => setXtreamOutput(e.target.value === 'm3u8' ? 'm3u8' : 'ts')}
+                    className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
+                  >
+                    <option value="ts">MPEG-TS (.ts) — zalecany</option>
+                    <option value="m3u8">HLS (.m3u8)</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="iptv-xtream-user" className="block text-xs font-medium text-slate-300 mb-1">
+                    Login (Username)
+                  </label>
+                  <input
+                    id="iptv-xtream-user"
+                    type="text"
+                    required
+                    value={xtreamUsername}
+                    onChange={(e) => setXtreamUsername(e.target.value)}
+                    placeholder="np. user12345"
+                    autoComplete="off"
+                    className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="iptv-xtream-pass" className="block text-xs font-medium text-slate-300 mb-1">
+                    Hasło (Password)
+                  </label>
+                  <div className="relative">
+                    <input
+                      id="iptv-xtream-pass"
+                      type={showXtreamPassword ? 'text' : 'password'}
+                      required
+                      value={xtreamPassword}
+                      onChange={(e) => setXtreamPassword(e.target.value)}
+                      placeholder="Hasło do konta Xtream"
+                      autoComplete="new-password"
+                      className="w-full min-h-[38px] pl-3 pr-10 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowXtreamPassword((prev) => !prev)}
+                      aria-label={showXtreamPassword ? 'Ukryj hasło' : 'Pokaż hasło'}
+                      className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-[#E6ECF5]"
+                    >
+                      {showXtreamPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <p className="text-[11px] text-slate-500">
+                Jeśli zostawisz pole EPG puste, panel automatycznie ustawi adres przewodnika <span className="font-mono">xmltv.php</span> z tego samego serwera Xtream. Hasło jest ukrywane po zapisaniu.
+              </p>
+            </div>
+          )}
+
           {sourceMode === 'm3u_text' && (
             <div>
               <label htmlFor="iptv-m3u-text" className="block text-xs font-medium text-slate-300 mb-1">
@@ -772,11 +872,13 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
             {playlists.map((pl) => {
               const selected = pl.id === selectedPlaylistId;
               const sourceLabel =
-                pl.sourceType === 'm3u_url'
-                  ? pl.sourceHost || 'Link M3U'
-                  : pl.sourceType === 'm3u_text'
-                    ? 'Wklejony M3U'
-                    : 'Ręczna lista';
+                pl.sourceType === 'xtream'
+                  ? `Xtream • ${pl.sourceHost || 'Codes'}`
+                  : pl.sourceType === 'm3u_url'
+                    ? pl.sourceHost || 'Link M3U'
+                    : pl.sourceType === 'm3u_text'
+                      ? 'Wklejony M3U'
+                      : 'Ręczna lista';
               return (
                 <div
                   key={pl.id}

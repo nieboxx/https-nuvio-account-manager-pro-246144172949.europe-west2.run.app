@@ -303,10 +303,14 @@ export const createIptvPlaylistSchema = z.object({
     .trim()
     .min(2, 'Nazwa playlisty musi mieć co najmniej 2 znaki.')
     .max(80, 'Nazwa playlisty może mieć maksymalnie 80 znaków.'),
-  sourceType: z.enum(['m3u_url', 'm3u_text', 'manual']),
+  sourceType: z.enum(['m3u_url', 'm3u_text', 'manual', 'xtream']),
   sourceUrl: z.string().trim().max(1000, 'Adres URL playlisty jest zbyt długi.').optional().default(''),
   m3uContent: z.string().max(10 * 1024 * 1024, 'Playlista M3U przekracza limit 10 MB.').optional().default(''),
   epgUrl: z.string().trim().max(1000, 'Adres EPG jest zbyt długi.').optional().default(''),
+  xtreamServerUrl: z.string().trim().max(500, 'Adres serwera Xtream Codes jest zbyt długi.').optional().default(''),
+  xtreamUsername: z.string().trim().max(120, 'Login Xtream Codes jest zbyt długi.').optional().default(''),
+  xtreamPassword: z.string().max(200, 'Hasło Xtream Codes jest zbyt długie.').optional().default(''),
+  xtreamOutput: z.enum(['ts', 'm3u8']).optional().default('ts'),
   isEnabled: z.boolean().optional().default(true),
 });
 
