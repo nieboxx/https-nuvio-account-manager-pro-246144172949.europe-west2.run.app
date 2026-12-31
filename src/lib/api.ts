@@ -39,9 +39,14 @@ export class ApiError extends Error {
 }
 
 let onUnauthorizedCallback: (() => void) | null = null;
+let envSessionToken: string | null = null;
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   onUnauthorizedCallback = handler;
+}
+
+export function setEnvSessionToken(token: string | null): void {
+  envSessionToken = token;
 }
 
 async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
@@ -49,22 +54,30 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
   if (options.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
+  headers.set('X-Requested-With', 'NuvioAdmin');
 
-  const isPublicAuth = path === '/api/auth/status';
+  const isPublicAuth =
+    path === '/api/auth/status' || path === '/api/auth/login' || path === '/api/auth/logout';
   if (!isPublicAuth) {
-    const token = await getFirebaseIdToken();
-    if (token) {
-      headers.set('Authorization', `Bearer ${token}`);
+    if (envSessionToken) {
+      headers.set('Authorization', `Bearer ${envSessionToken}`);
+    } else {
+      const token = await getFirebaseIdToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
     }
   }
 
   const response = await fetch(path, {
     ...options,
     headers,
+    credentials: 'same-origin',
     cache: 'no-store',
   });
 
   if (response.status === 401 && !isPublicAuth && path !== '/api/auth/me') {
+    envSessionToken = null;
     if (onUnauthorizedCallback) {
       onUnauthorizedCallback();
     }
@@ -85,6 +98,20 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
 
 export const api = {
   getAuthStatus: () => request<AuthStatus>('/api/auth/status'),
+
+  loginWithPassword: async (username: string, password: string) => {
+    const res = await request<{ token: string; admin: AdminUser; serverTime: string }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username, password }),
+    });
+    envSessionToken = res.token;
+    return res;
+  },
+
+  logoutSession: async () => {
+    envSessionToken = null;
+    await request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' }).catch(() => undefined);
+  },
 
   me: () => request<{ admin: AdminUser; serverTime: string }>('/api/auth/me'),
 

@@ -2,6 +2,13 @@ import type { Request, Response, NextFunction } from 'express';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import { count, eq } from 'drizzle-orm';
 import { adminAuth } from '../lib/firebase-admin.ts';
+import {
+  ENV_ADMIN_COOKIE_NAME,
+  ENV_ADMIN_TOKEN_PREFIX,
+  isSameOriginOrCustomHeader,
+  readCookieValue,
+  verifyEnvSessionToken,
+} from '../lib/env-admin.ts';
 import { db } from '../db/index.ts';
 import { users } from '../db/schema.ts';
 
@@ -12,6 +19,7 @@ export interface AuthRequest extends Request {
     uid: string;
     email: string;
     role: string;
+    authMode?: 'firebase' | 'env';
   };
 }
 
@@ -60,16 +68,56 @@ export const requireAuth = async (
   next: NextFunction,
 ): Promise<void> => {
   const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Wymagane zalogowanie przez konto Google.' });
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+
+  // Optional env-managed admin session via Bearer token
+  if (bearerToken.startsWith(ENV_ADMIN_TOKEN_PREFIX)) {
+    const envSession = verifyEnvSessionToken(bearerToken);
+    if (!envSession) {
+      res.status(401).json({ error: 'Sesja wygasła lub jest nieprawidłowa. Zaloguj się ponownie.' });
+      return;
+    }
+    req.appUser = {
+      id: 0,
+      uid: 'env-admin',
+      email: envSession.username,
+      role: 'admin',
+      authMode: 'env',
+    };
+    next();
     return;
   }
 
-  const token = authHeader.slice('Bearer '.length).trim();
-  if (!token) {
-    res.status(401).json({ error: 'Brak tokenu autoryzacyjnego.' });
+  // Optional env-managed admin session via HttpOnly cookie
+  if (!bearerToken) {
+    const cookieToken = readCookieValue(req, ENV_ADMIN_COOKIE_NAME);
+    if (cookieToken) {
+      const method = req.method.toUpperCase();
+      if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && !isSameOriginOrCustomHeader(req)) {
+        res.status(403).json({ error: 'Odrzucono żądanie ze względów bezpieczeństwa (CSRF).' });
+        return;
+      }
+      const envSession = verifyEnvSessionToken(cookieToken);
+      if (envSession) {
+        req.appUser = {
+          id: 0,
+          uid: 'env-admin',
+          email: envSession.username,
+          role: 'admin',
+          authMode: 'env',
+        };
+        next();
+        return;
+      }
+    }
+    res.status(401).json({ error: 'Wymagane zalogowanie do panelu administratora.' });
     return;
   }
+
+  const token = bearerToken;
 
   let decoded: DecodedIdToken;
   try {

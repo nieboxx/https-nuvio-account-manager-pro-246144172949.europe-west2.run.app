@@ -76,6 +76,7 @@ export default function App() {
   const [admin, setAdmin] = useState<AdminUser | null>(null);
   const [authError, setAuthError] = useState('');
   const [signedInEmail, setSignedInEmail] = useState<string | null>(null);
+  const [envLoginEnabled, setEnvLoginEnabled] = useState(false);
 
   // Navigation & mobile drawer
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
@@ -140,12 +141,32 @@ export default function App() {
       });
     });
 
+    void api
+      .getAuthStatus()
+      .then((status) => {
+        setEnvLoginEnabled(Boolean(status.envLoginEnabled));
+      })
+      .catch(() => {
+        setEnvLoginEnabled(false);
+      });
+
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!firebaseUser) {
-        setAdmin(null);
         setSignedInEmail(null);
         setAuthError('');
-        setAuthReady(true);
+        void api
+          .me()
+          .then((res) => {
+            syncServerClock(res.serverTime);
+            setAdmin(res.admin);
+            setAuthError('');
+          })
+          .catch(() => {
+            setAdmin(null);
+          })
+          .finally(() => {
+            setAuthReady(true);
+          });
         return;
       }
 
@@ -297,6 +318,11 @@ export default function App() {
 
   async function handleLogout() {
     try {
+      await api.logoutSession();
+    } catch {
+      // Ignore logout errors
+    }
+    try {
       await logOut();
     } catch {
       // Clear local session regardless
@@ -372,13 +398,19 @@ export default function App() {
     );
   }
 
-  // Unauthenticated gate (Google Sign-In)
+  // Unauthenticated gate (optional env-admin password login + Google Sign-In)
   if (!admin) {
     return (
       <AuthGate
         externalError={authError}
         signedInEmail={signedInEmail}
+        envLoginEnabled={envLoginEnabled}
         onClearError={() => setAuthError('')}
+        onPasswordLogin={(nextAdmin, serverTime) => {
+          syncServerClock(serverTime);
+          setAdmin(nextAdmin);
+          setAuthError('');
+        }}
       />
     );
   }

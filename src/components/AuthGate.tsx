@@ -1,19 +1,55 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Lock, LogOut } from 'lucide-react';
+import type { AdminUser } from '../types';
+import { api, ApiError } from '../lib/api';
 import { logOut, signInWithGoogle } from '../lib/firebase';
 import { BrandMark } from './BrandMark';
 
 interface AuthGateProps {
   externalError?: string;
   signedInEmail?: string | null;
+  envLoginEnabled?: boolean;
   onClearError?: () => void;
+  onPasswordLogin?: (admin: AdminUser, serverTime: string) => void;
 }
 
-export function AuthGate({ externalError = '', signedInEmail = null, onClearError }: AuthGateProps) {
+export function AuthGate({
+  externalError = '',
+  signedInEmail = null,
+  envLoginEnabled = false,
+  onClearError,
+  onPasswordLogin,
+}: AuthGateProps) {
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [username, setUsername] = useState('');
+  const [password, setPassword] = useState('');
 
   const displayedError = error || externalError;
+
+  async function handlePasswordSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    onClearError?.();
+    if (!username.trim() || !password) {
+      setError('Podaj login i hasło administratora.');
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const res = await api.loginWithPassword(username.trim(), password);
+      setPassword('');
+      onPasswordLogin?.(res.admin, res.serverTime);
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Nie udało się zalogować. Sprawdź login i hasło.',
+      );
+    } finally {
+      setSubmitting(false);
+    }
+  }
 
   async function handleGoogleSignIn() {
     setError('');
@@ -27,6 +63,12 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
         setError('Logowanie zostało anulowane.');
       } else if (code === 'auth/popup-blocked') {
         setError('Przeglądarka zablokowała okno logowania Google. Zezwól na wyskakujące okna i spróbuj ponownie.');
+      } else if (code === 'auth/user-disabled') {
+        setError(
+          envLoginEnabled
+            ? 'To konto Google jest wyłączone w Firebase Auth. Zaloguj się powyżej loginem i hasłem administratora.'
+            : 'To konto Google jest wyłączone w Firebase Auth. Ustaw zmienne ADMIN_USERNAME i ADMIN_PASSWORD w Render → Environment, aby zalogować się hasłem.'
+        );
       } else if (code === 'auth/unauthorized-domain') {
         const host = typeof window !== 'undefined' ? window.location.hostname : '';
         setError(
@@ -53,6 +95,7 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
     onClearError?.();
     setSubmitting(true);
     try {
+      await api.logoutSession();
       await logOut();
     } finally {
       setSubmitting(false);
@@ -77,8 +120,8 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
 
           <div className="mt-10 pt-8 border-t border-[#1D2E4E] grid grid-cols-3 gap-6">
             <div>
-              <div className="font-mono text-sm font-semibold text-[#60A5FA]">Google Sign-In</div>
-              <div className="text-xs text-slate-400 mt-1">Bezpieczne logowanie bez haseł lokalnych</div>
+              <div className="font-mono text-sm font-semibold text-[#60A5FA]">Logowanie</div>
+              <div className="text-xs text-slate-400 mt-1">Google Sign-In lub hasło administratora</div>
             </div>
             <div>
               <div className="font-mono text-sm font-semibold text-[#60A5FA]">Trwała pamięć</div>
@@ -109,10 +152,12 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
               <span>Panel administratora</span>
             </div>
             <h2 className="text-2xl font-bold tracking-tight text-[#E6ECF5]">
-              Zaloguj się przez Google
+              {envLoginEnabled ? 'Zaloguj się do panelu' : 'Zaloguj się przez Google'}
             </h2>
             <p className="mt-2 text-sm text-slate-400 leading-relaxed">
-              Zaloguj się swoim kontem Google, aby zarządzać kontami i abonamentami Nuvio. Pierwsze zalogowane konto otrzymuje rolę administratora.
+              {envLoginEnabled
+                ? 'Użyj loginu i hasła administratora z ustawień serwera lub konta Google.'
+                : 'Zaloguj się swoim kontem Google, aby zarządzać kontami i abonamentami Nuvio.'}
             </p>
           </div>
 
@@ -123,6 +168,53 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
             >
               {displayedError}
             </div>
+          )}
+
+          {envLoginEnabled && (
+            <form onSubmit={(e) => void handlePasswordSubmit(e)} className="space-y-3 mb-5">
+              <div>
+                <label htmlFor="admin-login-user" className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Login administratora
+                </label>
+                <input
+                  id="admin-login-user"
+                  type="text"
+                  autoComplete="username"
+                  value={username}
+                  onChange={(e) => setUsername(e.target.value)}
+                  disabled={submitting}
+                  placeholder="np. majtom41@gmail.com"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#0B1323] border border-[#1D2E4E] focus:border-[#3B82F6] focus:outline-none text-sm text-[#E6ECF5] placeholder:text-slate-500"
+                />
+              </div>
+              <div>
+                <label htmlFor="admin-login-pass" className="block text-xs font-medium text-slate-300 mb-1.5">
+                  Hasło administratora
+                </label>
+                <input
+                  id="admin-login-pass"
+                  type="password"
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  disabled={submitting}
+                  placeholder="Wpisz hasło"
+                  className="w-full min-h-[44px] px-3.5 py-2.5 rounded-lg bg-[#0B1323] border border-[#1D2E4E] focus:border-[#3B82F6] focus:outline-none text-sm text-[#E6ECF5] placeholder:text-slate-500"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                className="w-full min-h-[46px] px-4 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 disabled:cursor-not-allowed text-sm font-semibold text-white transition-colors"
+              >
+                {submitting ? 'Logowanie...' : 'Zaloguj się'}
+              </button>
+              <div className="relative py-2 flex items-center">
+                <div className="flex-1 border-t border-[#1D2E4E]" />
+                <span className="px-3 text-[11px] uppercase tracking-wider text-slate-500">lub</span>
+                <div className="flex-1 border-t border-[#1D2E4E]" />
+              </div>
+            </form>
           )}
 
           <div className="space-y-3">
@@ -146,7 +238,11 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
                 type="button"
                 disabled={submitting}
                 onClick={() => void handleGoogleSignIn()}
-                className="w-full min-h-[46px] px-4 py-2.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 disabled:cursor-not-allowed text-sm font-semibold text-white transition-colors flex items-center justify-center gap-3"
+                className={`w-full min-h-[46px] px-4 py-2.5 rounded-lg disabled:opacity-60 disabled:cursor-not-allowed text-sm font-semibold transition-colors flex items-center justify-center gap-3 ${
+                  envLoginEnabled
+                    ? 'border border-[#1D2E4E] bg-[#0B1323] hover:bg-[#101A2E] text-slate-200'
+                    : 'bg-[#2563EB] hover:bg-[#1D4ED8] text-white'
+                }`}
               >
                 <svg className="w-4 h-4 shrink-0" viewBox="0 0 24 24" aria-hidden="true">
                   <path

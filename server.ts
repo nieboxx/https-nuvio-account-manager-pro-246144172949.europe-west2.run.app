@@ -26,6 +26,13 @@ import {
 } from './src/db/schema.ts';
 import type { ApiKeyRecord } from './src/db/schema.ts';
 import { requireAdmin, type AuthRequest } from './src/middleware/auth.ts';
+import {
+  clearEnvSessionCookie,
+  createEnvSessionToken,
+  isEnvAdminConfigured,
+  setEnvSessionCookie,
+  verifyEnvAdminCredentials,
+} from './src/lib/env-admin.ts';
 import { loadConfig } from './server/config.ts';
 import {
   sanitizeAccount,
@@ -86,6 +93,7 @@ import {
   generateApiKey,
   hashPassword,
   neutralizeCsvCell,
+  SlidingWindowRateLimiter,
   validateExternalHttpsUrl,
   validateExternalMediaUrl,
 } from './server/security.ts';
@@ -298,26 +306,86 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+const envLoginLimiter = new SlidingWindowRateLimiter(8, 15 * 60 * 1000);
+
 // Public auth mode descriptor
 app.get('/api/auth/status', (_req, res) => {
+  const envLoginEnabled = isEnvAdminConfigured();
   res.json({
-    authMode: 'firebase',
+    authMode: envLoginEnabled ? 'hybrid' : 'firebase',
+    envLoginEnabled,
     needsSetup: false,
-    envManaged: false,
+    envManaged: envLoginEnabled,
     serverTime: new Date().toISOString(),
   });
 });
 
-// Current authenticated admin (verifies Firebase ID token and ensures admin role)
+// Optional server-env admin login (active only when ADMIN_USERNAME and ADMIN_PASSWORD are set)
+app.post('/api/auth/login', (req, res) => {
+  if (!isEnvAdminConfigured()) {
+    res.status(404).json({
+      error: 'Logowanie hasłem nie jest włączone na tym serwerze. Ustaw ADMIN_USERNAME i ADMIN_PASSWORD w zmiennych środowiskowych.',
+    });
+    return;
+  }
+
+  const clientIp = getClientIp(req);
+  const limit = envLoginLimiter.check(clientIp);
+  if (!limit.allowed) {
+    res.setHeader('Retry-After', String(limit.retryAfterSec));
+    res.status(429).json({
+      error: `Zbyt wiele nieudanych prób logowania. Spróbuj ponownie za ${limit.retryAfterSec} s.`,
+    });
+    return;
+  }
+
+  const rawUsername = typeof req.body?.username === 'string' ? req.body.username : '';
+  const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+  if (!rawUsername.trim() || !rawPassword) {
+    res.status(400).json({ error: 'Podaj login i hasło administratora.' });
+    return;
+  }
+
+  if (!verifyEnvAdminCredentials(rawUsername, rawPassword)) {
+    envLoginLimiter.recordFailure(clientIp);
+    res.status(401).json({ error: 'Nieprawidłowy login lub hasło administratora.' });
+    return;
+  }
+
+  envLoginLimiter.reset(clientIp);
+  const username = rawUsername.trim();
+  const { token, expiresAtMs } = createEnvSessionToken(username);
+  setEnvSessionCookie(req, res, token, expiresAtMs);
+
+  res.json({
+    token,
+    admin: {
+      id: '0',
+      username,
+      email: username,
+      role: 'admin' as const,
+      authMode: 'env' as const,
+    },
+    serverTime: new Date().toISOString(),
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearEnvSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+// Current authenticated admin (verifies Firebase ID token or env-admin session)
 app.get('/api/auth/me', requireAdmin, (req: AuthRequest, res) => {
   const email = getActor(req);
+  const authMode = req.appUser?.authMode === 'env' ? ('env' as const) : ('firebase' as const);
   res.json({
     admin: {
       id: String(req.appUser!.id),
       username: email,
       email,
       role: 'admin' as const,
-      authMode: 'firebase' as const,
+      authMode,
     },
     serverTime: new Date().toISOString(),
   });

@@ -10,7 +10,8 @@ export interface AdminUser {
 }
 
 export interface AuthStatus {
-  authMode?: 'firebase';
+  authMode?: 'firebase' | 'env' | 'hybrid';
+  envLoginEnabled?: boolean;
   needsSetup: boolean;
   envManaged: boolean;
   serverTime: string;
