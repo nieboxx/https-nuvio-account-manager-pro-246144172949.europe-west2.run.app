@@ -10,9 +10,16 @@ declare global {
 export const createPool = () => {
   if (!global._postgresPool) {
     const databaseUrl = process.env['DATABASE_URL']?.trim();
+    const needsSsl =
+      Boolean(databaseUrl) &&
+      (/sslmode=require/i.test(databaseUrl!) ||
+        /\.render\.com(?:[:/]|$)/i.test(databaseUrl!) ||
+        /\.neon\.tech(?:[:/]|$)/i.test(databaseUrl!) ||
+        /\.supabase\.(?:co|com)(?:[:/]|$)/i.test(databaseUrl!));
     global._postgresPool = databaseUrl
       ? new Pool({
           connectionString: databaseUrl,
+          ssl: needsSsl ? { rejectUnauthorized: false } : undefined,
           max: 10,
           connectionTimeoutMillis: 15000,
         })

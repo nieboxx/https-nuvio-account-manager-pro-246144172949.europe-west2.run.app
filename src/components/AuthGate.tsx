@@ -27,8 +27,21 @@ export function AuthGate({ externalError = '', signedInEmail = null, onClearErro
         setError('Logowanie zostało anulowane.');
       } else if (code === 'auth/popup-blocked') {
         setError('Przeglądarka zablokowała okno logowania Google. Zezwól na wyskakujące okna i spróbuj ponownie.');
+      } else if (code === 'auth/unauthorized-domain') {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setError(
+          `Ta domena (${host || 'bieżący adres'}) nie jest jeszcze dodana w Firebase Console → Authentication → Settings → Authorized domains.`
+        );
+      } else if (code === 'auth/operation-not-allowed') {
+        setError('Logowanie przez Google jest wyłączone w Firebase Console → Authentication → Sign-in method.');
+      } else if (code === 'auth/network-request-failed') {
+        setError('Błąd połączenia sieciowego podczas logowania Google. Sprawdź internet i spróbuj ponownie.');
       } else {
-        setError('Nie udało się zalogować przez konto Google. Spróbuj ponownie.');
+        setError(
+          code
+            ? `Nie udało się zalogować przez konto Google (${code}). Spróbuj ponownie.`
+            : 'Nie udało się zalogować przez konto Google. Spróbuj ponownie.'
+        );
       }
     } finally {
       setSubmitting(false);

@@ -71,14 +71,34 @@ export const requireAuth = async (
     return;
   }
 
+  let decoded: DecodedIdToken;
   try {
-    const decoded = await adminAuth.verifyIdToken(token);
-    req.user = decoded;
+    decoded = await adminAuth.verifyIdToken(token);
+  } catch (error) {
+    console.error('Error verifying Firebase ID token:', error);
+    const code = (error as { code?: string })?.code || '';
+    if (code === 'auth/id-token-expired') {
+      res.status(401).json({ error: 'Sesja wygasła. Wyloguj się i zaloguj ponownie.' });
+      return;
+    }
+    res.status(401).json({
+      error: code
+        ? `Nie udało się zweryfikować logowania Google (${code}). Sprawdź FIREBASE_PROJECT_ID na serwerze.`
+        : 'Sesja wygasła lub jest nieprawidłowa. Zaloguj się ponownie.',
+    });
+    return;
+  }
+
+  req.user = decoded;
+
+  try {
     req.appUser = await syncFirebaseUser(decoded.uid, decoded.email ?? decoded.uid);
     next();
   } catch (error) {
-    console.error('Error verifying Firebase ID token:', error);
-    res.status(401).json({ error: 'Sesja wygasła lub jest nieprawidłowa. Zaloguj się ponownie.' });
+    console.error('Error syncing authenticated user with database:', error);
+    res.status(503).json({
+      error: 'Nie udało się połączyć z bazą danych podczas logowania. Sprawdź DATABASE_URL i logi serwera.',
+    });
   }
 };
 

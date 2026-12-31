@@ -6,6 +6,7 @@ import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { and, asc, desc, eq, gt, ilike, inArray, lte, ne, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
+import { ensureDatabaseSchema } from './src/db/ensureSchema.ts';
 import {
   accounts,
   addonTokens,
@@ -4107,6 +4108,12 @@ app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
 });
 
 async function startServer() {
+  try {
+    await ensureDatabaseSchema();
+  } catch (err) {
+    console.error('[Nuvio DB Init Error]: Nie udało się zweryfikować schematu bazy danych:', err);
+  }
+
   if (!config.isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
