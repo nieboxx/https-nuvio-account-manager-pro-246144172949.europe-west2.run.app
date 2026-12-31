@@ -293,6 +293,12 @@ app.use((req, res, next) => {
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
   res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive, nosnippet');
+  if (config.isProduction && (req.secure || String(req.headers['x-forwarded-proto'] || '').split(',')[0]?.trim() === 'https')) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  if (req.path.startsWith('/api/') && req.path !== '/api/health') {
+    res.setHeader('Cache-Control', 'no-store');
+  }
 
   const origin = req.headers.origin;
   if (origin && config.allowedOrigins.includes(origin)) {
@@ -2922,7 +2928,7 @@ app.patch('/api/iptv/channels/:id', requireAdmin, async (req: AuthRequest, res, 
     }
 
     let nextStreamUrl = existing.streamUrl;
-    if (parsed.data.streamUrl !== undefined) {
+    if (parsed.data.streamUrl !== undefined && !isRedactedUrl(parsed.data.streamUrl)) {
       const check = validateExternalMediaUrl(parsed.data.streamUrl);
       if (!check.valid || !check.url) {
         res.status(400).json({ error: check.reason || 'Nieprawidłowy adres strumienia.' });
@@ -4305,21 +4311,34 @@ app.patch('/api/webdav/servers/:id', requireAdmin, async (req: AuthRequest, res,
     }
 
     let nextBaseUrl = current.baseUrl;
+    let originChanged = false;
     if (typeof body.baseUrl === 'string') {
       const norm = normalizeWebdavBaseUrl(body.baseUrl);
       if (!norm.valid || !norm.baseUrl) {
         res.status(400).json({ error: norm.reason || 'Nieprawidłowy adres serwera WebDAV.' });
         return;
       }
+      try {
+        originChanged = new URL(norm.baseUrl).origin !== new URL(current.baseUrl).origin;
+      } catch {
+        originChanged = true;
+      }
       nextBaseUrl = norm.baseUrl;
+    }
+
+    const hasNewPassword = typeof body.password === 'string' && body.password.length > 0;
+    if (originChanged && current.passwordEnc && !hasNewPassword) {
+      res.status(400).json({
+        error: 'Po zmianie adresu hosta WebDAV wpisz ponownie hasło, aby nie wysyłać poprzednich danych logowania na inny serwer.',
+      });
+      return;
     }
 
     const nextUsername =
       typeof body.username === 'string' ? body.username.trim().slice(0, 160) : current.username;
-    const nextPasswordEnc =
-      typeof body.password === 'string' && body.password.length > 0
-        ? encryptWebdavPassword(body.password.slice(0, 300))
-        : current.passwordEnc;
+    const nextPasswordEnc = hasNewPassword
+      ? encryptWebdavPassword((body.password as string).slice(0, 300))
+      : current.passwordEnc;
     const nextEnabled = typeof body.isEnabled === 'boolean' ? body.isEnabled : current.isEnabled;
 
     const updated = {
@@ -4449,7 +4468,11 @@ app.all('/api/*', (_req, res) => {
 });
 
 // Centralized error handler (no stack traces or internal DB details leaked)
-app.use((err: Error & { code?: string; cause?: { code?: string } }, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { code?: string; status?: number; statusCode?: number; cause?: { code?: string } }, _req: Request, res: Response, _next: NextFunction) => {
+  if (err instanceof URIError || err?.status === 400 || err?.statusCode === 400) {
+    res.status(400).json({ error: 'Nieprawidłowy format żądania lub adresu URL.' });
+    return;
+  }
   console.error('[Nuvio API Error]:', err);
   const pgCode = err?.code || err?.cause?.code || '';
   if (pgCode === '42P01') {

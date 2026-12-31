@@ -10,7 +10,12 @@ import type {
   VodItemRecord,
   VodLibraryRecord,
 } from '../src/db/schema.ts';
-import { redactUrlPassword } from './services/xtreamClient.ts';
+import { redactUrlPassword, redactXtreamPathPassword } from './services/xtreamClient.ts';
+
+function redactStreamUrl(raw: string): string {
+  const q = redactUrlPassword(raw) ?? raw;
+  return redactXtreamPathPassword(q) ?? q;
+}
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -148,7 +153,7 @@ export function sanitizeIptvChannel(row: IptvChannelRecord) {
     groupTitle: row.groupTitle,
     logoUrl: row.logoUrl,
     tvgId: row.tvgId,
-    streamUrl: row.streamUrl,
+    streamUrl: redactStreamUrl(row.streamUrl),
     sortOrder: row.sortOrder,
     isEnabled: row.isEnabled,
     createdAt: row.createdAt,
@@ -168,7 +173,7 @@ export function sanitizeVodLibrary(row: VodLibraryRecord) {
     id: row.id,
     name: row.name,
     sourceType: row.sourceType as 'm3u_url' | 'manual',
-    sourceUrl: row.sourceUrl,
+    sourceUrl: row.sourceUrl ? redactStreamUrl(row.sourceUrl) : row.sourceUrl,
     sourceHost,
     isEnabled: row.isEnabled,
     movieCount: row.movieCount,
@@ -201,7 +206,7 @@ export function sanitizeVodItem(row: VodItemRecord) {
     audioInfo: row.audioInfo,
     videoInfo: row.videoInfo,
     durationSec: row.durationSec,
-    streamUrl: row.streamUrl,
+    streamUrl: row.streamUrl ? redactStreamUrl(row.streamUrl) : row.streamUrl,
     episodeCount: row.episodeCount,
     isEnabled: row.isEnabled,
     createdAt: row.createdAt,
@@ -217,7 +222,7 @@ export function sanitizeVodEpisode(row: VodEpisodeRecord) {
     title: row.title,
     thumbnailUrl: row.thumbnailUrl,
     durationSec: row.durationSec,
-    streamUrl: row.streamUrl,
+    streamUrl: row.streamUrl ? redactStreamUrl(row.streamUrl) : row.streamUrl,
     createdAt: row.createdAt,
   };
 }

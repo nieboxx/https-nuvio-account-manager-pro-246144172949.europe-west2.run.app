@@ -196,7 +196,12 @@ export function resolveSafeWebdavTarget(baseUrl: string, relativePath: string): 
     return { valid: false };
   }
   const cleanBasePath = base.pathname.replace(/\/+$/, '') || '';
-  const decoded = decodeURIComponent(relativePath || '/').replaceAll('\\', '/');
+  let decoded = '/';
+  try {
+    decoded = decodeURIComponent(relativePath || '/').replaceAll('\\', '/');
+  } catch {
+    return { valid: false };
+  }
   // Reject traversal or null bytes
   if (decoded.includes('\0') || decoded.split('/').some((seg) => seg === '..')) {
     return { valid: false };
@@ -370,13 +375,13 @@ export async function listWebdavDirectory(
 
   const password = decryptWebdavPassword(server.passwordEnc);
   const authHeader = buildAuthHeader(server.username, password);
-  const headers: Record<string, string> = {
+  const initialOrigin = new URL(safeTarget.url).origin;
+  const baseHeaders: Record<string, string> = {
     Depth: '1',
     Accept: 'application/xml, text/xml, */*',
     'Content-Type': 'application/xml; charset=utf-8',
     'User-Agent': 'Nuvio-WebDAV/1.0',
   };
-  if (authHeader) headers.Authorization = authHeader;
 
   const propfindBody =
     '<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:displayname/><d:getcontentlength/><d:getlastmodified/><d:getcontenttype/></d:prop></d:propfind>';
@@ -392,11 +397,17 @@ export async function listWebdavDirectory(
       };
     }
 
+    const hopHeaders: Record<string, string> = { ...baseHeaders };
+    // Never forward Basic Auth credentials to a different origin on redirect
+    if (authHeader && check.url.origin === initialOrigin) {
+      hopHeaders.Authorization = authHeader;
+    }
+
     let response: Response;
     try {
       response = await fetch(check.url.toString(), {
         method: 'PROPFIND',
-        headers,
+        headers: hopHeaders,
         body: propfindBody,
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
@@ -546,12 +557,12 @@ export async function fetchWebdavStreamResponse(
 
   const password = decryptWebdavPassword(server.passwordEnc);
   const authHeader = buildAuthHeader(server.username, password);
-  const headers: Record<string, string> = {
+  const initialOrigin = new URL(safeTarget.url).origin;
+  const baseHeaders: Record<string, string> = {
     'User-Agent': 'Nuvio-WebDAV/1.0',
   };
-  if (authHeader) headers.Authorization = authHeader;
   if (rangeHeader && /^bytes=/i.test(rangeHeader.trim())) {
-    headers.Range = rangeHeader.trim();
+    baseHeaders.Range = rangeHeader.trim();
   }
 
   let currentUrl = safeTarget.url;
@@ -560,10 +571,15 @@ export async function fetchWebdavStreamResponse(
     if (!check.valid || !check.url) {
       return { ok: false, status: 403, error: 'Zablokowany adres przekierowania.' };
     }
+    const hopHeaders: Record<string, string> = { ...baseHeaders };
+    // Never forward Basic Auth credentials to a different origin on redirect
+    if (authHeader && check.url.origin === initialOrigin) {
+      hopHeaders.Authorization = authHeader;
+    }
     try {
       const response = await fetch(check.url.toString(), {
         method: 'GET',
-        headers,
+        headers: hopHeaders,
         redirect: 'manual',
         signal: AbortSignal.timeout(30_000),
       });

@@ -16,11 +16,23 @@ export type AddonKind =
 
 const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
 
+const FALLBACK_FP_KEY = crypto.randomBytes(32);
+
+function getFingerprintKey(): string | Buffer {
+  const seed =
+    process.env.SESSION_SECRET?.trim() ||
+    process.env.WEBDAV_SECRET?.trim() ||
+    process.env.DATABASE_URL?.trim() ||
+    '';
+  if (!seed) return FALLBACK_FP_KEY;
+  return crypto.createHash('sha256').update(`nuvio-fp:${seed}`).digest();
+}
+
 function extractDeviceFingerprint(req: Request): { deviceHash: string; userAgentShort: string } {
   const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : '';
   const ip = (xff.split(',')[0] || req.socket.remoteAddress || 'unknown').trim();
   const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].trim() : 'Nuvio';
-  const deviceHash = crypto.createHash('sha256').update(`${ip}|${ua}`).digest('hex').slice(0, 24);
+  const deviceHash = crypto.createHmac('sha256', getFingerprintKey()).update(`${ip}|${ua}`).digest('hex').slice(0, 24);
   const userAgentShort = ua.replace(/[^\w\s./()-]/g, '').slice(0, 60) || 'Nuvio';
   return { deviceHash, userAgentShort };
 }

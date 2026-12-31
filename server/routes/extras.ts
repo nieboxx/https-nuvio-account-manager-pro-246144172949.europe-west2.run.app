@@ -48,6 +48,13 @@ import {
   buildTraktManifest,
   resolveSavedAddonPublicUrl,
 } from './addon.ts';
+import { redactUrlPassword, redactXtreamPathPassword } from '../services/xtreamClient.ts';
+
+function redactBackupUrl(raw: string | null | undefined): string | null {
+  if (!raw) return raw ?? null;
+  const q = redactUrlPassword(raw) ?? raw;
+  return redactXtreamPathPassword(q) ?? q;
+}
 
 interface ExtrasRouterDeps {
   db: AppDatabase;
@@ -448,14 +455,14 @@ export function createExtrasRouter({ db, getActor }: ExtrasRouterDeps) {
         iptvPlaylists: playlistRows.map((p) => ({
           name: p.name,
           sourceType: p.sourceType,
-          sourceUrl: p.sourceUrl,
-          epgUrl: p.epgUrl,
+          sourceUrl: redactBackupUrl(p.sourceUrl),
+          epgUrl: redactBackupUrl(p.epgUrl),
           isEnabled: p.isEnabled,
         })),
         vodLibraries: vodLibRows.map((l) => ({
           name: l.name,
           sourceType: l.sourceType,
-          sourceUrl: l.sourceUrl,
+          sourceUrl: redactBackupUrl(l.sourceUrl),
           isEnabled: l.isEnabled,
         })),
         tmdbCustomLists: tmdbListRows.map((l) => ({

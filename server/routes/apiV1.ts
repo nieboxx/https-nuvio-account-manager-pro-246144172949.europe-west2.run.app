@@ -107,6 +107,7 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
 
   const router = express.Router();
   const keyRateLimiter = new SlidingWindowRateLimiter(120, 60 * 1000);
+  const invalidKeyLimiter = new SlidingWindowRateLimiter(30, 60 * 1000);
 
   function requireApiKey(requiredScope?: ApiKeyScope) {
     return async (req: ApiV1Request, res: Response, next: NextFunction): Promise<void> => {
@@ -124,11 +125,22 @@ export function createApiV1Router(deps: CreateApiV1RouterDeps) {
           return;
         }
 
+        const clientIp = getClientIp(req).slice(0, 64);
+        const invalidCheck = invalidKeyLimiter.check(clientIp);
+        if (!invalidCheck.allowed) {
+          res.setHeader('Retry-After', String(invalidCheck.retryAfterSec));
+          res.status(429).json({
+            error: `Zbyt wiele nieudanych prób uwierzytelnienia. Spróbuj ponownie za ${invalidCheck.retryAfterSec} sek.`,
+          });
+          return;
+        }
+
         const keyHash = hashApiKey(rawKey);
         const rows = await db.select().from(apiKeys).where(eq(apiKeys.keyHash, keyHash)).limit(1);
         const row = rows[0];
 
         if (!row) {
+          invalidKeyLimiter.recordFailure(clientIp);
           res.status(401).json({ error: 'Nieprawidłowy klucz API.' });
           return;
         }

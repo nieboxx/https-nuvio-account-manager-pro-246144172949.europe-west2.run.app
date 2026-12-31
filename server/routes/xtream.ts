@@ -13,7 +13,7 @@ import {
 } from '../../src/db/schema.ts';
 import type { AccountRecord, AddonTokenRecord } from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
-import { SlidingWindowRateLimiter, hashApiKey } from '../security.ts';
+import { SlidingWindowRateLimiter, hashApiKey, validateExternalMediaUrl } from '../security.ts';
 import { processExpiredAccounts } from '../services/expirationService.ts';
 import { buildM3uExport } from '../services/iptvParser.ts';
 import { getEpgScheduleMap, getRawXmltv } from '../services/epgService.ts';
@@ -594,7 +594,12 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
         res.status(404).send('Nie znaleziono kanału.');
         return;
       }
-      res.redirect(302, found.streamUrl);
+      const targetCheck = validateExternalMediaUrl(found.streamUrl);
+      if (!targetCheck.valid || !targetCheck.url) {
+        res.status(400).send('Nieprawidłowy adres strumienia.');
+        return;
+      }
+      res.redirect(302, targetCheck.url.toString());
     } catch (err) {
       next(err);
     }
@@ -617,7 +622,12 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
         res.status(404).send('Nie znaleziono filmu.');
         return;
       }
-      res.redirect(302, found.streamUrl);
+      const targetCheck = validateExternalMediaUrl(found.streamUrl);
+      if (!targetCheck.valid || !targetCheck.url) {
+        res.status(400).send('Nieprawidłowy adres strumienia.');
+        return;
+      }
+      res.redirect(302, targetCheck.url.toString());
     } catch (err) {
       next(err);
     }
@@ -640,7 +650,12 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
         res.status(404).send('Nie znaleziono odcinka.');
         return;
       }
-      res.redirect(302, found.streamUrl);
+      const targetCheck = validateExternalMediaUrl(found.streamUrl);
+      if (!targetCheck.valid || !targetCheck.url) {
+        res.status(400).send('Nieprawidłowy adres strumienia.');
+        return;
+      }
+      res.redirect(302, targetCheck.url.toString());
     } catch (err) {
       next(err);
     }

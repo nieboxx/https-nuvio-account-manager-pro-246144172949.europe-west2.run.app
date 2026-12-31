@@ -106,28 +106,80 @@ export function neutralizeCsvCell(value: unknown): string {
   return `"${escaped}"`;
 }
 
-function isPrivateOrLoopbackHost(hostname: string): boolean {
-  const lower = hostname.toLowerCase();
-  if (lower === 'localhost' || lower.endsWith('.local') || lower.endsWith('.internal')) {
+function isPrivateIpv4Octets(octets: number[]): boolean {
+  if (octets.length !== 4 || octets.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = octets as [number, number, number, number];
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT / Tailscale
+  if (a === 169 && b === 254) return true; // link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 0 && c === 0) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 198 && (b === 18 || b === 19)) return true; // benchmarking
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+export function isPrivateOrLoopbackHost(hostname: string): boolean {
+  const cleaned = hostname
+    .trim()
+    .toLowerCase()
+    .replace(/^\[(.*)\]$/, '$1')
+    .replace(/\.+$/, '');
+
+  if (
+    !cleaned ||
+    cleaned === 'localhost' ||
+    cleaned === 'metadata.google.internal' ||
+    cleaned === 'metadata.goog' ||
+    cleaned.endsWith('.local') ||
+    cleaned.endsWith('.internal') ||
+    cleaned.endsWith('.localhost')
+  ) {
     return true;
   }
 
-  const ipType = net.isIP(lower);
+  const ipType = net.isIP(cleaned);
   if (ipType === 4) {
-    const octets = lower.split('.').map((part) => Number.parseInt(part, 10));
-    if (octets.length !== 4 || octets.some((n) => !Number.isFinite(n))) return true;
-    const [a, b] = octets;
-    if (a === 10 || a === 127 || a === 0) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    return false;
+    const octets = cleaned.split('.').map((part) => Number.parseInt(part, 10));
+    return isPrivateIpv4Octets(octets);
   }
 
   if (ipType === 6) {
-    if (lower === '::1' || lower === '::' || lower.startsWith('fc') || lower.startsWith('fd') || lower.startsWith('fe80:')) {
+    const lower = cleaned.toLowerCase();
+    if (
+      lower === '::1' ||
+      lower === '::' ||
+      lower === '0:0:0:0:0:0:0:1' ||
+      lower === '0:0:0:0:0:0:0:0' ||
+      lower.startsWith('fc') ||
+      lower.startsWith('fd') ||
+      lower.startsWith('fe8') ||
+      lower.startsWith('fe9') ||
+      lower.startsWith('fea') ||
+      lower.startsWith('feb') ||
+      lower.startsWith('ff')
+    ) {
       return true;
     }
+
+    // IPv4-mapped IPv6 in dotted form: ::ffff:127.0.0.1
+    const v4Dotted = lower.match(/^(?:0:0:0:0:0|::):ffff:(\d+\.\d+\.\d+\.\d+)$/) || lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (v4Dotted && v4Dotted[1]) {
+      const octets = v4Dotted[1].split('.').map((part) => Number.parseInt(part, 10));
+      return isPrivateIpv4Octets(octets);
+    }
+
+    // IPv4-mapped IPv6 in hex form: ::ffff:7f00:1 (what Node URL produces)
+    const v4Hex = lower.match(/^(?:0:0:0:0:0|::):ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/) || lower.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (v4Hex && v4Hex[1] && v4Hex[2]) {
+      const hi = Number.parseInt(v4Hex[1], 16);
+      const lo = Number.parseInt(v4Hex[2], 16);
+      return isPrivateIpv4Octets([(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff]);
+    }
+
     return false;
   }
 

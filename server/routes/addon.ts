@@ -25,7 +25,29 @@ import type {
   VodItemRecord,
 } from '../../src/db/schema.ts';
 import type { NuvioTVAdapter } from '../integrations/nuvioAdapter.ts';
-import { SlidingWindowRateLimiter, hashApiKey, validateExternalHttpsUrl } from '../security.ts';
+import { SlidingWindowRateLimiter, hashApiKey, isPrivateOrLoopbackHost, validateExternalHttpsUrl } from '../security.ts';
+
+function safeDecodeParam(value: unknown): string {
+  const raw = String(value ?? '');
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return '';
+  }
+}
+
+function sanitizeSafeMediaContentType(rawHeader: string | null, filename: string): string {
+  const base = (rawHeader || '').split(';')[0]?.trim().toLowerCase() || '';
+  if (base.startsWith('video/') || base.startsWith('audio/') || base === 'application/octet-stream') {
+    return base;
+  }
+  return guessVideoContentType(filename);
+}
+
+function sanitizeDispositionFilename(filename: string): string {
+  const clean = filename.replace(/[\r\n"\\/;]/g, '_').replace(/[^\x20-\x7E]/g, '_').trim();
+  return clean.slice(0, 120) || 'video.mp4';
+}
 import { processExpiredAccounts } from '../services/expirationService.ts';
 import { buildM3uExport } from '../services/iptvParser.ts';
 import {
@@ -262,10 +284,7 @@ export function isPrivateOrAuthGatedBaseUrl(baseUrl: string): boolean {
   const host = parsed.hostname.toLowerCase();
   // AI Studio dev preview URLs redirect external clients to Google login (302 HTML)
   if (/^ais-dev-.*\.run\.app$/.test(host)) return true;
-  if (host === 'localhost' || host === '127.0.0.1' || host === '0.0.0.0' || host === '::1') return true;
-  if (host.endsWith('.local') || host.endsWith('.internal')) return true;
-  if (/^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return true;
-  return false;
+  return isPrivateOrLoopbackHost(host);
 }
 
 export function buildAddonBaseUrl(
@@ -3376,7 +3395,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         res.json({ metas: [buildBlockedProxyMeta(req.addonAccount!, 'Nuvio WebDAV', baseUrl, 'other')] });
         return;
       }
-      const catalogId = decodeURIComponent(String(req.params.id || ''));
+      const catalogId = safeDecodeParam(req.params.id);
       const serverId = catalogId.startsWith('nwd:') ? catalogId.slice(4) : '';
       const servers = await loadWebdavServers(db);
       const server = servers.find((s) => s.id === serverId && s.isEnabled);
@@ -3439,7 +3458,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         res.json({ meta: buildBlockedProxyMeta(req.addonAccount!, 'Nuvio WebDAV', baseUrl, 'other') });
         return;
       }
-      const rawId = decodeURIComponent(String(req.params.id || ''));
+      const rawId = safeDecodeParam(req.params.id);
       const decoded = decodeWebdavPathId(rawId);
       if (!decoded) {
         res.status(404).json({ meta: null });
@@ -3488,7 +3507,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         });
         return;
       }
-      const rawId = decodeURIComponent(String(req.params.id || ''));
+      const rawId = safeDecodeParam(req.params.id);
       const decoded = decodeWebdavPathId(rawId);
       if (!decoded) {
         res.json({ streams: [] });
@@ -3528,11 +3547,19 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       }
       const serverId = String(req.params.serverId || '').trim();
       const encodedPath = String(req.params.encodedPath || '').trim();
+      if (!encodedPath || encodedPath.length > 2048) {
+        res.status(400).send('Nieprawidłowy identyfikator pliku.');
+        return;
+      }
       let relativePath = '';
       try {
         relativePath = Buffer.from(encodedPath, 'base64url').toString('utf8');
       } catch {
         res.status(400).send('Nieprawidłowy identyfikator pliku.');
+        return;
+      }
+      if (!relativePath.startsWith('/')) {
+        res.status(400).send('Nieprawidłowa ścieżka pliku.');
         return;
       }
       const servers = await loadWebdavServers(db);
@@ -3549,8 +3576,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       }
       const upRes = upstream.response;
       res.status(upRes.status);
-      const contentType = upRes.headers.get('content-type') || guessVideoContentType(upstream.filename || 'video.mp4');
+      const safeFilename = upstream.filename || 'video.mp4';
+      const contentType = sanitizeSafeMediaContentType(upRes.headers.get('content-type'), safeFilename);
       res.setHeader('Content-Type', contentType);
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Content-Disposition', `inline; filename="${sanitizeDispositionFilename(safeFilename)}"`);
       res.setHeader('Accept-Ranges', upRes.headers.get('accept-ranges') || 'bytes');
       const contentLength = upRes.headers.get('content-length');
       if (contentLength) res.setHeader('Content-Length', contentLength);
@@ -3626,7 +3656,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/webdav/stream/:type/:id.json', resolveAddonToken, handleWebdavStream);
 
   async function handleUnifiedCatalog(req: AddonRequest, res: Response, next: NextFunction) {
-    const catalogId = decodeURIComponent(String(req.params.id || ''));
+    const catalogId = safeDecodeParam(req.params.id);
     if (catalogId === 'nmp-status') return handleCatalog(req, res, next);
     if (catalogId.startsWith('nwd:')) return handleWebdavCatalog(req, res, next);
     if (catalogId.startsWith('npx:')) {
@@ -3693,7 +3723,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/all/catalog/:type/:id/:extra.json', resolveAddonToken, handleUnifiedCatalog);
 
   async function handleUnifiedMeta(req: AddonRequest, res: Response, next: NextFunction) {
-    const rawId = decodeURIComponent(String(req.params.id || ''));
+    const rawId = safeDecodeParam(req.params.id);
     const type = String(req.params.type || 'movie');
     if (rawId.startsWith('nmp:')) return handleStatusMeta(req, res, next);
     if (rawId.startsWith('nwd:')) return handleWebdavMeta(req, res, next);
@@ -3720,7 +3750,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   router.get('/:token/all/meta/:type/:id.json', resolveAddonToken, handleUnifiedMeta);
 
   async function handleUnifiedStream(req: AddonRequest, res: Response, next: NextFunction) {
-    const rawId = decodeURIComponent(String(req.params.id || ''));
+    const rawId = safeDecodeParam(req.params.id);
     const type = String(req.params.type || 'movie');
     if (rawId.startsWith('nwd:')) return handleWebdavStream(req, res, next);
     try {

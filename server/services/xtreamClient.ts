@@ -37,9 +37,24 @@ export function redactUrlPassword(rawUrl: string | null | undefined): string | n
   }
 }
 
+export function redactXtreamPathPassword(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    const match = parsed.pathname.match(/^(\/(?:live|movie|series)\/[^/]+\/)([^/]+)(\/.*)$/);
+    if (!match) return rawUrl;
+    parsed.pathname = `${match[1]}${REDACTED_SENTINEL}${match[3]}`;
+    return parsed.toString().replaceAll('%2A%2A%2A', REDACTED_SENTINEL);
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function isRedactedUrl(rawUrl: string | null | undefined): boolean {
   if (!rawUrl) return false;
-  return /([?&](?:password|pass|pwd)=)(\*\*\*|%2A%2A%2A)(?:&|$)/i.test(rawUrl);
+  if (/([?&](?:password|pass|pwd)=)(\*\*\*|%2A%2A%2A)(?:&|$)/i.test(rawUrl)) return true;
+  if (/\/(?:live|movie|series)\/[^/]+\/(?:\*\*\*|%2A%2A%2A)\//i.test(rawUrl)) return true;
+  return false;
 }
 
 /**
