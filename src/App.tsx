@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
+  HardDrive,
   History,
   KeyRound,
   LayoutDashboard,
@@ -37,6 +38,7 @@ import { HistoryView } from './components/views/HistoryView';
 import { NotificationsView } from './components/views/NotificationsView';
 import { ApiView } from './components/views/ApiView';
 import { AddonView } from './components/views/AddonView';
+import { WebdavView } from './components/views/WebdavView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -47,6 +49,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'history', label: 'Historia', icon: History },
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
+  { id: 'webdav', label: 'WebDAV', icon: HardDrive },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -641,6 +644,8 @@ export default function App() {
           )}
 
           {activeTab === 'tools' && <ToolsView onToast={showToast} />}
+
+          {activeTab === 'webdav' && <WebdavView onToast={showToast} />}
 
           {activeTab === 'addon' && (
             <AddonView

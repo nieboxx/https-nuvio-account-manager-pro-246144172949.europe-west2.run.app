@@ -26,6 +26,8 @@ import type {
   VodItem,
   VodLibrary,
   VodSummary,
+  WebdavEntry,
+  WebdavServer,
 } from '../types';
 import { getFirebaseIdToken } from './firebase';
 
@@ -396,6 +398,7 @@ export const api = {
       tmdbManifestUrl?: string;
       torboxManifestUrl?: string;
       debridlinkManifestUrl?: string;
+      webdavManifestUrl?: string;
       subtitlesManifestUrl?: string;
       traktManifestUrl?: string;
       xtream?: {
@@ -1185,4 +1188,56 @@ export const api = {
       manifest: Record<string, unknown>;
       effectiveBaseUrl: string;
     }>('/api/debridlink/preview'),
+
+  // WebDAV
+  getWebdavServers: () =>
+    request<{ servers: WebdavServer[]; serverTime: string }>('/api/webdav/servers'),
+
+  createWebdavServer: (payload: {
+    name: string;
+    baseUrl: string;
+    username?: string;
+    password?: string;
+    isEnabled?: boolean;
+  }) =>
+    request<{ server: WebdavServer; entriesCount: number; latencyMs: number; serverTime: string }>(
+      '/api/webdav/servers',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  updateWebdavServer: (
+    id: string,
+    payload: { name?: string; baseUrl?: string; username?: string; password?: string; isEnabled?: boolean },
+  ) =>
+    request<{ server: WebdavServer; serverTime: string }>(
+      `/api/webdav/servers/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  testWebdavServer: (id: string) =>
+    request<{ ok: boolean; entriesCount: number; latencyMs: number; serverTime: string }>(
+      `/api/webdav/servers/${encodeURIComponent(id)}/test`,
+      { method: 'POST' },
+    ),
+
+  browseWebdavServer: (id: string, path = '/', refresh = false) => {
+    const qs = new URLSearchParams();
+    if (path) qs.set('path', path);
+    if (refresh) qs.set('refresh', '1');
+    return request<{ path: string; entries: WebdavEntry[]; latencyMs: number; serverTime: string }>(
+      `/api/webdav/servers/${encodeURIComponent(id)}/browse?${qs.toString()}`,
+    );
+  },
+
+  deleteWebdavServer: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/webdav/servers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
 };

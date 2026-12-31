@@ -40,6 +40,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
     tmdbManifestUrl?: string;
     torboxManifestUrl?: string;
     debridlinkManifestUrl?: string;
+    webdavManifestUrl?: string;
     subtitlesManifestUrl?: string;
     traktManifestUrl?: string;
     proxyLinks: ProxyAddonLink[];
@@ -143,6 +144,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         tmdbManifestUrl: res.tmdbManifestUrl,
         torboxManifestUrl: res.torboxManifestUrl,
         debridlinkManifestUrl: res.debridlinkManifestUrl,
+        webdavManifestUrl: res.webdavManifestUrl,
         subtitlesManifestUrl: res.subtitlesManifestUrl,
         traktManifestUrl: res.traktManifestUrl,
         proxyLinks: res.proxyLinks || [],
@@ -515,7 +517,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
             </h2>
           </div>
           <p className="text-xs text-slate-400 leading-relaxed">
-            Dodaj adres HTTPS zewnętrznego dodatku (<span className="font-mono text-slate-300">.../manifest.json</span>). Użytkownicy otrzymają link przez nasz serwer — po wygaśnięciu abonamentu dostęp do katalogu i strumieni jest natychmiast blokowany.
+            Dodaj adres HTTPS zewnętrznego dodatku — może to być sam adres główny (np. <span className="font-mono text-slate-300">https://moviestreamer.048057.xyz/</span>), link <span className="font-mono text-slate-300">.../manifest.json</span>, <span className="font-mono text-slate-300">.../configure</span> lub <span className="font-mono text-slate-300">stremio://</span>. System sam dopisze <span className="font-mono text-slate-300">/manifest.json</span>.
           </p>
         </div>
 
@@ -538,15 +540,16 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
           </div>
           <div className="md:col-span-6">
             <label htmlFor="proxy-url" className="block text-xs font-medium text-slate-300 mb-1">
-              Adres źródłowy manifest.json (HTTPS)
+              Adres dodatku (HTTPS / manifest.json / stremio://)
             </label>
             <input
               id="proxy-url"
-              type="url"
+              type="text"
+              inputMode="url"
               required
               value={proxyUrl}
               onChange={(e) => setProxyUrl(e.target.value)}
-              placeholder="https://twoj-dodatek.pl/manifest.json"
+              placeholder="https://moviestreamer.048057.xyz/"
               className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
             />
           </div>
@@ -714,7 +717,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Wklej tylko ten jeden adres w Nuvio — łączy status konta oraz wyłącznie podłączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata) z pamięcią podręczną dla maksymalnej stabilności.
+                    Wklej tylko ten jeden adres w Nuvio — łączy status konta, podłączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata) oraz aktywne serwery WebDAV z pamięcią podręczną dla maksymalnej stabilności.
                   </p>
                   <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
                     <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
@@ -756,6 +759,24 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                       </button>
                     </div>
                   </div>
+                  {generatedModal.webdavManifestUrl && (
+                    <div className="space-y-1">
+                      <div className="text-[11px] text-[#60A5FA] font-medium">WebDAV (manifest.json)</div>
+                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                          {generatedModal.webdavManifestUrl}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopyUrl(generatedModal.webdavManifestUrl!)}
+                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                        >
+                          {copiedUrl === generatedModal.webdavManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                          {copiedUrl === generatedModal.webdavManifestUrl ? 'Skopiowano' : 'Kopiuj'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </details>
 

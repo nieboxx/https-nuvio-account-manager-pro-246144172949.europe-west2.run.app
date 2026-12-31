@@ -458,12 +458,34 @@ export interface DebridlinkTorrentItem {
   hasPolishSubtitleFile: boolean;
 }
 
+export interface WebdavServer {
+  id: string;
+  name: string;
+  baseUrl: string;
+  host: string;
+  username: string;
+  hasPassword: boolean;
+  isEnabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WebdavEntry {
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  lastModified: string;
+  contentType: string;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
   | 'history'
   | 'notifications'
   | 'tools'
+  | 'webdav'
   | 'addon'
   | 'api'
   | 'integration'

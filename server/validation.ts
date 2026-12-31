@@ -276,7 +276,7 @@ export const createProxiedAddonSchema = z.object({
   upstreamManifestUrl: z
     .string()
     .trim()
-    .min(12, 'Podaj pełny adres HTTPS zakończony na /manifest.json.')
+    .min(12, 'Podaj poprawny adres HTTPS dodatku (np. https://domena.pl/ lub .../manifest.json).')
     .max(500, 'Adres URL jest zbyt długi.'),
   isEnabled: z.boolean().optional().default(true),
 });
@@ -291,7 +291,7 @@ export const updateProxiedAddonSchema = z.object({
   upstreamManifestUrl: z
     .string()
     .trim()
-    .min(12, 'Podaj pełny adres HTTPS zakończony na /manifest.json.')
+    .min(12, 'Podaj poprawny adres HTTPS dodatku (np. https://domena.pl/ lub .../manifest.json).')
     .max(500, 'Adres URL jest zbyt długi.')
     .optional(),
   isEnabled: z.boolean().optional(),

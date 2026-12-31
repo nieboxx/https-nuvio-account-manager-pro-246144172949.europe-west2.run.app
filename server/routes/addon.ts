@@ -55,6 +55,16 @@ import {
   searchTorboxCombined,
   type TorboxTorrentItem,
 } from '../services/torboxService.ts';
+import { Readable } from 'node:stream';
+import {
+  decodeWebdavPathId,
+  encodeWebdavPathId,
+  fetchWebdavStreamResponse,
+  formatBytesPl as formatWebdavBytes,
+  guessVideoContentType,
+  listWebdavVideosRecursive,
+  loadWebdavServers,
+} from '../services/webdavService.ts';
 import {
   getOpenSubtitleDownloadLink,
   isOpenSubtitlesConfigured,
@@ -82,7 +92,10 @@ export function validateUpstreamManifestUrl(rawUrl: string): {
   upstreamBaseUrl?: string;
   host?: string;
 } {
-  const trimmed = rawUrl.trim();
+  let trimmed = rawUrl.trim();
+  if (/^stremio:\/\//i.test(trimmed)) {
+    trimmed = `https://${trimmed.slice('stremio://'.length)}`;
+  }
   if (trimmed.includes('..') || trimmed.includes('\\')) {
     return { valid: false, reason: 'Ścieżka adresu dodatku zawiera niedozwolone znaki.' };
   }
@@ -94,11 +107,13 @@ export function validateUpstreamManifestUrl(rawUrl: string): {
   if (parsed.username || parsed.password || parsed.hash) {
     return { valid: false, reason: 'Adres dodatku nie może zawierać danych logowania ani fragmentu #.' };
   }
-  if (!parsed.pathname.endsWith('/manifest.json')) {
-    return { valid: false, reason: 'Adres dodatku musi kończyć się na /manifest.json.' };
+  let pathname = parsed.pathname.replace(/\/+$/, '');
+  if (!pathname.endsWith('/manifest.json')) {
+    pathname = pathname.replace(/\/configure$/i, '').replace(/\/+$/, '');
+    pathname = `${pathname}/manifest.json`;
   }
-  const manifestUrl = `${parsed.protocol}//${parsed.host}${parsed.pathname}${parsed.search}`;
-  const basePath = parsed.pathname.slice(0, -'/manifest.json'.length).replace(/\/+$/, '');
+  const manifestUrl = `${parsed.protocol}//${parsed.host}${pathname}${parsed.search}`;
+  const basePath = pathname.slice(0, -'/manifest.json'.length).replace(/\/+$/, '');
   const upstreamBaseUrl = `${parsed.protocol}//${parsed.host}${basePath}`;
   return {
     valid: true,
@@ -3287,10 +3302,12 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
   router.get('/:token/all/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
     try {
-      const [savedPublicUrl, loadedProxies] = await Promise.all([
+      const [savedPublicUrl, loadedProxies, webdavServers] = await Promise.all([
         resolveSavedAddonPublicUrl(db),
         loadEnabledProxyManifests().catch(() => []),
+        loadWebdavServers(db).catch(() => []),
       ]);
+      const enabledWebdav = webdavServers.filter((s) => s.isEnabled);
       const externalCatalogs: Array<Record<string, unknown>> = [];
       const externalNames: string[] = [];
       const extraIdPrefixes = new Set<string>();
@@ -3318,6 +3335,21 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           });
         }
       }
+      if (enabledWebdav.length > 0) {
+        extraIdPrefixes.add('nwd:');
+        for (const srv of enabledWebdav) {
+          externalNames.push(`WebDAV: ${srv.name}`);
+          externalCatalogs.push({
+            type: 'other',
+            id: `nwd:${srv.id}`,
+            name: `WebDAV — ${srv.name}`,
+            extra: [
+              { name: 'search', isRequired: false },
+              { name: 'skip', isRequired: false },
+            ],
+          });
+        }
+      }
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
       res.setHeader('Cache-Control', 'no-store');
       res.json(
@@ -3335,9 +3367,268 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     }
   });
 
+  async function handleWebdavCatalog(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      if (!isAccountActive(req.addonAccount!)) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ metas: [buildBlockedProxyMeta(req.addonAccount!, 'Nuvio WebDAV', baseUrl, 'other')] });
+        return;
+      }
+      const catalogId = decodeURIComponent(String(req.params.id || ''));
+      const serverId = catalogId.startsWith('nwd:') ? catalogId.slice(4) : '';
+      const servers = await loadWebdavServers(db);
+      const server = servers.find((s) => s.id === serverId && s.isEnabled);
+      if (!server) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ metas: [] });
+        return;
+      }
+      const extra = parseStremioExtra(req.params.extra ? String(req.params.extra) : '');
+      const listed = await listWebdavVideosRecursive(server, 2, 200);
+      if (!listed.ok) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ metas: [] });
+        return;
+      }
+      let filtered = listed.videos;
+      if (extra.search) {
+        const needle = extra.search.toLowerCase();
+        filtered = filtered.filter(
+          (v) => v.name.toLowerCase().includes(needle) || v.path.toLowerCase().includes(needle),
+        );
+      }
+      const page = filtered.slice(extra.skip, extra.skip + 20);
+      const metas = await Promise.all(
+        page.map((video) => {
+          const id = encodeWebdavPathId(server.id, video.path);
+          const cleanName = video.name.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[._]+/g, ' ').trim() || video.name;
+          const sizeLabel = formatWebdavBytes(video.size);
+          const folder = video.path.slice(0, video.path.lastIndexOf('/')) || '/';
+          const baseMeta: Record<string, unknown> = {
+            id,
+            type: 'other',
+            name: cleanName,
+            poster: `${baseUrl}/addon/poster-active.png`,
+            posterShape: 'poster',
+            background: `${baseUrl}/addon/banner.png`,
+            description: [
+              `Serwer WebDAV: ${server.name}`,
+              `Folder: ${folder}`,
+              ...(sizeLabel ? [`Rozmiar: ${sizeLabel}`] : []),
+              `Plik: ${video.name}`,
+            ].join('\n'),
+          };
+          return enrichMetaWithTmdb(baseMeta, video.name);
+        }),
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ metas });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function handleWebdavMeta(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      if (!isAccountActive(req.addonAccount!)) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({ meta: buildBlockedProxyMeta(req.addonAccount!, 'Nuvio WebDAV', baseUrl, 'other') });
+        return;
+      }
+      const rawId = decodeURIComponent(String(req.params.id || ''));
+      const decoded = decodeWebdavPathId(rawId);
+      if (!decoded) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      const servers = await loadWebdavServers(db);
+      const server = servers.find((s) => s.id === decoded.serverId && s.isEnabled);
+      if (!server) {
+        res.status(404).json({ meta: null });
+        return;
+      }
+      const filename = decoded.relativePath.split('/').pop() || 'Wideo WebDAV';
+      const cleanName = filename.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[._]+/g, ' ').trim() || filename;
+      const folder = decoded.relativePath.slice(0, decoded.relativePath.lastIndexOf('/')) || '/';
+      const baseMeta: Record<string, unknown> = {
+        id: rawId,
+        type: 'other',
+        name: cleanName,
+        poster: `${baseUrl}/addon/poster-active.png`,
+        posterShape: 'poster',
+        background: `${baseUrl}/addon/banner.png`,
+        description: `Serwer WebDAV: ${server.name}\nFolder: ${folder}\nPlik: ${filename}`,
+      };
+      const meta = await enrichMetaWithTmdb(baseMeta, filename);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ meta });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  async function handleWebdavStream(req: AddonRequest, res: Response, next: NextFunction) {
+    try {
+      const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      if (!isAccountActive(req.addonAccount!)) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          streams: [
+            {
+              name: 'Nuvio WebDAV',
+              title: 'Abonament wygasł lub konto zostało zablokowane.',
+              externalUrl: baseUrl,
+            },
+          ],
+        });
+        return;
+      }
+      const rawId = decodeURIComponent(String(req.params.id || ''));
+      const decoded = decodeWebdavPathId(rawId);
+      if (!decoded) {
+        res.json({ streams: [] });
+        return;
+      }
+      const servers = await loadWebdavServers(db);
+      const server = servers.find((s) => s.id === decoded.serverId && s.isEnabled);
+      if (!server) {
+        res.json({ streams: [] });
+        return;
+      }
+      const rawToken = String(req.params.token || '').trim();
+      const b64Path = Buffer.from(decoded.relativePath, 'utf8').toString('base64url');
+      const filename = decoded.relativePath.split('/').pop() || 'Wideo';
+      const playUrl = `${baseUrl}/addon/${encodeURIComponent(rawToken)}/webdav/play/${encodeURIComponent(server.id)}/${b64Path}`;
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        streams: [
+          {
+            name: `WebDAV • ${server.name}`,
+            title: filename,
+            url: playUrl,
+          },
+        ],
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  // Range-capable authenticated WebDAV stream proxy (keeps credentials strictly server-side)
+  router.get('/:token/webdav/play/:serverId/:encodedPath', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      if (!isAccountActive(req.addonAccount!)) {
+        res.status(403).send('Abonament wygasł lub konto zostało zablokowane.');
+        return;
+      }
+      const serverId = String(req.params.serverId || '').trim();
+      const encodedPath = String(req.params.encodedPath || '').trim();
+      let relativePath = '';
+      try {
+        relativePath = Buffer.from(encodedPath, 'base64url').toString('utf8');
+      } catch {
+        res.status(400).send('Nieprawidłowy identyfikator pliku.');
+        return;
+      }
+      const servers = await loadWebdavServers(db);
+      const server = servers.find((s) => s.id === serverId && s.isEnabled);
+      if (!server) {
+        res.status(404).send('Nie znaleziono aktywnego serwera WebDAV.');
+        return;
+      }
+      const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      const upstream = await fetchWebdavStreamResponse(server, relativePath, rangeHeader);
+      if (!upstream.ok || !upstream.response) {
+        res.status(upstream.status || 502).send(upstream.error || 'Błąd strumienia WebDAV.');
+        return;
+      }
+      const upRes = upstream.response;
+      res.status(upRes.status);
+      const contentType = upRes.headers.get('content-type') || guessVideoContentType(upstream.filename || 'video.mp4');
+      res.setHeader('Content-Type', contentType);
+      res.setHeader('Accept-Ranges', upRes.headers.get('accept-ranges') || 'bytes');
+      const contentLength = upRes.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = upRes.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      res.setHeader('Cache-Control', 'no-store');
+
+      if (!upRes.body) {
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upRes.body as unknown as import('node:stream/web').ReadableStream);
+      req.on('close', () => {
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      });
+      nodeStream.on('error', () => {
+        if (!res.headersSent) res.status(502).end();
+        else res.end();
+      });
+      nodeStream.pipe(res);
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Standalone WebDAV addon endpoints
+  router.get('/:token/webdav/manifest.json', resolveAddonToken, async (req: AddonRequest, res, next) => {
+    try {
+      const [savedPublicUrl, servers] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        loadWebdavServers(db).catch(() => []),
+      ]);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const enabled = servers.filter((s) => s.isEnabled);
+      const account = req.addonAccount!;
+      const isActive = isAccountActive(account);
+      const safeSuffix = req.addonToken!.tokenPrefix.replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'webdav';
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        id: isActive ? `pro.nuvio.webdav.${safeSuffix}` : `pro.nuvio.webdav.${safeSuffix}.blocked`,
+        version: '1.0.0',
+        name: isActive
+          ? `Nuvio WebDAV • ${formatRemainingShortPl(account.endDate, account.status)}`
+          : account.status === 'suspended'
+            ? '[ZABLOKOWANE] Nuvio WebDAV'
+            : '[WYGASŁO] Nuvio WebDAV',
+        description: isActive
+          ? `Biblioteka plików wideo z podłączonych serwerów WebDAV (${enabled.map((s) => s.name).join(', ') || 'brak aktywnych serwerów'}).`
+          : 'Abonament wygasł lub konto zostało zablokowane.',
+        logo: `${baseUrl}/addon/logo.png`,
+        background: `${baseUrl}/addon/banner.png`,
+        resources: ['catalog', 'meta', 'stream'],
+        types: ['other'],
+        idPrefixes: ['nwd:'],
+        catalogs: enabled.map((srv) => ({
+          type: 'other',
+          id: `nwd:${srv.id}`,
+          name: `WebDAV — ${srv.name}`,
+          extra: [
+            { name: 'search', isRequired: false },
+            { name: 'skip', isRequired: false },
+          ],
+        })),
+        behaviorHints: { configurable: false, configurationRequired: false },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+  router.get('/:token/webdav/catalog/:type/:id.json', resolveAddonToken, handleWebdavCatalog);
+  router.get('/:token/webdav/catalog/:type/:id/:extra.json', resolveAddonToken, handleWebdavCatalog);
+  router.get('/:token/webdav/meta/:type/:id.json', resolveAddonToken, handleWebdavMeta);
+  router.get('/:token/webdav/stream/:type/:id.json', resolveAddonToken, handleWebdavStream);
+
   async function handleUnifiedCatalog(req: AddonRequest, res: Response, next: NextFunction) {
     const catalogId = decodeURIComponent(String(req.params.id || ''));
     if (catalogId === 'nmp-status') return handleCatalog(req, res, next);
+    if (catalogId.startsWith('nwd:')) return handleWebdavCatalog(req, res, next);
     if (catalogId.startsWith('npx:')) {
       try {
         if (!isAccountActive(req.addonAccount!)) {
@@ -3405,6 +3696,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     const rawId = decodeURIComponent(String(req.params.id || ''));
     const type = String(req.params.type || 'movie');
     if (rawId.startsWith('nmp:')) return handleStatusMeta(req, res, next);
+    if (rawId.startsWith('nwd:')) return handleWebdavMeta(req, res, next);
     try {
       if (!isAccountActive(req.addonAccount!)) {
         const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
@@ -3430,6 +3722,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   async function handleUnifiedStream(req: AddonRequest, res: Response, next: NextFunction) {
     const rawId = decodeURIComponent(String(req.params.id || ''));
     const type = String(req.params.type || 'movie');
+    if (rawId.startsWith('nwd:')) return handleWebdavStream(req, res, next);
     try {
       if (!isAccountActive(req.addonAccount!)) {
         const savedPublicUrl = await resolveSavedAddonPublicUrl(db);

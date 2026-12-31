@@ -77,6 +77,15 @@ import {
   parseXtreamCredentialsFromUrl,
 } from './server/services/xtreamClient.ts';
 import {
+  clearWebdavCache,
+  encryptWebdavPassword,
+  listWebdavDirectory,
+  loadWebdavServers,
+  normalizeWebdavBaseUrl,
+  saveWebdavServers,
+  toPublicWebdavServer,
+} from './server/services/webdavService.ts';
+import {
   BUILT_IN_TMDB_CATALOGS,
   fetchTmdbCatalog,
   fetchTmdbCustomList,
@@ -1974,6 +1983,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       tmdbManifestUrl: `${baseUrl}/addon/${rawToken}/tmdb/manifest.json`,
       torboxManifestUrl: `${baseUrl}/addon/${rawToken}/torbox/manifest.json`,
       debridlinkManifestUrl: `${baseUrl}/addon/${rawToken}/debridlink/manifest.json`,
+      webdavManifestUrl: `${baseUrl}/addon/${rawToken}/webdav/manifest.json`,
       subtitlesManifestUrl: `${baseUrl}/addon/${rawToken}/subtitles/manifest.json`,
       traktManifestUrl: `${baseUrl}/addon/${rawToken}/trakt/manifest.json`,
       xtream: {
@@ -4194,6 +4204,217 @@ app.get('/api/torbox/preview', requireAdmin, async (req: AuthRequest, res, next)
       manifest: buildTorboxManifest(null, baseUrl, 'preview'),
       effectiveBaseUrl: baseUrl,
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin WebDAV Servers Management API
+// =========================================================
+app.get('/api/webdav/servers', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const servers = await loadWebdavServers(db);
+    res.json({
+      servers: servers.map(toPublicWebdavServer),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/webdav/servers', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const name = String(body.name || '').trim().slice(0, 80);
+    const rawUrl = String(body.baseUrl || '').trim();
+    const username = String(body.username || '').trim().slice(0, 160);
+    const password = typeof body.password === 'string' ? body.password.slice(0, 300) : '';
+    const isEnabled = body.isEnabled !== false;
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Nazwa serwera WebDAV musi mieć co najmniej 2 znaki.' });
+      return;
+    }
+    const norm = normalizeWebdavBaseUrl(rawUrl);
+    if (!norm.valid || !norm.baseUrl) {
+      res.status(400).json({ error: norm.reason || 'Nieprawidłowy adres serwera WebDAV.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newServer = {
+      id: crypto.randomUUID(),
+      name,
+      baseUrl: norm.baseUrl,
+      username,
+      passwordEnc: password ? encryptWebdavPassword(password) : '',
+      isEnabled,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const probe = await listWebdavDirectory(newServer, '/', 12_000, true);
+    if (!probe.ok) {
+      res.status(400).json({ error: probe.error || 'Nie udało się połączyć z serwerem WebDAV.' });
+      return;
+    }
+
+    const existing = await loadWebdavServers(db);
+    const nextList = [...existing, newServer];
+    await saveWebdavServers(db, nextList, getActor(req));
+    await createAuditLog(db, {
+      eventType: 'WEBDAV_SERVER_CREATED',
+      actor: getActor(req),
+      summary: `Dodano serwer WebDAV „${name}”.`,
+      details: { serverId: newServer.id, host: toPublicWebdavServer(newServer).host },
+    });
+
+    res.status(201).json({
+      server: toPublicWebdavServer(newServer),
+      entriesCount: probe.entries?.length || 0,
+      latencyMs: probe.latencyMs,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/webdav/servers/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadWebdavServers(db);
+    const idx = servers.findIndex((s) => s.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Nie znaleziono serwera WebDAV.' });
+      return;
+    }
+    const current = servers[idx]!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+
+    let nextName = current.name;
+    if (typeof body.name === 'string') {
+      const trimmed = body.name.trim().slice(0, 80);
+      if (trimmed.length < 2) {
+        res.status(400).json({ error: 'Nazwa serwera WebDAV musi mieć co najmniej 2 znaki.' });
+        return;
+      }
+      nextName = trimmed;
+    }
+
+    let nextBaseUrl = current.baseUrl;
+    if (typeof body.baseUrl === 'string') {
+      const norm = normalizeWebdavBaseUrl(body.baseUrl);
+      if (!norm.valid || !norm.baseUrl) {
+        res.status(400).json({ error: norm.reason || 'Nieprawidłowy adres serwera WebDAV.' });
+        return;
+      }
+      nextBaseUrl = norm.baseUrl;
+    }
+
+    const nextUsername =
+      typeof body.username === 'string' ? body.username.trim().slice(0, 160) : current.username;
+    const nextPasswordEnc =
+      typeof body.password === 'string' && body.password.length > 0
+        ? encryptWebdavPassword(body.password.slice(0, 300))
+        : current.passwordEnc;
+    const nextEnabled = typeof body.isEnabled === 'boolean' ? body.isEnabled : current.isEnabled;
+
+    const updated = {
+      ...current,
+      name: nextName,
+      baseUrl: nextBaseUrl,
+      username: nextUsername,
+      passwordEnc: nextPasswordEnc,
+      isEnabled: nextEnabled,
+      updatedAt: new Date().toISOString(),
+    };
+    const nextList = [...servers];
+    nextList[idx] = updated;
+    await saveWebdavServers(db, nextList, getActor(req));
+    clearWebdavCache(updated.id);
+
+    res.json({
+      server: toPublicWebdavServer(updated),
+      serverTime: updated.updatedAt,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/webdav/servers/:id/test', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadWebdavServers(db);
+    const server = servers.find((s) => s.id === targetId);
+    if (!server) {
+      res.status(404).json({ error: 'Nie znaleziono serwera WebDAV.' });
+      return;
+    }
+    const probe = await listWebdavDirectory(server, '/', 12_000, true);
+    if (!probe.ok) {
+      res.status(400).json({ error: probe.error || 'Błąd połączenia z serwerem WebDAV.' });
+      return;
+    }
+    res.json({
+      ok: true,
+      entriesCount: probe.entries?.length || 0,
+      latencyMs: probe.latencyMs,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/webdav/servers/:id/browse', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadWebdavServers(db);
+    const server = servers.find((s) => s.id === targetId);
+    if (!server) {
+      res.status(404).json({ error: 'Nie znaleziono serwera WebDAV.' });
+      return;
+    }
+    const relPath = typeof req.query.path === 'string' && req.query.path.trim() ? req.query.path.trim() : '/';
+    const listed = await listWebdavDirectory(server, relPath, 12_000, req.query.refresh === '1');
+    if (!listed.ok) {
+      res.status(400).json({ error: listed.error || 'Nie udało się odczytać katalogu WebDAV.' });
+      return;
+    }
+    res.json({
+      path: relPath.startsWith('/') ? relPath : `/${relPath}`,
+      entries: listed.entries || [],
+      latencyMs: listed.latencyMs,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/webdav/servers/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadWebdavServers(db);
+    const target = servers.find((s) => s.id === targetId);
+    if (!target) {
+      res.status(404).json({ error: 'Nie znaleziono serwera WebDAV.' });
+      return;
+    }
+    const nextList = servers.filter((s) => s.id !== targetId);
+    await saveWebdavServers(db, nextList, getActor(req));
+    clearWebdavCache(targetId);
+    await createAuditLog(db, {
+      eventType: 'WEBDAV_SERVER_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto serwer WebDAV „${target.name}”.`,
+      details: { serverId: targetId },
+    });
+    res.json({ ok: true, serverTime: new Date().toISOString() });
   } catch (err) {
     next(err);
   }

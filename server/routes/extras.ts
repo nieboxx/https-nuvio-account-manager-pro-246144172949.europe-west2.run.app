@@ -435,7 +435,10 @@ export function createExtrasRouter({ db, getActor }: ExtrasRouterDeps) {
       const payload = {
         schemaVersion: 1,
         exportedAt: new Date().toISOString(),
-        appSettings: settingsRows[0] ? { addonPublicUrl: settingsRows[0].addonPublicUrl } : null,
+        appSettings: (() => {
+          const def = settingsRows.find((r) => r.id === 'default');
+          return def ? { addonPublicUrl: def.addonPublicUrl } : null;
+        })(),
         accounts: accountRows,
         proxiedAddons: proxyRows.map((p) => ({
           name: p.name,
