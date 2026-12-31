@@ -4170,9 +4170,38 @@ app.all('/api/*', (_req, res) => {
 });
 
 // Centralized error handler (no stack traces or internal DB details leaked)
-app.use((err: Error, _req: Request, res: Response, _next: NextFunction) => {
+app.use((err: Error & { code?: string; cause?: { code?: string } }, _req: Request, res: Response, _next: NextFunction) => {
   console.error('[Nuvio API Error]:', err);
-  res.status(500).json({ error: 'Wystąpił wewnętrzny błąd serwera.' });
+  const pgCode = err?.code || err?.cause?.code || '';
+  if (pgCode === '42P01') {
+    res.status(500).json({
+      error: 'Brakuje tabel w bazie danych (42P01). Sprawdź logi Render lub ponownie uruchom usługę.',
+    });
+    return;
+  }
+  if (pgCode === '42703') {
+    res.status(500).json({
+      error: 'Struktura starej bazy danych nie pasuje do nowej wersji (42703). Utwórz czystą bazę PostgreSQL w Renderze i podmień DATABASE_URL.',
+    });
+    return;
+  }
+  if (pgCode === '28P01' || pgCode === '3D000') {
+    res.status(500).json({
+      error: `Błąd dostępu do bazy danych (${pgCode}). Sprawdź DATABASE_URL w Render → Environment.`,
+    });
+    return;
+  }
+  if (pgCode === 'ECONNREFUSED' || pgCode === 'ENOTFOUND' || pgCode === 'ETIMEDOUT' || pgCode === 'ERR_INVALID_URL') {
+    res.status(500).json({
+      error: `Nie można połączyć się z bazą danych (${pgCode}). Sprawdź Internal Database URL w DATABASE_URL.`,
+    });
+    return;
+  }
+  res.status(500).json({
+    error: pgCode
+      ? `Wystąpił wewnętrzny błąd serwera (${pgCode}).`
+      : 'Wystąpił wewnętrzny błąd serwera.',
+  });
 });
 
 async function startServer() {
