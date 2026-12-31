@@ -296,26 +296,86 @@ const REQUIRED_TABLES = [
   'alert_settings',
 ];
 
+const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = [
+  // accounts
+  { table: 'accounts', column: 'account_id', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS account_id TEXT NOT NULL DEFAULT ''` },
+  { table: 'accounts', column: 'password_hash', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS password_hash TEXT` },
+  { table: 'accounts', column: 'start_date', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS start_date TEXT NOT NULL DEFAULT ''` },
+  { table: 'accounts', column: 'end_date', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS end_date TEXT NOT NULL DEFAULT ''` },
+  { table: 'accounts', column: 'duration_days', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS duration_days INTEGER NOT NULL DEFAULT 30` },
+  { table: 'accounts', column: 'status', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active'` },
+  { table: 'accounts', column: 'notes', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS notes TEXT NOT NULL DEFAULT ''` },
+  { table: 'accounts', column: 'integration_status', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS integration_status TEXT NOT NULL DEFAULT 'not_configured'` },
+  { table: 'accounts', column: 'last_integration_sync', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS last_integration_sync TEXT` },
+  { table: 'accounts', column: 'created_at', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS created_at TEXT NOT NULL DEFAULT ''` },
+  { table: 'accounts', column: 'updated_at', ddl: `ALTER TABLE accounts ADD COLUMN IF NOT EXISTS updated_at TEXT NOT NULL DEFAULT ''` },
+  // audit_logs
+  { table: 'audit_logs', column: 'account_ref_id', ddl: `ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS account_ref_id TEXT` },
+  { table: 'audit_logs', column: 'account_login', ddl: `ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS account_login TEXT` },
+  { table: 'audit_logs', column: 'details_json', ddl: `ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS details_json TEXT NOT NULL DEFAULT '{}'` },
+  // subscription_history
+  { table: 'subscription_history', column: 'account_ref_id', ddl: `ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS account_ref_id TEXT` },
+  { table: 'subscription_history', column: 'account_code', ddl: `ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS account_code TEXT NOT NULL DEFAULT ''` },
+  { table: 'subscription_history', column: 'duration_days', ddl: `ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS duration_days INTEGER` },
+  { table: 'subscription_history', column: 'previous_end_date', ddl: `ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS previous_end_date TEXT` },
+  { table: 'subscription_history', column: 'new_end_date', ddl: `ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS new_end_date TEXT` },
+  { table: 'subscription_history', column: 'performed_by', ddl: `ALTER TABLE subscription_history ADD COLUMN IF NOT EXISTS performed_by TEXT NOT NULL DEFAULT ''` },
+  // notifications
+  { table: 'notifications', column: 'account_ref_id', ddl: `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS account_ref_id TEXT` },
+  { table: 'notifications', column: 'account_login', ddl: `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS account_login TEXT` },
+  { table: 'notifications', column: 'is_read', ddl: `ALTER TABLE notifications ADD COLUMN IF NOT EXISTS is_read BOOLEAN NOT NULL DEFAULT FALSE` },
+  // integration_settings
+  { table: 'integration_settings', column: 'mode', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS mode TEXT NOT NULL DEFAULT 'disabled'` },
+  { table: 'integration_settings', column: 'base_url', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS base_url TEXT NOT NULL DEFAULT ''` },
+  { table: 'integration_settings', column: 'api_key', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS api_key TEXT NOT NULL DEFAULT ''` },
+  { table: 'integration_settings', column: 'webhook_secret', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS webhook_secret TEXT NOT NULL DEFAULT ''` },
+  { table: 'integration_settings', column: 'timeout_ms', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS timeout_ms INTEGER NOT NULL DEFAULT 8000` },
+  { table: 'integration_settings', column: 'block_on_expire', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS block_on_expire BOOLEAN NOT NULL DEFAULT TRUE` },
+  { table: 'integration_settings', column: 'unblock_on_renew', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS unblock_on_renew BOOLEAN NOT NULL DEFAULT TRUE` },
+  { table: 'integration_settings', column: 'rotate_password_on_expire', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS rotate_password_on_expire BOOLEAN NOT NULL DEFAULT FALSE` },
+  { table: 'integration_settings', column: 'revoke_addon_on_expire', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS revoke_addon_on_expire BOOLEAN NOT NULL DEFAULT FALSE` },
+  { table: 'integration_settings', column: 'updated_by', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS updated_by TEXT NOT NULL DEFAULT ''` },
+  { table: 'integration_settings', column: 'updated_at', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS updated_at TEXT NOT NULL DEFAULT ''` },
+];
+
 let schemaEnsurePromise: Promise<void> | null = null;
 
 export async function ensureDatabaseSchema(): Promise<void> {
   if (!schemaEnsurePromise) {
     schemaEnsurePromise = (async () => {
+      let existingTables = new Set<string>();
+      let hasAllTables = false;
       try {
         const result = await db.execute<{ table_name: string }>(
           sql`SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'`,
         );
-        const existing = new Set((result.rows ?? []).map((r) => String(r.table_name)));
-        const missing = REQUIRED_TABLES.filter((t) => !existing.has(t));
-        if (missing.length === 0) {
-          return;
-        }
+        existingTables = new Set((result.rows ?? []).map((r) => String(r.table_name)));
+        hasAllTables = REQUIRED_TABLES.every((t) => existingTables.has(t));
       } catch {
-        // Fall through to CREATE TABLE IF NOT EXISTS below
+        hasAllTables = false;
       }
 
-      for (const statement of SCHEMA_STATEMENTS) {
-        await db.execute(sql.raw(statement));
+      if (!hasAllTables) {
+        for (const statement of SCHEMA_STATEMENTS) {
+          await db.execute(sql.raw(statement));
+        }
+      }
+
+      // Also check for missing columns on existing core tables (e.g. reused older Render DB)
+      try {
+        const colResult = await db.execute<{ table_name: string; column_name: string }>(
+          sql`SELECT table_name, column_name FROM information_schema.columns WHERE table_schema = 'public'`,
+        );
+        const existingCols = new Set(
+          (colResult.rows ?? []).map((r) => `${r.table_name}.${r.column_name}`),
+        );
+        for (const req of REQUIRED_COLUMNS) {
+          if (!existingCols.has(`${req.table}.${req.column}`)) {
+            await db.execute(sql.raw(req.ddl));
+          }
+        }
+      } catch (err) {
+        console.error('[Nuvio DB Init] Column check warning:', err);
       }
     })().catch((err) => {
       schemaEnsurePromise = null;
