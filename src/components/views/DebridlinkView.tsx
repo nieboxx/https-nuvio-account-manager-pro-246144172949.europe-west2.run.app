@@ -409,7 +409,7 @@ export function DebridlinkView({ onCreateAccount, onToast }: DebridlinkViewProps
           <div>
             <h2 className="text-sm font-semibold text-[#E6ECF5]">Linki instalacyjne dla kont ({links.length})</h2>
             <p className="text-xs text-slate-400 mt-0.5">
-              Zalecany link All-in-One łączy Debrid-Link, TorBox, IPTV, VOD, TMDB PL, napisy PL i Trakt w jednym dodatku.
+              Zalecany 1 wspólny link All-in-One łączy Debrid-Link, TorBox (z plakatami TMDB), IPTV, VOD, TMDB PL oraz podłączone dodatki zewnętrzne (AIOStreams, AIOMetadata).
             </p>
           </div>
           {links.length === 0 && (

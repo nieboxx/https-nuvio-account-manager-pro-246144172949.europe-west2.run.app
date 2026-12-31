@@ -564,7 +564,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
 
         {proxies.length === 0 ? (
           <div className="px-5 py-8 text-center text-xs text-slate-500">
-            Brak skonfigurowanych bramek proxy. Po dodaniu dodatku powyżej, przy generowaniu linku dla konta otrzymasz również gotowy adres proxy.
+            Brak dodanych dodatków zewnętrznych. Dodaj powyżej np. <strong className="text-slate-300">AIOStreams</strong> lub <strong className="text-slate-300">AIOMetadata</strong> (<span className="font-mono">https://.../manifest.json</span>) — zostaną automatycznie włączone do jednego wspólnego linku <strong className="text-slate-300">All-in-One</strong>.
           </div>
         ) : (
           <div className="divide-y divide-[#1D2E4E]">
@@ -628,7 +628,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         )}
 
         <div className="px-5 py-3 bg-[#060A12] border-t border-[#1D2E4E] text-[11px] text-slate-400 leading-relaxed">
-          Wskazówka: jeśli w zakładce <strong className="text-slate-300">Integracja Nuvio</strong> wyłączysz opcję „Automatycznie unieważniaj link dodatku”, wygasłe linki proxy nadal będą się zgłaszać w Nuvio z planszą <span className="font-mono text-slate-300">[WYGASŁO]</span> i odetną strumienie. Jeśli ją włączysz, wygasły link od razu zwróci błąd <span className="font-mono text-slate-300">HTTP 404</span>.
+          Wskazówka: każdy aktywny dodatek z tej listy (np. <strong className="text-slate-300">AIOStreams</strong> i <strong className="text-slate-300">AIOMetadata</strong>) trafia automatycznie do <strong className="text-slate-300">1 wspólnego linku All-in-One</strong>. Po wygaśnięciu konta Nuvio od razu odetnie do niego dostęp.
         </div>
       </section>
 
@@ -710,11 +710,11 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                 <div className="rounded-xl bg-[#0D1A33] border border-[#2563EB]/70 p-3.5 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-semibold text-white">
-                      1 link — wszystko w jednym (zalecane)
+                      1 wspólny link do wszystkich dodatków (All-in-One)
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-300 leading-relaxed">
-                    Wklej tylko ten jeden adres w Nuvio — zawiera jednocześnie status konta, IPTV (z ulubionymi), VOD, TMDB PL, TorBox PL, Debrid-Link PL, napisy PL i Trakt.
+                    Wklej tylko ten jeden adres w Nuvio — łączy status konta, IPTV (z ulubionymi), VOD, TMDB PL, TorBox PL i Debrid-Link PL (z plakatami z TMDB) oraz podłączone dodatki zewnętrzne (np. AIOStreams, AIOMetadata).
                   </p>
                   <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
                     <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
@@ -849,7 +849,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                   )}
                   {generatedModal.debridlinkManifestUrl && (
                     <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Debrid-Link PL — Chmura Seedbox (manifest.json)</div>
+                      <div className="text-[11px] text-[#60A5FA] font-medium">Debrid-Link PL — Chmura Seedbox + plakaty TMDB (manifest.json)</div>
                       <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
                         <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
                           {generatedModal.debridlinkManifestUrl}
@@ -861,42 +861,6 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
                         >
                           {copiedUrl === generatedModal.debridlinkManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                           {copiedUrl === generatedModal.debridlinkManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.subtitlesManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Napisy PL — OpenSubtitles (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.subtitlesManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.subtitlesManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.subtitlesManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.subtitlesManifestUrl ? 'Skopiowano' : 'Kopiuj'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-                  {generatedModal.traktManifestUrl && (
-                    <div className="space-y-1">
-                      <div className="text-[11px] text-[#60A5FA] font-medium">Trakt — Watchlista i Historia (manifest.json)</div>
-                      <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
-                        <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
-                          {generatedModal.traktManifestUrl}
-                        </code>
-                        <button
-                          type="button"
-                          onClick={() => void handleCopyUrl(generatedModal.traktManifestUrl!)}
-                          className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {copiedUrl === generatedModal.traktManifestUrl ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                          {copiedUrl === generatedModal.traktManifestUrl ? 'Skopiowano' : 'Kopiuj'}
                         </button>
                       </div>
                     </div>

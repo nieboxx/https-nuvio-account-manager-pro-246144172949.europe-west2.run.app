@@ -468,7 +468,6 @@ export type ActiveTab =
   | 'tmdb'
   | 'torbox'
   | 'debridlink'
-  | 'extras'
   | 'tools'
   | 'addon'
   | 'api'

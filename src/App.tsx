@@ -7,7 +7,6 @@ import {
   Sparkles,
   History,
   KeyRound,
-  Languages,
   LayoutDashboard,
   LogOut,
   Menu,
@@ -48,7 +47,6 @@ import { VodView } from './components/views/VodView';
 import { TmdbView } from './components/views/TmdbView';
 import { TorboxView } from './components/views/TorboxView';
 import { DebridlinkView } from './components/views/DebridlinkView';
-import { ExtrasView } from './components/views/ExtrasView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -63,7 +61,6 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'tmdb', label: 'Katalog TMDB (PL)', icon: Sparkles },
   { id: 'torbox', label: 'TorBox (PL)', icon: HardDrive },
   { id: 'debridlink', label: 'Debrid-Link (PL)', icon: Cloud },
-  { id: 'extras', label: 'Napisy PL i Trakt', icon: Languages },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
@@ -688,13 +685,6 @@ export default function App() {
 
           {activeTab === 'debridlink' && (
             <DebridlinkView
-              onCreateAccount={() => setAccountModal({ mode: 'create' })}
-              onToast={showToast}
-            />
-          )}
-
-          {activeTab === 'extras' && (
-            <ExtrasView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
               onToast={showToast}
             />

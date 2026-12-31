@@ -576,3 +576,123 @@ export async function testTmdbConnection(): Promise<{
     };
   }
 }
+
+const RELEASE_STOP_TOKEN_RE =
+  /^(?:2160p|1080p|720p|480p|4k|uhd|fhd|hd|sd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|remux|hdr|hdr10|hdr10\+|dv|dovi|dolby|vision|atmos|x264|x265|h264|h265|hevc|av1|xvid|aac|ac3|eac3|dts|dtshd|truehd|flac|mp3|ddp|dd5|multi|dual|pl|pol|polish|eng|lektor|dubbing|dub|napisy|sub|subs|subbed|nf|netflix|amzn|amazon|dsnp|disney|hmax|max|atvp|apple|pcok|sky|canal|player|tvp|hbo|proper|repack|extended|unrated|directors|imax|extended|cut|internal|limited|readnfo|complete|season|sezon|s\d{1,2}|s\d{1,2}e\d{1,2}|e\d{1,3})$/i;
+
+export function parseReleaseTitleForTmdb(rawName: string): {
+  title: string;
+  year?: string;
+  isSeries: boolean;
+} {
+  const withoutExt = rawName
+    .replace(/\.(mp4|mkv|avi|mov|wmv|webm|m4v|ts|m2ts|mpg|mpeg)$/i, '')
+    .trim();
+
+  const isSeries =
+    /(?:^|[\s._\-[])(?:s\d{1,2}\s*e\d{1,3}|s\d{1,2}(?:[\s._\-]|$)|sezon\s*\d{1,2}|season\s*\d{1,2}|\d{1,2}x\d{1,2})(?:[\s._\-\]]|$)/i.test(
+      withoutExt,
+    );
+
+  // Strip bracketed tags like [PL], [1080p], (2024) -> keep year if present
+  const yearMatch = withoutExt.match(/(?:^|[\s._\-(\[])((?:19|20)\d{2})(?:[\s._\-)\]]|$)/);
+  const year = yearMatch?.[1];
+
+  const cleaned = withoutExt
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/[()]/g, ' ')
+    .trim();
+
+  const rawTokens = cleaned.split(/\s+/).filter(Boolean);
+  const titleTokens: string[] = [];
+
+  for (const tok of rawTokens) {
+    if (/^(?:19|20)\d{2}$/.test(tok) && titleTokens.length > 0) break;
+    if (/^s\d{1,2}(?:e\d{1,3})?$/i.test(tok) && titleTokens.length > 0) break;
+    if (/^\d{1,2}x\d{1,2}$/i.test(tok) && titleTokens.length > 0) break;
+    if (titleTokens.length > 0 && RELEASE_STOP_TOKEN_RE.test(tok)) break;
+    if (tok === '-' && titleTokens.length > 0) break;
+    titleTokens.push(tok);
+    if (titleTokens.length >= 10) break;
+  }
+
+  const title = titleTokens.join(' ').replace(/\s*[-–—:]\s*$/, '').trim();
+  return { title: title || withoutExt.slice(0, 60).trim(), year, isSeries };
+}
+
+export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMetaSummary | null> {
+  if (!isTmdbConfigured()) return null;
+  const parsed = parseReleaseTitleForTmdb(rawName);
+  if (!parsed.title || parsed.title.length < 2) return null;
+
+  const cacheKey = `match:${parsed.isSeries ? 'tv' : 'movie'}:${parsed.year || ''}:${parsed.title.toLowerCase()}`;
+  const cached = getCached<{ item: TmdbMetaSummary | null }>(cacheKey);
+  if (cached) return cached.item;
+
+  try {
+    const primaryType: 'movie' | 'series' = parsed.isSeries ? 'series' : 'movie';
+    const mediaPath = primaryType === 'series' ? 'tv' : 'movie';
+    const params: Record<string, string | number | undefined> = {
+      query: parsed.title,
+      include_adult: 'false',
+      page: 1,
+    };
+    if (parsed.year) {
+      params[primaryType === 'series' ? 'first_air_date_year' : 'year'] = parsed.year;
+    }
+
+    const [genres, primaryRes] = await Promise.all([
+      getTmdbGenres(primaryType).catch(() => []),
+      tmdbFetchJson<TmdbListResponse>(`/search/${mediaPath}`, params).catch(() => ({ results: [] })),
+    ]);
+
+    let chosenType: 'movie' | 'series' = primaryType;
+    let firstRaw = (primaryRes.results || []).find(
+      (r) => typeof r?.poster_path === 'string' && r.poster_path,
+    ) || (primaryRes.results || [])[0];
+
+    // Retry without year filter if year didn't match
+    if (!firstRaw && parsed.year) {
+      const noYearRes = await tmdbFetchJson<TmdbListResponse>(`/search/${mediaPath}`, {
+        query: parsed.title,
+        include_adult: 'false',
+        page: 1,
+      }).catch(() => ({ results: [] }));
+      firstRaw = (noYearRes.results || []).find(
+        (r) => typeof r?.poster_path === 'string' && r.poster_path,
+      ) || (noYearRes.results || [])[0];
+    }
+
+    // Fallback to multi-search (e.g. series without explicit S01E01 marker)
+    if (!firstRaw) {
+      const multiRes = await tmdbFetchJson<TmdbListResponse>('/search/multi', {
+        query: parsed.title,
+        include_adult: 'false',
+        page: 1,
+      }).catch(() => ({ results: [] }));
+      const candidate = (multiRes.results || []).find(
+        (r) => (r?.media_type === 'movie' || r?.media_type === 'tv') && r?.id,
+      );
+      if (candidate) {
+        chosenType = candidate.media_type === 'tv' ? 'series' : 'movie';
+        firstRaw = candidate;
+      }
+    }
+
+    if (!firstRaw) {
+      setCached(cacheKey, { item: null }, 60 * 60 * 1000);
+      return null;
+    }
+
+    const finalGenres =
+      chosenType === primaryType ? genres : await getTmdbGenres(chosenType).catch(() => []);
+    const genreMap = new Map(finalGenres.map((g) => [g.id, g.name]));
+    const summary = mapRawItemToSummary(firstRaw, chosenType, genreMap);
+    setCached(cacheKey, { item: summary }, 6 * 60 * 60 * 1000);
+    return summary;
+  } catch {
+    setCached(cacheKey, { item: null }, 15 * 60 * 1000);
+    return null;
+  }
+}
