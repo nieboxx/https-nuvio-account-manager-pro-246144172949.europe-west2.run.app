@@ -56,6 +56,7 @@ const GENRE_TTL_MS = 12 * 60 * 60 * 1000;
 const REQUEST_TIMEOUT_MS = 8_000;
 
 const cache = new Map<string, CacheEntry<unknown>>();
+const inflightCustomLists = new Map<string, Promise<TmdbCustomListResult>>();
 
 function getCached<T>(key: string): T | null {
   const entry = cache.get(key);
@@ -120,12 +121,23 @@ async function tmdbFetchJson<T>(
 
   const { query, headers } = buildAuthHeadersAndParams(apiKey, params);
   const url = `${TMDB_API_BASE}${pathname}?${query}`;
-  const response = await fetch(url, {
-    method: 'GET',
-    headers,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-  });
 
+  let response: Response | null = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    response = await fetch(url, {
+      method: 'GET',
+      headers,
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (response.status !== 429 || attempt === 1) break;
+    const retryAfterSec = Number.parseFloat(response.headers.get('retry-after') || '0.5');
+    const waitMs = Math.min(Math.max(Number.isFinite(retryAfterSec) ? retryAfterSec * 1000 : 500, 200), 1500);
+    await new Promise((resolve) => setTimeout(resolve, waitMs));
+  }
+
+  if (!response) {
+    throw new Error('Brak odpowiedzi z TMDB API.');
+  }
   if (response.status === 401) {
     throw new Error('Nieprawidłowy klucz TMDB_API_KEY — sprawdź wartość w zmiennych środowiskowych.');
   }
@@ -499,41 +511,54 @@ export async function fetchTmdbCustomList(
   let base = forceRefresh ? null : getCached<TmdbCustomListResult>(cacheKey);
 
   if (!base) {
-    const [movieGenres, seriesGenres, data] = await Promise.all([
-      getTmdbGenres('movie').catch(() => []),
-      getTmdbGenres('series').catch(() => []),
-      tmdbFetchJson<{
-        name?: string;
-        description?: string;
-        item_count?: number;
-        items?: Array<Record<string, unknown>>;
-      }>(`/list/${encodeURIComponent(cleanId)}`),
-    ]);
+    let pending = inflightCustomLists.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const [movieGenres, seriesGenres, data] = await Promise.all([
+          getTmdbGenres('movie').catch(() => []),
+          getTmdbGenres('series').catch(() => []),
+          tmdbFetchJson<{
+            name?: string;
+            description?: string;
+            item_count?: number;
+            items?: Array<Record<string, unknown>>;
+          }>(`/list/${encodeURIComponent(cleanId)}`),
+        ]);
 
-    const movieGenreMap = new Map(movieGenres.map((g) => [g.id, g.name]));
-    const seriesGenreMap = new Map(seriesGenres.map((g) => [g.id, g.name]));
-    const mappedItems: TmdbMetaSummary[] = [];
+        const movieGenreMap = new Map(movieGenres.map((g) => [g.id, g.name]));
+        const seriesGenreMap = new Map(seriesGenres.map((g) => [g.id, g.name]));
+        const mappedItems: TmdbMetaSummary[] = [];
 
-    for (const rawItem of data.items || []) {
-      const mediaType = rawItem.media_type === 'tv' || (!rawItem.title && Boolean(rawItem.name))
-        ? 'series'
-        : 'movie';
-      const mapped = mapRawItemToSummary(
-        rawItem,
-        mediaType,
-        mediaType === 'series' ? seriesGenreMap : movieGenreMap,
-      );
-      if (mapped) mappedItems.push(mapped);
+        for (const rawItem of data.items || []) {
+          const mediaType = rawItem.media_type === 'tv' || (!rawItem.title && Boolean(rawItem.name))
+            ? 'series'
+            : 'movie';
+          const mapped = mapRawItemToSummary(
+            rawItem,
+            mediaType,
+            mediaType === 'series' ? seriesGenreMap : movieGenreMap,
+          );
+          if (mapped) mappedItems.push(mapped);
+        }
+
+        const result: TmdbCustomListResult = {
+          listId: cleanId,
+          name: String(data.name || `Lista TMDB #${cleanId}`).trim(),
+          description: String(data.description || '').trim(),
+          itemCount: Number(data.item_count || mappedItems.length),
+          items: mappedItems,
+        };
+        setCached(cacheKey, result, LIST_TTL_MS);
+        return result;
+      })();
+      inflightCustomLists.set(cacheKey, pending);
     }
 
-    base = {
-      listId: cleanId,
-      name: String(data.name || `Lista TMDB #${cleanId}`).trim(),
-      description: String(data.description || '').trim(),
-      itemCount: Number(data.item_count || mappedItems.length),
-      items: mappedItems,
-    };
-    setCached(cacheKey, base, LIST_TTL_MS);
+    try {
+      base = await pending;
+    } finally {
+      inflightCustomLists.delete(cacheKey);
+    }
   }
 
   if (filterType) {

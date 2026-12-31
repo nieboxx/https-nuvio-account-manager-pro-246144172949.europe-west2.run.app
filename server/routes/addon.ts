@@ -772,7 +772,8 @@ type AddonRequest = Request & { addonAccount?: AccountRecord; addonToken?: Addon
 
 export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   const router = express.Router();
-  const limiter = new SlidingWindowRateLimiter(60, 60 * 1000);
+  const limiter = new SlidingWindowRateLimiter(300, 60 * 1000);
+  const invalidTokenLimiter = new SlidingWindowRateLimiter(30, 60 * 1000);
 
   // Stremio / Nuvio addons MUST expose permissive CORS headers so TV/mobile clients can install them
   router.use((req, res, next) => {
@@ -986,7 +987,16 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         (req.headers['x-forwarded-for'] as string | undefined)?.split(',')[0]?.trim() ||
         req.socket.remoteAddress ||
         'unknown';
-      const rateKey = `${ip}:${rawToken.slice(0, 12)}`;
+      const tokenHash = hashApiKey(rawToken);
+      const invalidKey = `invalid:${ip}`;
+      const invalidCheck = invalidTokenLimiter.check(invalidKey);
+      if (!invalidCheck.allowed) {
+        res.setHeader('Retry-After', String(invalidCheck.retryAfterSec));
+        res.status(429).json({ error: 'Zbyt wiele nieprawidłowych prób dostępu.' });
+        return;
+      }
+
+      const rateKey = `${ip}:${tokenHash.slice(0, 16)}`;
       const check = limiter.check(rateKey);
       if (!check.allowed) {
         res.setHeader('Retry-After', String(check.retryAfterSec));
@@ -995,7 +1005,6 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       }
       limiter.recordFailure(rateKey);
 
-      const tokenHash = hashApiKey(rawToken);
       const tokenRows = await db
         .select()
         .from(addonTokens)
@@ -1004,6 +1013,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       const tokenRow = tokenRows[0];
 
       if (!tokenRow || !tokenRow.isActive || tokenRow.revokedAt) {
+        invalidTokenLimiter.recordFailure(invalidKey);
         res.status(404).json({ error: 'Link dodatku został unieważniony lub nie istnieje.' });
         return;
       }
@@ -3544,19 +3554,21 @@ export function buildTmdbManifest(
       { name: 'skip', isRequired: false },
     ];
     if (list.contentType === 'movie' || list.contentType === 'both') {
+      const needsSuffix = list.contentType === 'both' && !/film/i.test(list.name);
       customCatalogs.push({
         type: 'movie',
         id: `ntmdb-list-${list.id}`,
-        name: list.contentType === 'both' ? `${list.name} (Filmy)` : list.name,
+        name: needsSuffix ? `${list.name} (Filmy)` : list.name,
         description: desc,
         extra,
       });
     }
     if (list.contentType === 'series' || list.contentType === 'both') {
+      const needsSuffix = list.contentType === 'both' && !/serial/i.test(list.name);
       customCatalogs.push({
         type: 'series',
         id: `ntmdb-list-${list.id}`,
-        name: list.contentType === 'both' ? `${list.name} (Seriale)` : list.name,
+        name: needsSuffix ? `${list.name} (Seriale)` : list.name,
         description: desc,
         extra,
       });
@@ -3961,19 +3973,21 @@ export function buildAllInOneManifest(opts: {
     for (const list of opts.tmdbCustomLists) {
       const desc = list.description.trim() || `Własna lista TMDB „${list.name}” po polsku.`;
       if (list.contentType === 'movie' || list.contentType === 'both') {
+        const needsSuffix = list.contentType === 'both' && !/film/i.test(list.name);
         catalogs.push({
           type: 'movie',
           id: `ntmdb-list-${list.id}`,
-          name: list.contentType === 'both' ? `${list.name} (Filmy)` : list.name,
+          name: needsSuffix ? `${list.name} (Filmy)` : list.name,
           description: desc,
           extra: listExtra,
         });
       }
       if (list.contentType === 'series' || list.contentType === 'both') {
+        const needsSuffix = list.contentType === 'both' && !/serial/i.test(list.name);
         catalogs.push({
           type: 'series',
           id: `ntmdb-list-${list.id}`,
-          name: list.contentType === 'both' ? `${list.name} (Seriale)` : list.name,
+          name: needsSuffix ? `${list.name} (Seriale)` : list.name,
           description: desc,
           extra: listExtra,
         });
