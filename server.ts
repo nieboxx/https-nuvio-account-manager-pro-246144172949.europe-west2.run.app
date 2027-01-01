@@ -331,6 +331,7 @@ app.use((req, res, next) => {
 });
 
 app.use('/api/iptv/playlists', express.json({ limit: '12mb' }));
+app.use('/api/vod/libraries', express.json({ limit: '32mb' }));
 app.use(express.json({ limit: '100kb' }));
 
 // Block search engine indexing across the whole panel and addon routes
@@ -3898,12 +3899,21 @@ app.post('/api/vod/libraries', requireAdmin, async (req: AuthRequest, res, next)
 
     const { name, sourceType, isEnabled } = parsed.data;
     const nowIso = new Date().toISOString();
+    let effectiveSourceType = sourceType;
     let sourceUrl: string | null = null;
     let parsedVod = { movies: [], series: [], totalEpisodes: 0 } as ReturnType<typeof parseVodM3u>;
     let lastSyncedAt: string | null = null;
 
-    if (sourceType === 'm3u_url') {
-      const urlCheck = validateExternalMediaUrl(parsed.data.sourceUrl);
+    const trimmedM3uContent = parsed.data.m3uContent.trim();
+    const looksLikeSingleUrl =
+      sourceType === 'm3u_text' &&
+      /^https?:\/\/\S+$/i.test(trimmedM3uContent) &&
+      !trimmedM3uContent.includes('\n');
+
+    if (sourceType === 'm3u_url' || looksLikeSingleUrl) {
+      effectiveSourceType = 'm3u_url';
+      const candidateUrl = sourceType === 'm3u_url' ? parsed.data.sourceUrl : trimmedM3uContent;
+      const urlCheck = validateExternalMediaUrl(candidateUrl);
       if (!urlCheck.valid || !urlCheck.url) {
         res.status(400).json({ error: urlCheck.reason || 'Podaj poprawny publiczny adres biblioteki VOD.' });
         return;
@@ -3920,6 +3930,17 @@ app.post('/api/vod/libraries', requireAdmin, async (req: AuthRequest, res, next)
         return;
       }
       lastSyncedAt = nowIso;
+    } else if (sourceType === 'm3u_text') {
+      if (!trimmedM3uContent) {
+        res.status(400).json({ error: 'Wklej treść pliku M3U lub wybierz plik .m3u / .m3u8.' });
+        return;
+      }
+      parsedVod = parseVodM3u(trimmedM3uContent);
+      if (parsedVod.movies.length === 0 && parsedVod.series.length === 0) {
+        res.status(400).json({ error: 'Wgrany plik M3U VOD nie zawiera poprawnych pozycji filmów ani seriali.' });
+        return;
+      }
+      lastSyncedAt = nowIso;
     }
 
     const id = crypto.randomUUID();
@@ -3931,7 +3952,7 @@ app.post('/api/vod/libraries', requireAdmin, async (req: AuthRequest, res, next)
         .values({
           id,
           name,
-          sourceType,
+          sourceType: effectiveSourceType,
           sourceUrl,
           isEnabled,
           movieCount: parsedVod.movies.length,

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
+  Clapperboard,
   HardDrive,
   History,
   KeyRound,
@@ -47,6 +48,7 @@ import { ApiView } from './components/views/ApiView';
 import { AddonView } from './components/views/AddonView';
 import { WebdavView } from './components/views/WebdavView';
 import { IptvView } from './components/views/IptvView';
+import { VodView } from './components/views/VodView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -59,6 +61,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'webdav', label: 'WebDAV', icon: HardDrive },
   { id: 'iptv', label: 'IPTV', icon: Tv },
+  { id: 'vod', label: 'VOD', icon: Clapperboard },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -708,6 +711,13 @@ function AdminApp() {
 
           {activeTab === 'iptv' && (
             <IptvView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'vod' && (
+            <VodView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
               onToast={showToast}
             />

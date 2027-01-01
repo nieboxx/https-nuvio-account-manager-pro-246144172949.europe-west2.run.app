@@ -710,8 +710,9 @@ export const api = {
 
   createVodLibrary: (payload: {
     name: string;
-    sourceType: 'm3u_url' | 'manual';
+    sourceType: 'm3u_url' | 'm3u_text' | 'manual';
     sourceUrl?: string;
+    m3uContent?: string;
     isEnabled?: boolean;
   }) =>
     request<{

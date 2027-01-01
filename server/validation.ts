@@ -368,8 +368,9 @@ export const createVodLibrarySchema = z.object({
     .trim()
     .min(2, 'Nazwa biblioteki VOD musi mieć co najmniej 2 znaki.')
     .max(80, 'Nazwa biblioteki VOD może mieć maksymalnie 80 znaków.'),
-  sourceType: z.enum(['m3u_url', 'manual']),
+  sourceType: z.enum(['m3u_url', 'm3u_text', 'manual']),
   sourceUrl: z.string().trim().max(1500, 'Adres URL biblioteki VOD jest zbyt długi.').optional().default(''),
+  m3uContent: z.string().max(30 * 1024 * 1024, 'Plik M3U VOD przekracza limit 30 MB.').optional().default(''),
   isEnabled: z.boolean().optional().default(true),
 });
 

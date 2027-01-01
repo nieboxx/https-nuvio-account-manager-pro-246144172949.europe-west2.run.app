@@ -277,7 +277,7 @@ export interface IptvSummary {
 export interface VodLibrary {
   id: string;
   name: string;
-  sourceType: 'm3u_url' | 'manual';
+  sourceType: 'm3u_url' | 'm3u_text' | 'manual';
   sourceUrl: string | null;
   sourceHost: string;
   isEnabled: boolean;
@@ -516,6 +516,7 @@ export type ActiveTab =
   | 'tools'
   | 'webdav'
   | 'iptv'
+  | 'vod'
   | 'addon'
   | 'api'
   | 'integration'

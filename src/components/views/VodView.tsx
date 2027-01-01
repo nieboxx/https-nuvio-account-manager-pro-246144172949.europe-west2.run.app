@@ -7,6 +7,7 @@ import {
   Clapperboard,
   Copy,
   FileJson,
+  FileText,
   Film,
   Link2,
   ListPlus,
@@ -17,6 +18,7 @@ import {
   Sparkles,
   Trash2,
   Tv,
+  Upload,
   X,
 } from 'lucide-react';
 import type { AddonLinkInfo, VodItem, VodLibrary, VodSummary } from '../../types';
@@ -73,9 +75,10 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
   const [deleteLibTarget, setDeleteLibTarget] = useState<VodLibrary | null>(null);
 
   // Add library form
-  const [sourceMode, setSourceMode] = useState<'m3u_url' | 'manual'>('m3u_url');
+  const [sourceMode, setSourceMode] = useState<'m3u_url' | 'm3u_text' | 'manual'>('m3u_url');
   const [libName, setLibName] = useState('');
   const [sourceUrl, setSourceUrl] = useState('');
+  const [m3uContent, setM3uContent] = useState('');
   const [creatingLib, setCreatingLib] = useState(false);
   const [detecting, setDetecting] = useState(false);
 
@@ -245,10 +248,12 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
         name: libName.trim(),
         sourceType: sourceMode,
         sourceUrl: sourceMode === 'm3u_url' ? sourceUrl.trim() : undefined,
+        m3uContent: sourceMode === 'm3u_text' ? m3uContent : undefined,
         isEnabled: true,
       });
       setLibName('');
       setSourceUrl('');
+      setM3uContent('');
       setSelectedLibId(res.library.id);
       setOffset(0);
       setGroupFilter('all');
@@ -523,10 +528,11 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
               <Sparkles className="w-3.5 h-3.5" />
               {detecting ? 'Skanowanie...' : 'Wykryj z playlisty IPTV'}
             </button>
-            <div className="flex items-center gap-1 bg-[#060A12] border border-[#1D2E4E] p-1 rounded-lg">
+            <div className="flex flex-wrap items-center gap-1 bg-[#060A12] border border-[#1D2E4E] p-1 rounded-lg">
               {(
                 [
                   { id: 'm3u_url', label: 'Link M3U VOD', icon: Link2 },
+                  { id: 'm3u_text', label: 'Plik / wklej M3U', icon: FileText },
                   { id: 'manual', label: 'Ręczna', icon: ListPlus },
                 ] as const
               ).map((tab) => {
@@ -552,7 +558,7 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
 
         <form onSubmit={handleCreateLibrary} className="space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-            <div className={sourceMode === 'm3u_url' ? 'md:col-span-4' : 'md:col-span-9'}>
+            <div className={sourceMode === 'm3u_url' ? 'md:col-span-4' : 'md:col-span-10'}>
               <label htmlFor="vod-lib-name" className="block text-xs font-medium text-slate-300 mb-1">
                 Nazwa biblioteki
               </label>
@@ -597,6 +603,56 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
               </button>
             </div>
           </div>
+
+          {sourceMode === 'm3u_text' && (
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="vod-m3u-text" className="block text-xs font-medium text-slate-300">
+                  Zawartość pliku M3U VOD
+                </label>
+                <label className="min-h-[32px] px-3 py-1 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-[11px] font-semibold text-[#93C5FD] inline-flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  Wgraj plik .m3u / .m3u8
+                  <input
+                    type="file"
+                    accept=".m3u,.m3u8,.txt,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      if (file.size > 30 * 1024 * 1024) {
+                        onToast('Plik M3U VOD przekracza maksymalny rozmiar 30 MB.', 'error');
+                        return;
+                      }
+                      void file
+                        .text()
+                        .then((text) => {
+                          setM3uContent(text);
+                          onToast(`Wczytano plik „${file.name}” (${Math.round(file.size / 1024)} KB).`);
+                        })
+                        .catch(() => {
+                          onToast('Nie udało się odczytać wybranego pliku M3U VOD.', 'error');
+                        });
+                    }}
+                  />
+                </label>
+              </div>
+              <textarea
+                id="vod-m3u-text"
+                required
+                rows={5}
+                value={m3uContent}
+                onChange={(e) => setM3uContent(e.target.value)}
+                placeholder={`#EXTM3U\n#EXTINF:-1 group-title="Filmy" tvg-logo="https://...",Przykładowy Film (2025)\nhttps://stream.example.com/movie.mp4`}
+                className="w-full px-3 py-2.5 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+              />
+              <p className="text-[11px] text-slate-500">
+                Jeśli dostawca blokuje serwer kodem <strong>HTTP 403</strong> (np. teleelevidenie), pobierz plik <span className="font-mono">.m3u</span> w przeglądarce i wgraj go przyciskiem powyżej. Limit pliku: 30 MB (do 25 000 pozycji).
+              </p>
+            </div>
+          )}
+
           {sourceMode === 'm3u_url' && (
             <p className="text-[11px] text-slate-500">
               Duże katalogi VOD (np. 10 000 pozycji) mogą importować się przez 10–25 sekund. Limit pliku: 30 MB.
@@ -653,7 +709,10 @@ export function VodView({ onCreateAccount, onToast }: VodViewProps) {
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-xs text-slate-400 font-mono">
-                      <span>{lib.sourceHost || 'Ręczna biblioteka'}</span>
+                      <span>
+                        {lib.sourceHost ||
+                          (lib.sourceType === 'm3u_text' ? 'Wgrany plik M3U' : 'Ręczna biblioteka')}
+                      </span>
                       {lib.lastSyncedAt && (
                         <span className="text-slate-500 font-sans">
                           Aktualizacja: {formatDateTimePl(lib.lastSyncedAt)}
