@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import { Ban, CalendarPlus, Check, CheckCircle2, Copy, KeyRound, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
-import type { Account, AuditLog, SubscriptionHistoryItem } from '../types';
+import { Ban, CalendarPlus, Check, CheckCircle2, Copy, Film, KeyRound, MonitorSmartphone, Pencil, RefreshCw, Trash2, X } from 'lucide-react';
+import type { Account, ActiveDeviceItem, AuditLog, SubscriptionHistoryItem, WatchHistoryItem } from '../types';
 import { api, ApiError } from '../lib/api';
 import {
   formatDateTimePl,
@@ -35,6 +35,17 @@ export function AccountDetailModal({
   const [account, setAccount] = useState<Account | null>(null);
   const [history, setHistory] = useState<SubscriptionHistoryItem[]>([]);
   const [logs, setLogs] = useState<AuditLog[]>([]);
+  const [watchHistory, setWatchHistory] = useState<WatchHistoryItem[]>([]);
+  const [watchMeta, setWatchMeta] = useState<{ retentionDays: number; maxPerAccount: number }>({
+    retentionDays: 30,
+    maxPerAccount: 50,
+  });
+  const [activeDevices, setActiveDevices] = useState<ActiveDeviceItem[]>([]);
+  const [activeDeviceMeta, setActiveDeviceMeta] = useState<{ windowMinutes: number; maxDevices: number }>({
+    windowMinutes: 30,
+    maxDevices: 0,
+  });
+  const [clearingWatch, setClearingWatch] = useState(false);
   const [loading, setLoading] = useState(true);
   const [actionBusy, setActionBusy] = useState(false);
   const [error, setError] = useState('');
@@ -46,15 +57,66 @@ export function AccountDetailModal({
     setLoading(true);
     setError('');
     try {
-      const res = await api.getAccountDetail(accountId);
+      const [res, watchRes, devicesRes] = await Promise.all([
+        api.getAccountDetail(accountId),
+        api.getAccountWatchHistory(accountId).catch(() => ({
+          items: [] as WatchHistoryItem[],
+          retentionDays: 30,
+          maxPerAccount: 50,
+          serverTime: '',
+        })),
+        api.getAccountActiveDevices(accountId).catch(() => ({
+          windowMinutes: 30,
+          maxDevices: 0,
+          devices: [] as ActiveDeviceItem[],
+          serverTime: '',
+        })),
+      ]);
       setAccount(res.account);
       setHistory(res.subscriptionHistory);
       setLogs(res.auditLogs);
+      setWatchHistory(watchRes.items);
+      setWatchMeta({
+        retentionDays: watchRes.retentionDays,
+        maxPerAccount: watchRes.maxPerAccount,
+      });
+      setActiveDevices(devicesRes.devices);
+      setActiveDeviceMeta({
+        windowMinutes: devicesRes.windowMinutes,
+        maxDevices: devicesRes.maxDevices,
+      });
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Nie udało się pobrać szczegółów konta.');
     } finally {
       setLoading(false);
     }
+  }
+
+  async function handleClearWatchHistory() {
+    if (!account) return;
+    setClearingWatch(true);
+    setError('');
+    try {
+      const res = await api.clearAccountWatchHistory(account.id);
+      setWatchHistory([]);
+      onStatusUpdated(
+        res.deletedCount > 0
+          ? `Wyczyszczono historię oglądania (${res.deletedCount}).`
+          : 'Historia oglądania była już pusta.',
+      );
+      void loadDetail();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Nie udało się wyczyścić historii oglądania.');
+    } finally {
+      setClearingWatch(false);
+    }
+  }
+
+  function formatEpisodeCode(season: number | null, episode: number | null): string | null {
+    if (season == null || episode == null) return null;
+    const s = String(season).padStart(2, '0');
+    const e = String(episode).padStart(2, '0');
+    return `S${s}E${e}`;
   }
 
   useEffect(() => {
@@ -343,6 +405,115 @@ export function AccountDetailModal({
                   <Trash2 className="w-3.5 h-3.5" />
                   Usuń
                 </button>
+              </div>
+
+              <div className="pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <h3 className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                    <MonitorSmartphone className="w-3.5 h-3.5 text-emerald-400" />
+                    Aktywne urządzenia i IP ({activeDevices.length}
+                    {activeDeviceMeta.maxDevices > 0 ? ` / ${activeDeviceMeta.maxDevices}` : ''})
+                  </h3>
+                  <span className="text-[11px] text-slate-500">
+                    ostatnie {activeDeviceMeta.windowMinutes} min
+                  </span>
+                </div>
+                {activeDevices.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    Brak aktywnych połączeń w ostatnich {activeDeviceMeta.windowMinutes} minutach.
+                  </p>
+                ) : (
+                  <div className="divide-y divide-[#1D2E4E] border-y border-[#1D2E4E]">
+                    {activeDevices.map((dev) => (
+                      <div
+                        key={dev.deviceHash}
+                        className="py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs"
+                      >
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                            <span className="font-mono font-semibold text-[#93C5FD]">
+                              {dev.ip || 'IP niedostępne'}
+                            </span>
+                            <span className="text-slate-600" aria-hidden="true">·</span>
+                            <span className="text-slate-300 truncate max-w-[260px]">
+                              {dev.userAgentShort}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono">
+                            {dev.addonKinds.join(', ')} · zapytań: {dev.requestCount}
+                          </div>
+                        </div>
+                        <div className="font-mono text-slate-400 tabular-nums shrink-0">
+                          {formatDateTimePl(dev.lastSeenAt)}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="pt-2">
+                <div className="flex flex-wrap items-center justify-between gap-2 mb-1">
+                  <h3 className="text-xs font-semibold text-slate-300 flex items-center gap-1.5">
+                    <Film className="w-3.5 h-3.5 text-[#60A5FA]" />
+                    Ostatnio oglądane ({watchHistory.length})
+                  </h3>
+                  {watchHistory.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={clearingWatch}
+                      onClick={() => void handleClearWatchHistory()}
+                      className="text-[11px] font-medium text-red-400 hover:text-red-300 disabled:opacity-50"
+                    >
+                      {clearingWatch ? 'Czyszczenie...' : 'Wyczyść historię'}
+                    </button>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-500 mb-3">
+                  Uruchomienia przez link dodatku (bez minuty pauzy). Limit: {watchMeta.maxPerAccount} pozycji / {watchMeta.retentionDays} dni.
+                </p>
+                {watchHistory.length === 0 ? (
+                  <p className="text-xs text-slate-500">Brak zapisanych odtworzeń dla tego konta.</p>
+                ) : (
+                  <div className="divide-y divide-[#1D2E4E] border-y border-[#1D2E4E] max-h-60 overflow-y-auto">
+                    {watchHistory.map((item) => {
+                      const epCode = formatEpisodeCode(item.season, item.episode);
+                      return (
+                        <div
+                          key={item.id}
+                          className="py-2.5 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-1 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                              <span className="text-[#E6ECF5] font-medium truncate max-w-[300px]">
+                                {item.title}
+                              </span>
+                              {epCode && (
+                                <span className="font-mono text-[#93C5FD]">{epCode}</span>
+                              )}
+                              <span className="text-slate-600" aria-hidden="true">·</span>
+                              <span className={item.sourceKind === 'webdav' ? 'text-emerald-400' : 'text-[#60A5FA]'}>
+                                {item.sourceKind === 'webdav' ? 'WebDAV' : 'AIO & Stream'}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {item.clientIp ? (
+                                <>
+                                  <span className="font-mono text-slate-400">{item.clientIp}</span>
+                                  <span className="mx-1.5 text-slate-600">·</span>
+                                </>
+                              ) : null}
+                              {item.deviceLabel}
+                            </div>
+                          </div>
+                          <div className="font-mono text-slate-400 tabular-nums shrink-0">
+                            {formatDateTimePl(item.watchedAt)}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="pt-2">

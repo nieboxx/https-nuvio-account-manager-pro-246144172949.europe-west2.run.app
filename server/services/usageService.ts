@@ -29,13 +29,24 @@ function getFingerprintKey(): string | Buffer {
   return crypto.createHash('sha256').update(`nuvio-fp:${seed}`).digest();
 }
 
-function extractDeviceFingerprint(req: Request): { deviceHash: string; userAgentShort: string } {
+function extractSanitizedClientIp(req: Request): string {
   const xff = typeof req.headers['x-forwarded-for'] === 'string' ? req.headers['x-forwarded-for'] : '';
-  const ip = (xff.split(',')[0] || req.socket.remoteAddress || 'unknown').trim();
+  const raw = (xff.split(',')[0] || req.socket.remoteAddress || '').trim();
+  const normalized = raw.replace(/^::ffff:/i, '');
+  return normalized.replace(/[^0-9a-fA-F.:]/g, '').slice(0, 64);
+}
+
+function extractDeviceFingerprint(req: Request): {
+  deviceHash: string;
+  userAgentShort: string;
+  clientIp: string;
+} {
+  const clientIp = extractSanitizedClientIp(req);
+  const ip = clientIp || 'unknown';
   const ua = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].trim() : 'Nuvio';
   const deviceHash = crypto.createHmac('sha256', getFingerprintKey()).update(`${ip}|${ua}`).digest('hex').slice(0, 24);
   const userAgentShort = ua.replace(/[^\w\s./()-]/g, '').slice(0, 60) || 'Nuvio';
-  return { deviceHash, userAgentShort };
+  return { deviceHash, userAgentShort, clientIp };
 }
 
 export async function recordAddonUsageAndCheckLimit(
@@ -45,7 +56,7 @@ export async function recordAddonUsageAndCheckLimit(
   addonKind: AddonKind,
   req: Request,
 ): Promise<{ allowed: boolean; activeDevices: number; maxDevices: number }> {
-  const { deviceHash, userAgentShort } = extractDeviceFingerprint(req);
+  const { deviceHash, userAgentShort, clientIp } = extractDeviceFingerprint(req);
   const nowIso = new Date().toISOString();
   const cutoffIso = new Date(Date.now() - ACTIVE_WINDOW_MS).toISOString();
   const sessionId = `${accountRefId}:${deviceHash}:${addonKind}`;
@@ -87,6 +98,7 @@ export async function recordAddonUsageAndCheckLimit(
         .set({
           tokenPrefix,
           userAgentShort,
+          lastIp: clientIp,
           lastSeenAt: nowIso,
           requestCount: sql`${accountDeviceSessions.requestCount} + 1`,
         })
@@ -101,6 +113,7 @@ export async function recordAddonUsageAndCheckLimit(
           deviceHash,
           addonKind,
           userAgentShort,
+          lastIp: clientIp,
           requestCount: 1,
           firstSeenAt: nowIso,
           lastSeenAt: nowIso,
@@ -155,5 +168,71 @@ export async function getUsageSummary(db: AppDatabase) {
       addonKind,
       count,
     })),
+  };
+}
+
+export async function getActiveDevicesForAccount(db: AppDatabase, accountRefId: string) {
+  const cutoffIso = new Date(Date.now() - ACTIVE_WINDOW_MS).toISOString();
+  const [limitRow, rows] = await Promise.all([
+    db
+      .select({ maxDevices: accountLimits.maxDevices })
+      .from(accountLimits)
+      .where(eq(accountLimits.accountRefId, accountRefId))
+      .limit(1),
+    db
+      .select()
+      .from(accountDeviceSessions)
+      .where(
+        and(
+          eq(accountDeviceSessions.accountRefId, accountRefId),
+          gt(accountDeviceSessions.lastSeenAt, cutoffIso),
+        ),
+      )
+      .orderBy(desc(accountDeviceSessions.lastSeenAt))
+      .limit(50),
+  ]);
+
+  const grouped = new Map<
+    string,
+    {
+      deviceHash: string;
+      ip: string;
+      userAgentShort: string;
+      addonKinds: string[];
+      requestCount: number;
+      tokenPrefix: string;
+      lastSeenAt: string;
+    }
+  >();
+
+  for (const row of rows) {
+    const existing = grouped.get(row.deviceHash);
+    if (!existing) {
+      grouped.set(row.deviceHash, {
+        deviceHash: row.deviceHash,
+        ip: row.lastIp || '',
+        userAgentShort: row.userAgentShort,
+        addonKinds: [row.addonKind],
+        requestCount: row.requestCount,
+        tokenPrefix: row.tokenPrefix,
+        lastSeenAt: row.lastSeenAt,
+      });
+    } else {
+      existing.requestCount += row.requestCount;
+      if (!existing.addonKinds.includes(row.addonKind)) {
+        existing.addonKinds.push(row.addonKind);
+      }
+      if (!existing.ip && row.lastIp) existing.ip = row.lastIp;
+      if (row.lastSeenAt > existing.lastSeenAt) {
+        existing.lastSeenAt = row.lastSeenAt;
+        if (row.lastIp) existing.ip = row.lastIp;
+      }
+    }
+  }
+
+  return {
+    windowMinutes: Math.round(ACTIVE_WINDOW_MS / 60000),
+    maxDevices: Number(limitRow[0]?.maxDevices || 0),
+    devices: Array.from(grouped.values()),
   };
 }

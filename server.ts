@@ -85,7 +85,13 @@ import {
   saveWebdavServers,
   toPublicWebdavServer,
 } from './server/services/webdavService.ts';
-import { getUsageSummary } from './server/services/usageService.ts';
+import { getActiveDevicesForAccount, getUsageSummary } from './server/services/usageService.ts';
+import {
+  clearAccountWatchHistory,
+  getAccountWatchHistory,
+  WATCH_HISTORY_MAX_PER_ACCOUNT,
+  WATCH_HISTORY_RETENTION_DAYS,
+} from './server/services/watchHistoryService.ts';
 import {
   BUILT_IN_TMDB_CATALOGS,
   fetchTmdbCatalog,
@@ -619,6 +625,79 @@ app.get('/api/accounts/:id', requireAdmin, async (req: AuthRequest, res, next) =
       auditLogs: logRows.map(sanitizeAuditLog),
       serverTime: new Date().toISOString(),
     });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Per-account watch history (titles launched via AIO / WebDAV addon links)
+app.get('/api/accounts/:id/watch-history', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const accountId = String(req.params.id || '');
+    const rows = await db
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(eq(accounts.id, accountId))
+      .limit(1);
+    if (!rows[0]) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+    const items = await getAccountWatchHistory(db, rows[0].id, 30);
+    res.json({
+      items,
+      retentionDays: WATCH_HISTORY_RETENTION_DAYS,
+      maxPerAccount: WATCH_HISTORY_MAX_PER_ACCOUNT,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/accounts/:id/watch-history', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const accountId = String(req.params.id || '');
+    const rows = await db
+      .select({ id: accounts.id, login: accounts.login })
+      .from(accounts)
+      .where(eq(accounts.id, accountId))
+      .limit(1);
+    const account = rows[0];
+    if (!account) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+    const deletedCount = await clearAccountWatchHistory(db, account.id);
+    await createAuditLog(db, {
+      eventType: 'WATCH_HISTORY_CLEARED',
+      actor: getActor(req),
+      accountRefId: account.id,
+      accountLogin: account.login,
+      summary: `Wyczyszczono historię oglądania konta ${account.login} (usunięto: ${deletedCount}).`,
+      details: { deletedCount },
+    });
+    res.json({ ok: true, deletedCount, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Active devices and client IPs for a single account (admin-only, last 30 min)
+app.get('/api/accounts/:id/active-devices', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const accountId = String(req.params.id || '');
+    const rows = await db
+      .select({ id: accounts.id })
+      .from(accounts)
+      .where(eq(accounts.id, accountId))
+      .limit(1);
+    if (!rows[0]) {
+      res.status(404).json({ error: 'Nie znaleziono wskazanego konta.' });
+      return;
+    }
+    const result = await getActiveDevicesForAccount(db, rows[0].id);
+    res.json({ ...result, serverTime: new Date().toISOString() });
   } catch (err) {
     next(err);
   }

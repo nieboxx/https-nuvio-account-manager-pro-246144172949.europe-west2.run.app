@@ -253,6 +253,7 @@ const SCHEMA_STATEMENTS: string[] = [
     device_hash TEXT NOT NULL,
     addon_kind TEXT NOT NULL,
     user_agent_short TEXT NOT NULL DEFAULT 'Nuvio',
+    last_ip TEXT NOT NULL DEFAULT '',
     request_count INTEGER NOT NULL DEFAULT 1,
     first_seen_at TEXT NOT NULL,
     last_seen_at TEXT NOT NULL
@@ -270,6 +271,21 @@ const SCHEMA_STATEMENTS: string[] = [
     last_sent_summary_json TEXT NOT NULL DEFAULT '{}',
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS account_watch_history (
+    id TEXT PRIMARY KEY,
+    account_ref_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    media_type TEXT NOT NULL,
+    content_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    season INTEGER,
+    episode INTEGER,
+    source_kind TEXT NOT NULL,
+    device_label TEXT NOT NULL DEFAULT 'Nuvio',
+    client_ip TEXT NOT NULL DEFAULT '',
+    watched_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_watch_history_account_time ON account_watch_history (account_ref_id, watched_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_watch_history_time ON account_watch_history (watched_at)`,
 ];
 
 const REQUIRED_TABLES = [
@@ -294,6 +310,7 @@ const REQUIRED_TABLES = [
   'account_limits',
   'account_device_sessions',
   'alert_settings',
+  'account_watch_history',
 ];
 
 const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = [
@@ -336,6 +353,10 @@ const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = 
   { table: 'integration_settings', column: 'revoke_addon_on_expire', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS revoke_addon_on_expire BOOLEAN NOT NULL DEFAULT FALSE` },
   { table: 'integration_settings', column: 'updated_by', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS updated_by TEXT NOT NULL DEFAULT ''` },
   { table: 'integration_settings', column: 'updated_at', ddl: `ALTER TABLE integration_settings ADD COLUMN IF NOT EXISTS updated_at TEXT NOT NULL DEFAULT ''` },
+  // account_device_sessions
+  { table: 'account_device_sessions', column: 'last_ip', ddl: `ALTER TABLE account_device_sessions ADD COLUMN IF NOT EXISTS last_ip TEXT NOT NULL DEFAULT ''` },
+  // account_watch_history
+  { table: 'account_watch_history', column: 'client_ip', ddl: `ALTER TABLE account_watch_history ADD COLUMN IF NOT EXISTS client_ip TEXT NOT NULL DEFAULT ''` },
 ];
 
 let schemaEnsurePromise: Promise<void> | null = null;

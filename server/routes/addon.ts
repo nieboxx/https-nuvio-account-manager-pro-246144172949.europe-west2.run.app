@@ -101,6 +101,7 @@ import {
   type DebridlinkTorrentItem,
 } from '../services/debridlinkService.ts';
 import { recordAddonUsageAndCheckLimit } from '../services/usageService.ts';
+import { recordAccountWatchEvent } from '../services/watchHistoryService.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -3564,6 +3565,15 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       const rawToken = String(req.params.token || '').trim();
       const b64Path = Buffer.from(decoded.relativePath, 'utf8').toString('base64url');
       const filename = decoded.relativePath.split('/').pop() || 'Wideo';
+      const cleanName = filename.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[._]+/g, ' ').trim() || filename;
+      void recordAccountWatchEvent(db, {
+        accountRefId: req.addonAccount!.id,
+        rawType: 'other',
+        contentId: rawId,
+        sourceKind: 'webdav',
+        req,
+        explicitTitle: cleanName,
+      });
       const playUrl = `${baseUrl}/addon/${encodeURIComponent(rawToken)}/webdav/play/${encodeURIComponent(server.id)}/${b64Path}`;
       res.setHeader('Cache-Control', 'no-store');
       res.json({
@@ -3622,6 +3632,18 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
       const rangeHeader = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+      if (!rangeHeader || /^bytes=0-/i.test(rangeHeader.trim())) {
+        const filename = relativePath.split('/').pop() || 'Wideo';
+        const cleanName = filename.replace(/\.[a-z0-9]{2,5}$/i, '').replace(/[._]+/g, ' ').trim() || filename;
+        void recordAccountWatchEvent(db, {
+          accountRefId: req.addonAccount!.id,
+          rawType: 'other',
+          contentId: `nwd:${server.id}:${relativePath}`,
+          sourceKind: 'webdav',
+          req,
+          explicitTitle: cleanName,
+        });
+      }
       const upstream = await fetchWebdavStreamResponse(server, relativePath, rangeHeader);
       if (!upstream.ok || !upstream.response) {
         res.status(upstream.status || 502).send(upstream.error || 'Błąd strumienia WebDAV.');
@@ -3890,6 +3912,42 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         });
         return;
       }
+      void recordAccountWatchEvent(db, {
+        accountRefId: req.addonAccount!.id,
+        rawType: type,
+        contentId: rawId,
+        sourceKind: 'aio',
+        req,
+        resolveTitle: async (mediaType, baseId) => {
+          const extMeta = await fetchExternalMetaFallback(mediaType, baseId).catch(() => null);
+          if (extMeta && typeof extMeta.name === 'string' && extMeta.name.trim()) {
+            return extMeta.name.trim();
+          }
+          if (baseId.startsWith('tt') && (mediaType === 'movie' || mediaType === 'series')) {
+            const cinemeta = await fetchUpstreamJson(
+              `https://v3-cinemeta.strem.io/meta/${encodeURIComponent(mediaType)}/${encodeURIComponent(baseId)}.json`,
+              4000,
+            ).catch(() => null);
+            const metaObj =
+              cinemeta && cinemeta.ok && cinemeta.data && typeof cinemeta.data === 'object'
+                ? (cinemeta.data as { meta?: { name?: unknown } }).meta
+                : null;
+            if (metaObj && typeof metaObj.name === 'string' && metaObj.name.trim()) {
+              return metaObj.name.trim();
+            }
+          }
+          if (baseId.startsWith('tmdb:') && isTmdbConfigured()) {
+            const tmdbMeta = await fetchTmdbMeta(
+              baseId,
+              mediaType === 'series' ? 'series' : 'movie',
+            ).catch(() => null);
+            if (tmdbMeta && typeof tmdbMeta.name === 'string' && tmdbMeta.name.trim()) {
+              return tmdbMeta.name.trim();
+            }
+          }
+          return null;
+        },
+      });
       const externalStreams = await fetchMergedExternalStreams(type, rawId).catch(() => []);
       res.setHeader('Cache-Control', 'no-store');
       res.json({ streams: externalStreams });

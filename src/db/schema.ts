@@ -346,6 +346,7 @@ export const accountDeviceSessions = pgTable(
     deviceHash: text('device_hash').notNull(),
     addonKind: text('addon_kind').notNull(), // 'account' | 'iptv' | 'vod' | 'tmdb' | 'torbox' | 'subtitles' | 'trakt' | 'xtream'
     userAgentShort: text('user_agent_short').notNull().default('Nuvio'),
+    lastIp: text('last_ip').notNull().default(''),
     requestCount: integer('request_count').notNull().default(1),
     firstSeenAt: text('first_seen_at').notNull(),
     lastSeenAt: text('last_seen_at').notNull(),
@@ -368,6 +369,29 @@ export const alertSettings = pgTable('alert_settings', {
   updatedAt: text('updated_at').notNull(),
 });
 
+export const accountWatchHistory = pgTable(
+  'account_watch_history',
+  {
+    id: text('id').primaryKey(),
+    accountRefId: text('account_ref_id')
+      .notNull()
+      .references(() => accounts.id, { onDelete: 'cascade' }),
+    mediaType: text('media_type').notNull(), // 'movie' | 'series' | 'other'
+    contentId: text('content_id').notNull(),
+    title: text('title').notNull(),
+    season: integer('season'),
+    episode: integer('episode'),
+    sourceKind: text('source_kind').notNull(), // 'aio' | 'webdav'
+    deviceLabel: text('device_label').notNull().default('Nuvio'),
+    clientIp: text('client_ip').notNull().default(''),
+    watchedAt: text('watched_at').notNull(),
+  },
+  (table) => [
+    index('idx_watch_history_account_time').on(table.accountRefId, table.watchedAt),
+    index('idx_watch_history_time').on(table.watchedAt),
+  ],
+);
+
 export type UserRecord = typeof users.$inferSelect;
 export type AccountRecord = typeof accounts.$inferSelect;
 export type SubscriptionHistoryRecord = typeof subscriptionHistory.$inferSelect;
@@ -389,3 +413,4 @@ export type IptvFavoriteRecord = typeof iptvFavorites.$inferSelect;
 export type AccountLimitRecord = typeof accountLimits.$inferSelect;
 export type AccountDeviceSessionRecord = typeof accountDeviceSessions.$inferSelect;
 export type AlertSettingsRecord = typeof alertSettings.$inferSelect;
+export type AccountWatchHistoryRecord = typeof accountWatchHistory.$inferSelect;

@@ -1,5 +1,6 @@
 import type {
   Account,
+  ActiveDeviceItem,
   AddonLinkInfo,
   AdminUser,
   ApiKeyInfo,
@@ -26,6 +27,7 @@ import type {
   VodItem,
   VodLibrary,
   VodSummary,
+  WatchHistoryItem,
   WebdavEntry,
   WebdavServer,
 } from '../types';
@@ -136,6 +138,28 @@ export const api = {
       auditLogs: AuditLog[];
       serverTime: string;
     }>(`/api/accounts/${encodeURIComponent(id)}`),
+
+  getAccountWatchHistory: (id: string) =>
+    request<{
+      items: WatchHistoryItem[];
+      retentionDays: number;
+      maxPerAccount: number;
+      serverTime: string;
+    }>(`/api/accounts/${encodeURIComponent(id)}/watch-history`),
+
+  clearAccountWatchHistory: (id: string) =>
+    request<{ ok: boolean; deletedCount: number; serverTime: string }>(
+      `/api/accounts/${encodeURIComponent(id)}/watch-history`,
+      { method: 'DELETE' },
+    ),
+
+  getAccountActiveDevices: (id: string) =>
+    request<{
+      windowMinutes: number;
+      maxDevices: number;
+      devices: ActiveDeviceItem[];
+      serverTime: string;
+    }>(`/api/accounts/${encodeURIComponent(id)}/active-devices`),
 
   createAccount: (payload: {
     login: string;

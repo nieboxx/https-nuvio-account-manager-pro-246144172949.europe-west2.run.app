@@ -128,8 +128,12 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Usunięcie klucza API';
     case 'ADDON_LINK_GENERATED':
       return 'Wygenerowano dodatek Nuvio';
+    case 'ADDON_LINK_ROTATED':
+      return 'Zrotowano link dodatku Nuvio';
     case 'ADDON_LINK_REVOKED':
       return 'Unieważniono dodatek Nuvio';
+    case 'WATCH_HISTORY_CLEARED':
+      return 'Wyczyszczono historię oglądania';
     case 'ADDON_PROXY_CREATED':
       return 'Dodano bramkę proxy dodatku';
     case 'ADDON_PROXY_UPDATED':

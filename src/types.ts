@@ -73,6 +73,30 @@ export interface SubscriptionHistoryItem {
   createdAt: string;
 }
 
+export interface WatchHistoryItem {
+  id: string;
+  accountRefId: string;
+  mediaType: 'movie' | 'series' | 'other';
+  contentId: string;
+  title: string;
+  season: number | null;
+  episode: number | null;
+  sourceKind: 'aio' | 'webdav';
+  deviceLabel: string;
+  clientIp?: string;
+  watchedAt: string;
+}
+
+export interface ActiveDeviceItem {
+  deviceHash: string;
+  ip: string;
+  userAgentShort: string;
+  addonKinds: string[];
+  requestCount: number;
+  tokenPrefix: string;
+  lastSeenAt: string;
+}
+
 export interface AppNotification {
   id: string;
   type: 'warning' | 'expired' | 'info' | 'integration';
