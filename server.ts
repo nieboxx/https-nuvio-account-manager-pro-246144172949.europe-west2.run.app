@@ -4586,7 +4586,32 @@ async function startServer() {
     );
   });
 
+  // Production keep-alive self-ping (helps prevent idle sleep on free hosting tiers)
+  let keepAliveTimer: ReturnType<typeof setInterval> | null = null;
+  if (config.isProduction && process.env.KEEP_ALIVE_ENABLED !== 'false') {
+    const rawKeepAliveBase =
+      process.env.RENDER_EXTERNAL_URL?.trim() || process.env.ADDON_PUBLIC_URL?.trim() || '';
+    const keepAliveBase = rawKeepAliveBase ? normalizePublicBaseUrl(rawKeepAliveBase) : null;
+    if (keepAliveBase && keepAliveBase.startsWith('https://') && !isPrivateOrAuthGatedBaseUrl(keepAliveBase)) {
+      const healthUrl = `${keepAliveBase}/api/health`;
+      const pingSelf = () => {
+        fetch(healthUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
+          headers: { 'User-Agent': 'NuvioKeepAlive/1.0' },
+        }).catch(() => undefined);
+      };
+      keepAliveTimer = setInterval(pingSelf, 10 * 60 * 1000);
+      keepAliveTimer.unref?.();
+    }
+  }
+
   const shutdown = () => {
+    if (keepAliveTimer) {
+      clearInterval(keepAliveTimer);
+      keepAliveTimer = null;
+    }
     server.close(() => {
       process.exit(0);
     });
