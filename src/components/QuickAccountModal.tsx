@@ -28,6 +28,7 @@ interface QuickCreatedResult {
   account: Account;
   generatedPassword: string;
   maxDevices: number;
+  clientPortalUrl: string;
   allInOneManifestUrl: string;
   clientMessage: string;
   isPrivatePreviewHost: boolean;
@@ -58,6 +59,7 @@ export function QuickAccountModal({ onClose, onCreated }: QuickAccountModalProps
         account: res.account,
         generatedPassword: res.generatedPassword,
         maxDevices: res.maxDevices,
+        clientPortalUrl: res.clientPortalUrl || `${window.location.origin}/klient`,
         allInOneManifestUrl: res.allInOneManifestUrl,
         clientMessage: res.clientMessage,
         isPrivatePreviewHost: res.isPrivatePreviewHost,
@@ -278,6 +280,30 @@ export function QuickAccountModal({ onClose, onCreated }: QuickAccountModalProps
                 >
                   {copiedKey === 'link' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
                   {copiedKey === 'link' ? 'Skopiowano' : 'Kopiuj link'}
+                </button>
+              </div>
+            </div>
+
+            <div className="rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3 space-y-1.5">
+              <div className="text-xs font-medium text-slate-300">
+                Logowanie klienta (status konta i własny link)
+              </div>
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                <a
+                  href={result.clientPortalUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] hover:underline break-all"
+                >
+                  {result.clientPortalUrl}
+                </a>
+                <button
+                  type="button"
+                  onClick={() => void copyText('portal', result.clientPortalUrl)}
+                  className="min-h-[32px] px-3 py-1 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs font-medium text-slate-200 flex items-center justify-center gap-1.5 shrink-0"
+                >
+                  {copiedKey === 'portal' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedKey === 'portal' ? 'Skopiowano' : 'Kopiuj adres'}
                 </button>
               </div>
             </div>

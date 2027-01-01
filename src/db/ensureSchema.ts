@@ -97,6 +97,7 @@ const SCHEMA_STATEMENTS: string[] = [
     account_ref_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
     token_prefix TEXT NOT NULL,
     token_hash TEXT NOT NULL UNIQUE,
+    encrypted_token TEXT,
     is_active BOOLEAN NOT NULL DEFAULT TRUE,
     last_accessed_at TEXT,
     access_count INTEGER NOT NULL DEFAULT 0,
@@ -357,6 +358,8 @@ const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = 
   { table: 'account_device_sessions', column: 'last_ip', ddl: `ALTER TABLE account_device_sessions ADD COLUMN IF NOT EXISTS last_ip TEXT NOT NULL DEFAULT ''` },
   // account_watch_history
   { table: 'account_watch_history', column: 'client_ip', ddl: `ALTER TABLE account_watch_history ADD COLUMN IF NOT EXISTS client_ip TEXT NOT NULL DEFAULT ''` },
+  // addon_tokens
+  { table: 'addon_tokens', column: 'encrypted_token', ddl: `ALTER TABLE addon_tokens ADD COLUMN IF NOT EXISTS encrypted_token TEXT` },
 ];
 
 let schemaEnsurePromise: Promise<void> | null = null;

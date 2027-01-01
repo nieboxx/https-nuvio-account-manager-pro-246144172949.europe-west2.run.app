@@ -266,6 +266,15 @@ export function AuthGate({
               </button>
             )}
           </div>
+
+          <div className="mt-6 pt-4 border-t border-[#1D2E4E] text-center">
+            <a
+              href="/klient"
+              className="text-xs text-slate-400 hover:text-[#93C5FD] transition-colors"
+            >
+              Jesteś klientem? Zaloguj się do swojego konta →
+            </a>
+          </div>
         </div>
       </div>
     </div>

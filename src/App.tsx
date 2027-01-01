@@ -37,6 +37,7 @@ import {
   type GeneratedAddonLinkData,
 } from './components/GeneratedAddonLinkModal';
 import { QuickAccountModal } from './components/QuickAccountModal';
+import { ClientPortal } from './components/ClientPortal';
 import { DashboardView } from './components/views/DashboardView';
 import { AccountsView } from './components/views/AccountsView';
 import { HistoryView } from './components/views/HistoryView';
@@ -62,6 +63,21 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
 ];
 
 export default function App() {
+  const isClientPortalRoute =
+    typeof window !== 'undefined' &&
+    (window.location.pathname === '/klient' ||
+      window.location.pathname === '/klient/' ||
+      window.location.pathname === '/konto' ||
+      window.location.pathname === '/konto/');
+
+  if (isClientPortalRoute) {
+    return <ClientPortal />;
+  }
+
+  return <AdminApp />;
+}
+
+function AdminApp() {
   const [authReady, setAuthReady] = useState(false);
   const [admin, setAdmin] = useState<AdminUser | null>(null);
   const [authError, setAuthError] = useState('');

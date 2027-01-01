@@ -73,6 +73,12 @@ export const requireAuth = async (
       ? authHeader.slice('Bearer '.length).trim()
       : '';
 
+  // Immediately reject client portal session tokens on admin routes
+  if (bearerToken.startsWith('ncp.')) {
+    res.status(401).json({ error: 'Wymagane uprawnienia administratora.' });
+    return;
+  }
+
   // Optional env-managed admin session via Bearer token
   if (bearerToken.startsWith(ENV_ADMIN_TOKEN_PREFIX)) {
     const envSession = verifyEnvSessionToken(bearerToken);

@@ -120,7 +120,15 @@ import {
   SlidingWindowRateLimiter,
   validateExternalHttpsUrl,
   validateExternalMediaUrl,
+  verifyPassword,
 } from './server/security.ts';
+import {
+  CLIENT_PORTAL_TOKEN_PREFIX,
+  createClientSessionToken,
+  decryptClientToken,
+  encryptClientToken,
+  verifyClientSessionToken,
+} from './server/services/clientPortalService.ts';
 import {
   createAuditLog,
   createNotification,
@@ -419,6 +427,278 @@ app.get('/api/auth/me', requireAdmin, (req: AuthRequest, res) => {
     },
     serverTime: new Date().toISOString(),
   });
+});
+
+// ---------------------------------------------------------------------------
+// Client Portal Authentication & Self-Service API (/api/client/*)
+// ---------------------------------------------------------------------------
+
+interface ClientAuthRequest extends Request {
+  clientSession?: {
+    accountRefId: string;
+    login: string;
+    expiresAtMs: number;
+  };
+}
+
+const clientLoginLimiter = new SlidingWindowRateLimiter(10, 15 * 60 * 1000);
+const clientRotateLimiter = new SlidingWindowRateLimiter(6, 10 * 60 * 1000);
+
+function requireClient(req: ClientAuthRequest, res: Response, next: NextFunction): void {
+  const authHeader = req.headers.authorization;
+  const bearerToken =
+    authHeader && authHeader.startsWith('Bearer ')
+      ? authHeader.slice('Bearer '.length).trim()
+      : '';
+
+  if (!bearerToken.startsWith(CLIENT_PORTAL_TOKEN_PREFIX)) {
+    res.status(401).json({ error: 'Wymagane zalogowanie do panelu klienta.' });
+    return;
+  }
+
+  const session = verifyClientSessionToken(bearerToken);
+  if (!session) {
+    res.status(401).json({ error: 'Sesja klienta wygasła lub jest nieprawidłowa. Zaloguj się ponownie.' });
+    return;
+  }
+
+  req.clientSession = session;
+  next();
+}
+
+async function buildClientPortalPayload(req: Request, accountRefId: string) {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
+
+  const [account] = await db
+    .select({
+      id: accounts.id,
+      login: accounts.login,
+      accountId: accounts.accountId,
+      status: accounts.status,
+      startDate: accounts.startDate,
+      endDate: accounts.endDate,
+      durationDays: accounts.durationDays,
+    })
+    .from(accounts)
+    .where(eq(accounts.id, accountRefId))
+    .limit(1);
+
+  if (!account) return null;
+
+  const isExpiredByTime = Date.parse(account.endDate) <= nowMs;
+  const effectiveStatus =
+    account.status === 'active' && isExpiredByTime ? 'expired' : account.status;
+  const canUseAddon = effectiveStatus === 'active';
+
+  const [limitRow, activeDevicesList, activeTokenRows, savedPublicUrl] = await Promise.all([
+    db
+      .select({ maxDevices: accountLimits.maxDevices })
+      .from(accountLimits)
+      .where(eq(accountLimits.accountRefId, account.id))
+      .limit(1),
+    getActiveDevicesForAccount(db, account.id),
+    db
+      .select({
+        id: addonTokens.id,
+        tokenPrefix: addonTokens.tokenPrefix,
+        encryptedToken: addonTokens.encryptedToken,
+      })
+      .from(addonTokens)
+      .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)))
+      .orderBy(desc(addonTokens.createdAt))
+      .limit(1),
+    resolveSavedAddonPublicUrl(db),
+  ]);
+
+  const activeToken = activeTokenRows[0] ?? null;
+  const rawToken =
+    canUseAddon && activeToken?.encryptedToken
+      ? decryptClientToken(activeToken.encryptedToken)
+      : null;
+
+  const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+  const allInOneManifestUrl = rawToken ? `${baseUrl}/addon/${rawToken}/all/manifest.json` : null;
+  const manifestUrl = rawToken ? `${baseUrl}/addon/${rawToken}/manifest.json` : null;
+  const webdavManifestUrl = rawToken ? `${baseUrl}/addon/${rawToken}/webdav/manifest.json` : null;
+
+  return {
+    account: {
+      id: account.id,
+      login: account.login,
+      accountId: account.accountId,
+      status: effectiveStatus,
+      startDate: account.startDate,
+      endDate: account.endDate,
+      durationDays: account.durationDays,
+    },
+    activeDevices: activeDevicesList.devices.length,
+    maxDevices: Number(limitRow[0]?.maxDevices ?? activeDevicesList.maxDevices ?? 0),
+    canUseAddon,
+    hasActiveLink: Boolean(activeToken),
+    canRevealLink: Boolean(rawToken),
+    tokenPrefix: activeToken?.tokenPrefix ?? null,
+    allInOneManifestUrl,
+    manifestUrl,
+    webdavManifestUrl,
+    effectiveBaseUrl: baseUrl,
+    isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(baseUrl),
+    serverTime: nowIso,
+  };
+}
+
+app.post('/api/client/login', async (req, res, next) => {
+  try {
+    const clientIp = getClientIp(req);
+    const limit = clientLoginLimiter.check(clientIp);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Zbyt wiele nieudanych prób logowania. Spróbuj ponownie za ${limit.retryAfterSec} s.`,
+      });
+      return;
+    }
+
+    const rawLogin = typeof req.body?.login === 'string' ? req.body.login.trim() : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password : '';
+    if (!rawLogin || !rawPassword || rawLogin.length > 100 || rawPassword.length > 200) {
+      res.status(400).json({ error: 'Podaj login i hasło konta.' });
+      return;
+    }
+
+    const [account] = await db
+      .select({
+        id: accounts.id,
+        login: accounts.login,
+        passwordHash: accounts.passwordHash,
+      })
+      .from(accounts)
+      .where(sql`lower(${accounts.login}) = ${rawLogin.toLowerCase()}`)
+      .limit(1);
+
+    if (!account || !account.passwordHash) {
+      clientLoginLimiter.recordFailure(clientIp);
+      res.status(401).json({ error: 'Nieprawidłowy login lub hasło.' });
+      return;
+    }
+
+    const ok = await verifyPassword(rawPassword, account.passwordHash);
+    if (!ok) {
+      clientLoginLimiter.recordFailure(clientIp);
+      res.status(401).json({ error: 'Nieprawidłowy login lub hasło.' });
+      return;
+    }
+
+    clientLoginLimiter.reset(clientIp);
+    const { token, expiresAtMs } = createClientSessionToken(account.id, account.login);
+    const portalData = await buildClientPortalPayload(req, account.id);
+    if (!portalData) {
+      res.status(401).json({ error: 'Nieprawidłowy login lub hasło.' });
+      return;
+    }
+
+    res.json({
+      token,
+      expiresAt: new Date(expiresAtMs).toISOString(),
+      ...portalData,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/client/me', requireClient, async (req: ClientAuthRequest, res, next) => {
+  try {
+    const portalData = await buildClientPortalPayload(req, req.clientSession!.accountRefId);
+    if (!portalData) {
+      res.status(401).json({ error: 'Konto nie istnieje lub zostało usunięte.' });
+      return;
+    }
+    res.json(portalData);
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/client/addon-link/rotate', requireClient, async (req: ClientAuthRequest, res, next) => {
+  try {
+    const accountRefId = req.clientSession!.accountRefId;
+    const limit = clientRotateLimiter.check(accountRefId);
+    if (!limit.allowed) {
+      res.setHeader('Retry-After', String(limit.retryAfterSec));
+      res.status(429).json({
+        error: `Zbyt częste generowanie linku. Spróbuj ponownie za ${limit.retryAfterSec} s.`,
+      });
+      return;
+    }
+    clientRotateLimiter.recordFailure(accountRefId);
+
+    const [account] = await db
+      .select({
+        id: accounts.id,
+        login: accounts.login,
+        status: accounts.status,
+        endDate: accounts.endDate,
+      })
+      .from(accounts)
+      .where(eq(accounts.id, accountRefId))
+      .limit(1);
+
+    if (!account) {
+      res.status(401).json({ error: 'Konto nie istnieje lub zostało usunięte.' });
+      return;
+    }
+    if (account.status !== 'active' || Date.parse(account.endDate) <= Date.now()) {
+      res.status(403).json({ error: 'Konto jest nieaktywne lub wygasło. Skontaktuj się z administratorem.' });
+      return;
+    }
+
+    const { rawToken, prefix, hash } = generateAddonToken();
+    const encryptedToken = encryptClientToken(rawToken);
+    const nowIso = new Date().toISOString();
+    const actor = `client:${account.login}`;
+
+    const revokedCount = await db.transaction(async (tx) => {
+      const revokedRows = await tx
+        .update(addonTokens)
+        .set({ isActive: false, revokedAt: nowIso })
+        .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)))
+        .returning({ id: addonTokens.id });
+
+      await tx.insert(addonTokens).values({
+        id: crypto.randomUUID(),
+        accountRefId: account.id,
+        tokenPrefix: prefix,
+        tokenHash: hash,
+        encryptedToken,
+        isActive: true,
+        lastAccessedAt: null,
+        accessCount: 0,
+        createdBy: actor,
+        createdAt: nowIso,
+        revokedAt: null,
+      });
+
+      return revokedRows.length;
+    });
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_LINK_ROTATED',
+      actor,
+      accountRefId: account.id,
+      accountLogin: account.login,
+      summary: `Klient ${account.login} wygenerował nowy link dodatku Nuvio (unieważniono: ${revokedCount}, nowy: ${prefix}...).`,
+      details: { prefix, rotated: true, revokedCount, source: 'client_portal' },
+    });
+
+    const portalData = await buildClientPortalPayload(req, account.id);
+    res.status(201).json({
+      ...portalData,
+      revokedCount,
+    });
+  } catch (err) {
+    next(err);
+  }
 });
 
 // Dashboard overview
@@ -831,6 +1111,7 @@ app.post('/api/accounts/quick-create', requireAdmin, async (req: AuthRequest, re
         accountRefId,
         tokenPrefix: prefix,
         tokenHash,
+        encryptedToken: encryptClientToken(rawToken),
         isActive: true,
         lastAccessedAt: null,
         accessCount: 0,
@@ -878,6 +1159,7 @@ app.post('/api/accounts/quick-create', requireAdmin, async (req: AuthRequest, re
     ]);
 
     const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl, savedPublicUrl);
+    const clientPortalUrl = `${baseUrl}/klient`;
     const allInOneManifestUrl = `${baseUrl}/addon/${rawToken}/all/manifest.json`;
     const manifestUrl = `${baseUrl}/addon/${rawToken}/manifest.json`;
     const webdavManifestUrl = `${baseUrl}/addon/${rawToken}/webdav/manifest.json`;
@@ -895,6 +1177,9 @@ app.post('/api/accounts/quick-create', requireAdmin, async (req: AuthRequest, re
       `Hasło: ${generatedPassword}`,
       `Ważne do: ${endDatePl} (${rawDurationDays} dni)`,
       `Limit urządzeń: ${limitText}`,
+      '',
+      'Panel klienta (logowanie, status i link):',
+      clientPortalUrl,
       '',
       'Link dodatku All-in-One (wklej w Nuvio):',
       allInOneManifestUrl,
@@ -915,6 +1200,7 @@ app.post('/api/accounts/quick-create', requireAdmin, async (req: AuthRequest, re
       },
       generatedPassword,
       maxDevices: rawMaxDevices,
+      clientPortalUrl,
       allInOneManifestUrl,
       manifestUrl,
       webdavManifestUrl,
@@ -2302,6 +2588,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
         accountRefId: account.id,
         tokenPrefix: prefix,
         tokenHash: hash,
+        encryptedToken: encryptClientToken(rawToken),
         isActive: true,
         lastAccessedAt: null,
         accessCount: 0,

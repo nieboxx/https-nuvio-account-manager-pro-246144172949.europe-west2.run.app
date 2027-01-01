@@ -174,6 +174,7 @@ export const api = {
       account: Account;
       generatedPassword: string;
       maxDevices: number;
+      clientPortalUrl?: string;
       allInOneManifestUrl: string;
       manifestUrl: string;
       webdavManifestUrl: string;

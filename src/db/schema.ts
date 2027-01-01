@@ -131,6 +131,7 @@ export const addonTokens = pgTable(
       .references(() => accounts.id, { onDelete: 'cascade' }),
     tokenPrefix: text('token_prefix').notNull(),
     tokenHash: text('token_hash').notNull().unique(),
+    encryptedToken: text('encrypted_token'),
     isActive: boolean('is_active').notNull().default(true),
     lastAccessedAt: text('last_accessed_at'),
     accessCount: integer('access_count').notNull().default(0),
