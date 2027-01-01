@@ -1154,7 +1154,7 @@ app.post('/api/accounts/quick-create', requireAdmin, async (req: AuthRequest, re
         .select({ id: proxiedAddons.id, name: proxiedAddons.name })
         .from(proxiedAddons)
         .where(eq(proxiedAddons.isEnabled, true))
-        .orderBy(asc(proxiedAddons.createdAt)),
+        .orderBy(asc(proxiedAddons.sortOrder), asc(proxiedAddons.createdAt)),
       computeStats(),
     ]);
 
@@ -2617,7 +2617,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
         .select({ id: proxiedAddons.id, name: proxiedAddons.name })
         .from(proxiedAddons)
         .where(eq(proxiedAddons.isEnabled, true))
-        .orderBy(asc(proxiedAddons.createdAt)),
+        .orderBy(asc(proxiedAddons.sortOrder), asc(proxiedAddons.createdAt)),
     ]);
 
     const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl, savedPublicUrl);
@@ -2663,10 +2663,59 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
 
 app.get('/api/addon/proxies', requireAdmin, async (_req: AuthRequest, res, next) => {
   try {
-    const rows = await db.select().from(proxiedAddons).orderBy(desc(proxiedAddons.createdAt));
+    const rows = await db
+      .select()
+      .from(proxiedAddons)
+      .orderBy(asc(proxiedAddons.sortOrder), asc(proxiedAddons.createdAt));
     res.json({
       proxies: rows.map(sanitizeProxiedAddon),
       serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/addon/proxies/reorder', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const rawOrderedIds = req.body?.orderedIds;
+    if (
+      !Array.isArray(rawOrderedIds) ||
+      rawOrderedIds.length === 0 ||
+      rawOrderedIds.length > 100 ||
+      !rawOrderedIds.every((id) => typeof id === 'string' && id.trim().length > 0 && id.length <= 64)
+    ) {
+      res.status(400).json({ error: 'Podaj poprawną listę identyfikatorów dodatków do ułożenia.' });
+      return;
+    }
+
+    const orderedIds = Array.from(new Set(rawOrderedIds.map((id: string) => id.trim())));
+    const nowIso = new Date().toISOString();
+
+    await db.transaction(async (tx) => {
+      for (let index = 0; index < orderedIds.length; index++) {
+        await tx
+          .update(proxiedAddons)
+          .set({ sortOrder: index, updatedAt: nowIso })
+          .where(eq(proxiedAddons.id, orderedIds[index]!));
+      }
+    });
+
+    await createAuditLog(db, {
+      eventType: 'ADDON_PROXY_REORDERED',
+      actor: getActor(req),
+      summary: `Zmieniono kolejność dodatków we wspólnym linku All-in-One (${orderedIds.length} poz.).`,
+      details: { orderedIds },
+    });
+
+    const rows = await db
+      .select()
+      .from(proxiedAddons)
+      .orderBy(asc(proxiedAddons.sortOrder), asc(proxiedAddons.createdAt));
+
+    res.json({
+      proxies: rows.map(sanitizeProxiedAddon),
+      serverTime: nowIso,
     });
   } catch (err) {
     next(err);
@@ -2691,6 +2740,11 @@ app.post('/api/addon/proxies', requireAdmin, async (req: AuthRequest, res, next)
     const nowIso = new Date().toISOString();
     const actor = getActor(req);
 
+    const [maxRow] = await db
+      .select({ maxOrder: sql<number>`coalesce(max(${proxiedAddons.sortOrder}), -1)::int` })
+      .from(proxiedAddons);
+    const nextSortOrder = Number(maxRow?.maxOrder ?? -1) + 1;
+
     const [created] = await db
       .insert(proxiedAddons)
       .values({
@@ -2698,6 +2752,7 @@ app.post('/api/addon/proxies', requireAdmin, async (req: AuthRequest, res, next)
         name: parsed.data.name,
         upstreamManifestUrl: check.manifestUrl,
         isEnabled: parsed.data.isEnabled ?? true,
+        sortOrder: nextSortOrder,
         lastStatus: null,
         lastCheckedAt: null,
         lastError: null,

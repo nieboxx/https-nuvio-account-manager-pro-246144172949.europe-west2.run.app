@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { AlertTriangle, Ban, ExternalLink, FileJson, Plus, Power, Puzzle, RefreshCw, ShieldCheck, Trash2, Tv, X } from 'lucide-react';
+import { AlertTriangle, ArrowDown, ArrowUp, Ban, ExternalLink, FileJson, Plus, Power, Puzzle, RefreshCw, ShieldCheck, Trash2, Tv, X } from 'lucide-react';
 import type { AddonLinkInfo, ProxiedAddon } from '../../types';
 import { api, ApiError } from '../../lib/api';
 import { formatDateTimePl } from '../../lib/format';
@@ -37,6 +37,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
   const [proxyUrl, setProxyUrl] = useState('');
   const [proxySubmitting, setProxySubmitting] = useState(false);
   const [proxyBusyId, setProxyBusyId] = useState<string | null>(null);
+  const [proxyReordering, setProxyReordering] = useState(false);
   const [proxyDeleteTarget, setProxyDeleteTarget] = useState<ProxiedAddon | null>(null);
 
   const [previewModal, setPreviewModal] = useState<{
@@ -245,6 +246,31 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
       onToast(err instanceof ApiError ? err.message : 'Nie udało się usunąć bramki.', 'error');
     } finally {
       setProxyBusyId(null);
+    }
+  }
+
+  async function handleMoveProxy(index: number, direction: -1 | 1) {
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= proxies.length || proxyReordering) return;
+    const previous = proxies;
+    const next = [...proxies];
+    const [moved] = next.splice(index, 1);
+    if (!moved) return;
+    next.splice(targetIndex, 0, moved);
+    setProxies(next);
+    setProxyReordering(true);
+    try {
+      const res = await api.reorderProxiedAddons(next.map((item) => item.id));
+      setProxies(res.proxies);
+      onToast('Zapisano kolejność dodatków we wspólnym linku All-in-One.');
+    } catch (err) {
+      setProxies(previous);
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się zapisać kolejności dodatków.',
+        'error',
+      );
+    } finally {
+      setProxyReordering(false);
     }
   }
 
@@ -538,29 +564,57 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
           </div>
         ) : (
           <div className="divide-y divide-[#1D2E4E]">
-            {proxies.map((proxy) => (
+            {proxies.map((proxy, index) => (
               <div
                 key={proxy.id}
                 className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
               >
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-semibold text-[#E6ECF5]">{proxy.name}</span>
-                    <span className={`text-[11px] font-medium ${proxy.isEnabled ? 'text-emerald-400' : 'text-slate-500'}`}>
-                      {proxy.isEnabled ? 'Aktywna' : 'Wyłączona'}
+                <div className="min-w-0 flex-1 flex items-start gap-3">
+                  <div className="flex flex-col items-center gap-0.5 shrink-0 pt-0.5">
+                    <button
+                      type="button"
+                      disabled={index === 0 || proxyReordering}
+                      onClick={() => void handleMoveProxy(index, -1)}
+                      aria-label={`Przesuń „${proxy.name}” wyżej`}
+                      title="Przesuń wyżej"
+                      className="w-7 h-6 rounded border border-[#1D2E4E] hover:bg-[#101A2E] text-slate-300 flex items-center justify-center disabled:opacity-30 disabled:cursor-not-allowed"
+                    >
+                      <ArrowUp className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-[10px] font-mono text-slate-500 leading-none py-0.5">
+                      #{index + 1}
                     </span>
-                    {proxy.lastStatus && (
-                      <span className={`text-[11px] font-mono ${proxy.lastStatus === 'ok' ? 'text-[#60A5FA]' : 'text-red-400'}`}>
-                        · {proxy.lastStatus === 'ok' ? 'Test OK' : 'Błąd połączenia'}
+                    <button
+                      type="button"
+                      disabled={index === proxies.length - 1 || proxyReordering}
+                      onClick={() => void handleMoveProxy(index, 1)}
+                      aria-label={`Przesuń „${proxy.name}” niżej`}
+                      title="Przesuń niżej"
+                      className="w-7 h-6 rounded border border-[#1D2E4E] hover:bg-[#101A2E] text-slate-300 flex items-center justify-center disabled:opacity-30 disabled:cursor-not-allowed"
+                    >
+                      <ArrowDown className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-semibold text-[#E6ECF5]">{proxy.name}</span>
+                      <span className={`text-[11px] font-medium ${proxy.isEnabled ? 'text-emerald-400' : 'text-slate-500'}`}>
+                        {proxy.isEnabled ? 'Aktywna' : 'Wyłączona'}
                       </span>
+                      {proxy.lastStatus && (
+                        <span className={`text-[11px] font-mono ${proxy.lastStatus === 'ok' ? 'text-[#60A5FA]' : 'text-red-400'}`}>
+                          · {proxy.lastStatus === 'ok' ? 'Test OK' : 'Błąd połączenia'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-mono text-slate-400 mt-1 break-all">
+                      {proxy.upstreamManifestUrl}
+                    </div>
+                    {proxy.lastError && (
+                      <div className="text-[11px] text-red-400 mt-1">{proxy.lastError}</div>
                     )}
                   </div>
-                  <div className="text-xs font-mono text-slate-400 mt-1 break-all">
-                    {proxy.upstreamManifestUrl}
-                  </div>
-                  {proxy.lastError && (
-                    <div className="text-[11px] text-red-400 mt-1">{proxy.lastError}</div>
-                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -598,7 +652,7 @@ export function AddonView({ onCreateAccount, onToast }: AddonViewProps) {
         )}
 
         <div className="px-5 py-3 bg-[#060A12] border-t border-[#1D2E4E] text-[11px] text-slate-400 leading-relaxed">
-          Wskazówka: każdy aktywny dodatek z tej listy (np. <strong className="text-slate-300">AIOStreams</strong> i <strong className="text-slate-300">AIOMetadata</strong>) trafia automatycznie do <strong className="text-slate-300">1 wspólnego linku All-in-One</strong>. Po wygaśnięciu konta Nuvio od razu odetnie do niego dostęp.
+          Wskazówka: kolejność na tej liście decyduje o kolejności <strong className="text-slate-300">katalogów i źródeł (stream)</strong> we wspólnym linku <strong className="text-slate-300">All-in-One</strong>. Po zmianie kolejności odśwież dodatek w aplikacji Nuvio (nie trzeba generować nowego linku).
         </div>
       </section>
 

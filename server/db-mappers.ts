@@ -107,6 +107,7 @@ export function sanitizeProxiedAddon(row: ProxiedAddonRecord) {
     upstreamManifestUrl: row.upstreamManifestUrl,
     upstreamHost,
     isEnabled: row.isEnabled,
+    sortOrder: row.sortOrder ?? 0,
     lastStatus: (row.lastStatus === 'ok' || row.lastStatus === 'error' ? row.lastStatus : null) as
       | 'ok'
       | 'error'

@@ -111,6 +111,7 @@ const SCHEMA_STATEMENTS: string[] = [
     name TEXT NOT NULL,
     upstream_manifest_url TEXT NOT NULL,
     is_enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    sort_order INTEGER NOT NULL DEFAULT 0,
     last_status TEXT,
     last_checked_at TEXT,
     last_error TEXT,
@@ -360,6 +361,8 @@ const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = 
   { table: 'account_watch_history', column: 'client_ip', ddl: `ALTER TABLE account_watch_history ADD COLUMN IF NOT EXISTS client_ip TEXT NOT NULL DEFAULT ''` },
   // addon_tokens
   { table: 'addon_tokens', column: 'encrypted_token', ddl: `ALTER TABLE addon_tokens ADD COLUMN IF NOT EXISTS encrypted_token TEXT` },
+  // proxied_addons
+  { table: 'proxied_addons', column: 'sort_order', ddl: `ALTER TABLE proxied_addons ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0` },
 ];
 
 let schemaEnsurePromise: Promise<void> | null = null;

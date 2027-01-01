@@ -12,6 +12,7 @@ import {
   Puzzle,
   Settings,
   SlidersHorizontal,
+  Tv,
   Users,
   X,
 } from 'lucide-react';
@@ -45,6 +46,7 @@ import { NotificationsView } from './components/views/NotificationsView';
 import { ApiView } from './components/views/ApiView';
 import { AddonView } from './components/views/AddonView';
 import { WebdavView } from './components/views/WebdavView';
+import { IptvView } from './components/views/IptvView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -56,6 +58,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'webdav', label: 'WebDAV', icon: HardDrive },
+  { id: 'iptv', label: 'IPTV', icon: Tv },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -702,6 +705,13 @@ function AdminApp() {
           {activeTab === 'tools' && <ToolsView onToast={showToast} />}
 
           {activeTab === 'webdav' && <WebdavView onToast={showToast} />}
+
+          {activeTab === 'iptv' && (
+            <IptvView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
 
           {activeTab === 'addon' && (
             <AddonView

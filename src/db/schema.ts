@@ -149,6 +149,7 @@ export const proxiedAddons = pgTable(
     name: text('name').notNull(),
     upstreamManifestUrl: text('upstream_manifest_url').notNull(),
     isEnabled: boolean('is_enabled').notNull().default(true),
+    sortOrder: integer('sort_order').notNull().default(0),
     lastStatus: text('last_status'), // 'ok' | 'error' | null
     lastCheckedAt: text('last_checked_at'),
     lastError: text('last_error'),

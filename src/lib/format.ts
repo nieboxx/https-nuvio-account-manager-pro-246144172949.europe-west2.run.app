@@ -140,6 +140,8 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Dodano bramkę proxy dodatku';
     case 'ADDON_PROXY_UPDATED':
       return 'Zaktualizowano bramkę proxy';
+    case 'ADDON_PROXY_REORDERED':
+      return 'Zmieniono kolejność dodatków';
     case 'ADDON_PROXY_DELETED':
       return 'Usunięto bramkę proxy';
     case 'PASSWORD_ROTATED_ON_EXPIRE':

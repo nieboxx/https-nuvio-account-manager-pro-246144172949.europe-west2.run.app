@@ -201,6 +201,7 @@ export interface ProxiedAddon {
   upstreamManifestUrl: string;
   upstreamHost: string;
   isEnabled: boolean;
+  sortOrder?: number;
   lastStatus: 'ok' | 'error' | null;
   lastCheckedAt: string | null;
   lastError: string | null;
@@ -514,6 +515,7 @@ export type ActiveTab =
   | 'notifications'
   | 'tools'
   | 'webdav'
+  | 'iptv'
   | 'addon'
   | 'api'
   | 'integration'

@@ -498,6 +498,12 @@ export const api = {
       },
     ),
 
+  reorderProxiedAddons: (orderedIds: string[]) =>
+    request<{ proxies: ProxiedAddon[]; serverTime: string }>('/api/addon/proxies/reorder', {
+      method: 'POST',
+      body: JSON.stringify({ orderedIds }),
+    }),
+
   testProxiedAddon: (id: string) =>
     request<{
       reachable: boolean;

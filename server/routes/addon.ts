@@ -3224,7 +3224,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       .select()
       .from(proxiedAddons)
       .where(eq(proxiedAddons.isEnabled, true))
-      .orderBy(asc(proxiedAddons.createdAt));
+      .orderBy(asc(proxiedAddons.sortOrder), asc(proxiedAddons.createdAt));
 
     return Promise.all(
       enabledProxies.map(async (proxy) => {
