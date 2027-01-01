@@ -4,8 +4,10 @@ import {
   CheckCircle2,
   Download,
   Eye,
+  MonitorSmartphone,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   Trash2,
 } from 'lucide-react';
@@ -25,6 +27,7 @@ interface AccountsViewProps {
   sortDir: 'asc' | 'desc';
   nowMs: number;
   exportingCsv: boolean;
+  rotatingAccountId?: string | null;
   onSearchChange: (val: string) => void;
   onStatusFilterChange: (val: string) => void;
   onSortChange: (sortBy: string, sortDir: 'asc' | 'desc') => void;
@@ -33,6 +36,7 @@ interface AccountsViewProps {
   onViewAccount: (account: Account) => void;
   onEditAccount: (account: Account) => void;
   onRenewAccount: (account: Account) => void;
+  onRotateAddonLink: (account: Account) => void;
   onToggleBlock: (account: Account) => void;
   onDeleteAccount: (account: Account) => void;
   onExpireDetected: () => void;
@@ -57,6 +61,7 @@ export function AccountsView({
   sortDir,
   nowMs,
   exportingCsv,
+  rotatingAccountId,
   onSearchChange,
   onStatusFilterChange,
   onSortChange,
@@ -65,6 +70,7 @@ export function AccountsView({
   onViewAccount,
   onEditAccount,
   onRenewAccount,
+  onRotateAddonLink,
   onToggleBlock,
   onDeleteAccount,
   onExpireDetected,
@@ -234,6 +240,7 @@ export function AccountsView({
                     <th className="py-3 px-4">Status</th>
                     <th className="py-3 px-4">Okres</th>
                     <th className="py-3 px-4">Pozostały czas</th>
+                    <th className="py-3 px-4">Urządzenia</th>
                     <th className="py-3 px-4">Nuvio TV</th>
                     <th className="py-3 px-4 text-right">Akcje</th>
                   </tr>
@@ -275,6 +282,31 @@ export function AccountsView({
                           onExpire={onExpireDetected}
                         />
                       </td>
+                      <td className="py-3 px-4 whitespace-nowrap">
+                        {(() => {
+                          const activeCount = acc.activeDevices ?? 0;
+                          const maxCount = acc.maxDevices ?? 0;
+                          const atLimit = maxCount > 0 && activeCount >= maxCount;
+                          const toneClass = atLimit
+                            ? 'text-amber-300'
+                            : activeCount > 0
+                              ? 'text-emerald-400'
+                              : 'text-slate-500';
+                          return (
+                            <div
+                              className={`inline-flex items-center gap-1.5 font-mono text-xs tabular-nums ${toneClass}`}
+                              title={
+                                maxCount > 0
+                                  ? `Aktywne urządzenia w ostatnich 30 min: ${activeCount} z ${maxCount}`
+                                  : `Aktywne urządzenia w ostatnich 30 min: ${activeCount} (bez limitu)`
+                              }
+                            >
+                              <MonitorSmartphone className="w-3.5 h-3.5 shrink-0" />
+                              <span>{maxCount > 0 ? `${activeCount} / ${maxCount}` : activeCount}</span>
+                            </div>
+                          );
+                        })()}
+                      </td>
                       <td className="py-3 px-4 text-xs whitespace-nowrap">
                         <span
                           className={
@@ -307,6 +339,22 @@ export function AccountsView({
                             className="w-8 h-8 rounded-md flex items-center justify-center text-[#60A5FA] hover:text-white hover:bg-[#2563EB]/30 transition-colors"
                           >
                             <CalendarPlus className="w-4 h-4" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={rotatingAccountId === acc.id}
+                            onClick={() => onRotateAddonLink(acc)}
+                            title={
+                              acc.hasActiveAddonLink
+                                ? 'Rotuj link Nuvio (unieważnij stary i wygeneruj nowy)'
+                                : 'Wygeneruj link Nuvio'
+                            }
+                            aria-label={`Rotuj link Nuvio dla ${acc.login}`}
+                            className="w-8 h-8 rounded-md flex items-center justify-center text-[#93C5FD] hover:text-white hover:bg-[#2563EB]/30 transition-colors disabled:opacity-50"
+                          >
+                            <RefreshCw
+                              className={`w-4 h-4 ${rotatingAccountId === acc.id ? 'animate-spin' : ''}`}
+                            />
                           </button>
                           <button
                             type="button"
@@ -378,14 +426,27 @@ export function AccountsView({
                     />
                   </div>
 
-                  <div className="flex items-center justify-between text-xs text-slate-500 font-mono tabular-nums">
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 font-mono tabular-nums">
                     <span>{formatDatePl(acc.startDate)} – {formatDatePl(acc.endDate)}</span>
-                    <span className="font-sans">
-                      {getIntegrationLabel(acc.integrationStatus)}
-                    </span>
+                    {(() => {
+                      const activeCount = acc.activeDevices ?? 0;
+                      const maxCount = acc.maxDevices ?? 0;
+                      const atLimit = maxCount > 0 && activeCount >= maxCount;
+                      const toneClass = atLimit
+                        ? 'text-amber-300'
+                        : activeCount > 0
+                          ? 'text-emerald-400'
+                          : 'text-slate-500';
+                      return (
+                        <span className={`inline-flex items-center gap-1 ${toneClass}`}>
+                          <MonitorSmartphone className="w-3.5 h-3.5 shrink-0" />
+                          {maxCount > 0 ? `${activeCount}/${maxCount}` : activeCount}
+                        </span>
+                      );
+                    })()}
                   </div>
 
-                  <div className="grid grid-cols-4 gap-2 pt-1">
+                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 pt-1">
                     <button
                       type="button"
                       onClick={() => onViewAccount(acc)}
@@ -404,6 +465,17 @@ export function AccountsView({
                     </button>
                     <button
                       type="button"
+                      disabled={rotatingAccountId === acc.id}
+                      onClick={() => onRotateAddonLink(acc)}
+                      className="min-h-[42px] rounded-lg border border-[#2563EB]/60 text-xs font-medium text-[#93C5FD] flex items-center justify-center gap-1 disabled:opacity-50"
+                    >
+                      <RefreshCw
+                        className={`w-3.5 h-3.5 ${rotatingAccountId === acc.id ? 'animate-spin' : ''}`}
+                      />
+                      {acc.hasActiveAddonLink ? 'Rotuj link' : 'Link Nuvio'}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => onEditAccount(acc)}
                       className="min-h-[42px] rounded-lg border border-[#1D2E4E] text-xs font-medium text-slate-200 flex items-center justify-center gap-1"
                     >
@@ -413,7 +485,7 @@ export function AccountsView({
                     <button
                       type="button"
                       onClick={() => onDeleteAccount(acc)}
-                      className="min-h-[42px] rounded-lg border border-red-900/60 text-xs font-medium text-red-400 flex items-center justify-center gap-1"
+                      className="col-span-2 sm:col-span-1 min-h-[42px] rounded-lg border border-red-900/60 text-xs font-medium text-red-400 flex items-center justify-center gap-1"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                       Usuń

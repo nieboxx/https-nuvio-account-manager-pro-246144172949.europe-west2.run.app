@@ -3395,6 +3395,28 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         res.json({ metas: [buildBlockedProxyMeta(req.addonAccount!, 'Nuvio WebDAV', baseUrl, 'other')] });
         return;
       }
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        req.addonAccount!.id,
+        req.addonToken!.tokenPrefix,
+        'webdav',
+        req,
+      );
+      if (!usage.allowed) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          metas: [
+            {
+              id: 'nwd:limit',
+              type: 'other',
+              name: `Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices})`,
+              poster: `${baseUrl}/addon/poster-blocked.png`,
+              description: 'Zbyt wiele urządzeń korzysta jednocześnie z tego konta.',
+            },
+          ],
+        });
+        return;
+      }
       const catalogId = safeDecodeParam(req.params.id);
       const serverId = catalogId.startsWith('nwd:') ? catalogId.slice(4) : '';
       const servers = await loadWebdavServers(db);
@@ -3507,6 +3529,26 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         });
         return;
       }
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        req.addonAccount!.id,
+        req.addonToken!.tokenPrefix,
+        'webdav',
+        req,
+      );
+      if (!usage.allowed) {
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          streams: [
+            {
+              name: 'Nuvio WebDAV',
+              title: `Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices}).`,
+              externalUrl: baseUrl,
+            },
+          ],
+        });
+        return;
+      }
       const rawId = safeDecodeParam(req.params.id);
       const decoded = decodeWebdavPathId(rawId);
       if (!decoded) {
@@ -3543,6 +3585,17 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     try {
       if (!isAccountActive(req.addonAccount!)) {
         res.status(403).send('Abonament wygasł lub konto zostało zablokowane.');
+        return;
+      }
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        req.addonAccount!.id,
+        req.addonToken!.tokenPrefix,
+        'webdav',
+        req,
+      );
+      if (!usage.allowed) {
+        res.status(429).send(`Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices}).`);
         return;
       }
       const serverId = String(req.params.serverId || '').trim();
@@ -3668,6 +3721,30 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           res.json({ metas: [buildBlockedProxyMeta(req.addonAccount!, 'Nuvio All-in-One', baseUrl, 'movie')] });
           return;
         }
+        const usage = await recordAddonUsageAndCheckLimit(
+          db,
+          req.addonAccount!.id,
+          req.addonToken!.tokenPrefix,
+          'account',
+          req,
+        );
+        if (!usage.allowed) {
+          const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+          const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+          res.setHeader('Cache-Control', 'no-store');
+          res.json({
+            metas: [
+              {
+                id: 'nmp:limit',
+                type: 'movie',
+                name: `Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices})`,
+                poster: `${baseUrl}/addon/poster-blocked.png`,
+                description: 'Zbyt wiele urządzeń korzysta jednocześnie z tego konta.',
+              },
+            ],
+          });
+          return;
+        }
         const firstSep = catalogId.indexOf(':');
         const secondSep = catalogId.indexOf(':', firstSep + 1);
         if (secondSep <= firstSep) {
@@ -3735,6 +3812,28 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         res.json({ meta: buildBlockedProxyMeta(req.addonAccount!, 'Nuvio All-in-One', baseUrl, type) });
         return;
       }
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        req.addonAccount!.id,
+        req.addonToken!.tokenPrefix,
+        'account',
+        req,
+      );
+      if (!usage.allowed) {
+        const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          meta: {
+            id: rawId,
+            type,
+            name: `Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices})`,
+            poster: `${baseUrl}/addon/poster-blocked.png`,
+            description: 'Zbyt wiele urządzeń korzysta jednocześnie z tego konta.',
+          },
+        });
+        return;
+      }
       const extMeta = await fetchExternalMetaFallback(type, rawId);
       res.setHeader('Cache-Control', 'no-store');
       if (extMeta) {
@@ -3763,6 +3862,28 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
             {
               name: 'Nuvio All-in-One',
               title: 'Abonament wygasł lub konto zostało zablokowane.',
+              externalUrl: baseUrl,
+            },
+          ],
+        });
+        return;
+      }
+      const usage = await recordAddonUsageAndCheckLimit(
+        db,
+        req.addonAccount!.id,
+        req.addonToken!.tokenPrefix,
+        'account',
+        req,
+      );
+      if (!usage.allowed) {
+        const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          streams: [
+            {
+              name: 'Nuvio All-in-One',
+              title: `Przekroczono limit urządzeń (${usage.activeDevices}/${usage.maxDevices}).`,
               externalUrl: baseUrl,
             },
           ],

@@ -32,6 +32,10 @@ import { RenewModal } from './components/RenewModal';
 import { AccountDetailModal } from './components/AccountDetailModal';
 import { Countdown } from './components/Countdown';
 import { ConfirmDialog } from './components/ConfirmDialog';
+import {
+  GeneratedAddonLinkModal,
+  type GeneratedAddonLinkData,
+} from './components/GeneratedAddonLinkModal';
 import { DashboardView } from './components/views/DashboardView';
 import { AccountsView } from './components/views/AccountsView';
 import { HistoryView } from './components/views/HistoryView';
@@ -95,6 +99,8 @@ export default function App() {
   const [detailAccountId, setDetailAccountId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<Account | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
+  const [rotatingAccountId, setRotatingAccountId] = useState<string | null>(null);
+  const [rotatedLinkModal, setRotatedLinkModal] = useState<GeneratedAddonLinkData | null>(null);
 
   // Toast feedback
   const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'error' } | null>(null);
@@ -369,6 +375,35 @@ export default function App() {
     }
   }
 
+  async function handleRotateAddonLink(account: Account) {
+    setRotatingAccountId(account.id);
+    try {
+      const res = await api.generateAddonLink(account.id, undefined, true);
+      setRotatedLinkModal({
+        login: res.accountLogin,
+        accountId: res.accountId,
+        allInOneManifestUrl:
+          res.allInOneManifestUrl || res.manifestUrl.replace(/\/manifest\.json$/, '/all/manifest.json'),
+        manifestUrl: res.manifestUrl,
+        webdavManifestUrl: res.webdavManifestUrl,
+        proxyLinks: res.proxyLinks || [],
+        isPrivatePreviewHost: res.isPrivatePreviewHost,
+        rotated: true,
+        revokedCount: res.revokedCount ?? 0,
+      });
+      showToast(
+        res.revokedCount && res.revokedCount > 0
+          ? `Zrotowano link dla ${account.login} (unieważniono poprzednie: ${res.revokedCount}).`
+          : `Wygenerowano nowy link dla ${account.login}.`,
+      );
+      refreshAllVisible();
+    } catch (err) {
+      showToast(err instanceof ApiError ? err.message : 'Nie udało się zrotować linku konta.', 'error');
+    } finally {
+      setRotatingAccountId(null);
+    }
+  }
+
   // Boot loading
   if (!authReady) {
     return (
@@ -620,6 +655,7 @@ export default function App() {
               sortDir={sortDir}
               nowMs={nowMs}
               exportingCsv={exportingCsv}
+              rotatingAccountId={rotatingAccountId}
               onSearchChange={setSearch}
               onStatusFilterChange={setStatusFilter}
               onSortChange={(col, dir) => {
@@ -631,6 +667,7 @@ export default function App() {
               onViewAccount={(acc) => setDetailAccountId(acc.id)}
               onEditAccount={(acc) => setAccountModal({ mode: 'edit', account: acc })}
               onRenewAccount={(acc) => setRenewTarget(acc)}
+              onRotateAddonLink={(acc) => void handleRotateAddonLink(acc)}
               onToggleBlock={(acc) => void handleToggleBlock(acc)}
               onDeleteAccount={(acc) => setDeleteTarget(acc)}
               onExpireDetected={() => void handleCheckExpirations()}
@@ -719,6 +756,15 @@ export default function App() {
           busy={deleteBusy}
           onCancel={() => setDeleteTarget(null)}
           onConfirm={() => void handleConfirmDelete()}
+        />
+      )}
+
+      {rotatedLinkModal && (
+        <GeneratedAddonLinkModal
+          data={rotatedLinkModal}
+          onClose={() => setRotatedLinkModal(null)}
+          onCopySuccess={() => showToast('Skopiowano nowy link manifest.json do schowka.')}
+          onCopyError={() => showToast('Nie udało się skopiować automatycznie. Zaznacz link ręcznie.', 'error')}
         />
       )}
 

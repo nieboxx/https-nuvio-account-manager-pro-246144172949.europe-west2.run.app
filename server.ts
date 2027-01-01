@@ -85,6 +85,7 @@ import {
   saveWebdavServers,
   toPublicWebdavServer,
 } from './server/services/webdavService.ts';
+import { getUsageSummary } from './server/services/usageService.ts';
 import {
   BUILT_IN_TMDB_CATALOGS,
   fetchTmdbCatalog,
@@ -466,9 +467,44 @@ app.get('/api/dashboard', requireAdmin, async (_req: AuthRequest, res, next) => 
 app.get('/api/accounts', requireAdmin, async (req: AuthRequest, res, next) => {
   try {
     await processExpiredAccounts(db, nuvioAdapter, 'system');
-    const [rows, stats] = await Promise.all([parseAccountListQuery(req.query), computeStats()]);
+    const [rows, stats, usage, activeTokenRows] = await Promise.all([
+      parseAccountListQuery(req.query),
+      computeStats(),
+      getUsageSummary(db).catch(() => ({
+        recentSessions: [],
+        limitsByAccount: {} as Record<string, number>,
+        activeDevicesByAccount: {} as Record<string, number>,
+        requestsByAddon: [],
+      })),
+      db
+        .select({
+          accountRefId: addonTokens.accountRefId,
+          tokenPrefix: addonTokens.tokenPrefix,
+          revokedAt: addonTokens.revokedAt,
+        })
+        .from(addonTokens)
+        .where(eq(addonTokens.isActive, true))
+        .orderBy(desc(addonTokens.createdAt)),
+    ]);
+
+    const activeTokenByAccount = new Map<string, string>();
+    for (const tokenRow of activeTokenRows) {
+      if (!tokenRow.revokedAt && !activeTokenByAccount.has(tokenRow.accountRefId)) {
+        activeTokenByAccount.set(tokenRow.accountRefId, tokenRow.tokenPrefix);
+      }
+    }
+
     res.json({
-      accounts: rows.map(sanitizeAccount),
+      accounts: rows.map((row) => {
+        const prefix = activeTokenByAccount.get(row.id) || null;
+        return {
+          ...sanitizeAccount(row),
+          activeDevices: usage.activeDevicesByAccount[row.id] || 0,
+          maxDevices: usage.limitsByAccount[row.id] || 0,
+          hasActiveAddonLink: Boolean(prefix),
+          activeTokenPrefix: prefix,
+        };
+      }),
       stats,
       serverTime: new Date().toISOString(),
     });
@@ -1937,35 +1973,44 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
     const nowIso = new Date().toISOString();
     const actor = getActor(req);
 
-    // Only revoke previous tokens when rotation is explicitly requested so generating IPTV/VOD links
+    // Only revoke previous tokens when rotation is explicitly requested so generating module links
     // separately never invalidates already-installed addons for the same account.
-    if (shouldRotate) {
-      await db
-        .update(addonTokens)
-        .set({ isActive: false, revokedAt: nowIso })
-        .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)));
-    }
+    const revokedCount = await db.transaction(async (tx) => {
+      let count = 0;
+      if (shouldRotate) {
+        const revokedRows = await tx
+          .update(addonTokens)
+          .set({ isActive: false, revokedAt: nowIso })
+          .where(and(eq(addonTokens.accountRefId, account.id), eq(addonTokens.isActive, true)))
+          .returning({ id: addonTokens.id });
+        count = revokedRows.length;
+      }
 
-    await db.insert(addonTokens).values({
-      id,
-      accountRefId: account.id,
-      tokenPrefix: prefix,
-      tokenHash: hash,
-      isActive: true,
-      lastAccessedAt: null,
-      accessCount: 0,
-      createdBy: actor,
-      createdAt: nowIso,
-      revokedAt: null,
+      await tx.insert(addonTokens).values({
+        id,
+        accountRefId: account.id,
+        tokenPrefix: prefix,
+        tokenHash: hash,
+        isActive: true,
+        lastAccessedAt: null,
+        accessCount: 0,
+        createdBy: actor,
+        createdAt: nowIso,
+        revokedAt: null,
+      });
+
+      return count;
     });
 
     await createAuditLog(db, {
-      eventType: 'ADDON_LINK_GENERATED',
+      eventType: shouldRotate ? 'ADDON_LINK_ROTATED' : 'ADDON_LINK_GENERATED',
       actor,
       accountRefId: account.id,
       accountLogin: account.login,
-      summary: `Wygenerowano link dodatku Nuvio dla konta ${account.login} (${prefix}...).`,
-      details: { prefix },
+      summary: shouldRotate
+        ? `Zrotowano link dodatku Nuvio dla konta ${account.login} (unieważniono: ${revokedCount}, nowy: ${prefix}...).`
+        : `Wygenerowano link dodatku Nuvio dla konta ${account.login} (${prefix}...).`,
+      details: shouldRotate ? { prefix, rotated: true, revokedCount } : { prefix, rotated: false },
     });
 
     const [savedPublicUrl, enabledProxies] = await Promise.all([
@@ -2007,6 +2052,8 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       effectiveBaseUrl: baseUrl,
       isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(baseUrl),
       tokenPrefix: prefix,
+      rotated: shouldRotate,
+      revokedCount,
       accountLogin: account.login,
       accountId: account.accountId,
       serverTime: nowIso,

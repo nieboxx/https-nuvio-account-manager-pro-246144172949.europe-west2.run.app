@@ -12,7 +12,8 @@ export type AddonKind =
   | 'torbox'
   | 'subtitles'
   | 'trakt'
-  | 'xtream';
+  | 'xtream'
+  | 'webdav';
 
 const ACTIVE_WINDOW_MS = 30 * 60 * 1000;
 

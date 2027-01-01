@@ -31,6 +31,10 @@ export interface Account {
   notes: string;
   integrationStatus: IntegrationStatus;
   lastIntegrationSync: string | null;
+  activeDevices?: number;
+  maxDevices?: number;
+  hasActiveAddonLink?: boolean;
+  activeTokenPrefix?: string | null;
   createdAt: string;
   updatedAt: string;
 }

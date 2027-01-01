@@ -387,7 +387,7 @@ export const api = {
       message: string;
     }>('/api/addon/public-url/check'),
 
-  generateAddonLink: (accountId: string, publicBaseUrl?: string) =>
+  generateAddonLink: (accountId: string, publicBaseUrl?: string, rotate?: boolean) =>
     request<{
       allInOneManifestUrl?: string;
       manifestUrl: string;
@@ -412,12 +412,17 @@ export const api = {
       effectiveBaseUrl: string;
       isPrivatePreviewHost: boolean;
       tokenPrefix: string;
+      rotated?: boolean;
+      revokedCount?: number;
       accountLogin: string;
       accountId: string;
       serverTime: string;
     }>(`/api/addon/links/${encodeURIComponent(accountId)}/generate`, {
       method: 'POST',
-      body: JSON.stringify(publicBaseUrl ? { publicBaseUrl } : {}),
+      body: JSON.stringify({
+        ...(publicBaseUrl ? { publicBaseUrl } : {}),
+        ...(rotate ? { rotate: true } : {}),
+      }),
     }),
 
   getProxiedAddons: () => request<{ proxies: ProxiedAddon[]; serverTime: string }>('/api/addon/proxies'),
