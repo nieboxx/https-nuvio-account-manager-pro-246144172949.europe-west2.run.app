@@ -330,6 +330,7 @@ app.use((req, res, next) => {
   next();
 });
 
+app.use('/api/iptv/playlists', express.json({ limit: '12mb' }));
 app.use(express.json({ limit: '100kb' }));
 
 // Block search engine indexing across the whole panel and addon routes

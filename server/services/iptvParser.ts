@@ -1,4 +1,5 @@
 import { validateExternalMediaUrl } from '../security.ts';
+import { fetchWithIptvFallback, formatIptvHttpError } from './iptvFetchHeaders.ts';
 
 export interface ParsedIptvChannel {
   name: string;
@@ -149,15 +150,11 @@ export async function fetchM3uContent(
 
     let response: Response;
     try {
-      response = await fetch(check.url.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*',
-          'User-Agent': 'Nuvio-IPTV-Manager/1.0',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      response = await fetchWithIptvFallback(
+        check.url.toString(),
+        'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*',
+        timeoutMs,
+      );
     } catch (err) {
       if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         return {
@@ -198,7 +195,7 @@ export async function fetchM3uContent(
       return {
         ok: false,
         latencyMs: Date.now() - started,
-        error: `Serwer playlisty odpowiedział kodem HTTP ${response.status}.`,
+        error: formatIptvHttpError('Serwer playlisty', response.status),
       };
     }
 

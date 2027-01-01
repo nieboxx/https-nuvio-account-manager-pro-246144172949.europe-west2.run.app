@@ -1,4 +1,5 @@
 import { validateExternalMediaUrl } from '../security.ts';
+import { fetchWithIptvFallback, formatIptvHttpError } from './iptvFetchHeaders.ts';
 import { fetchM3uContent, parseM3uPlaylist, sanitizeLogoUrl, type ParsedIptvChannel } from './iptvParser.ts';
 
 export type XtreamOutputFormat = 'ts' | 'm3u8';
@@ -152,15 +153,11 @@ async function fetchJsonSafe(
 
     let response: Response;
     try {
-      response = await fetch(check.url.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json, text/plain, */*',
-          'User-Agent': 'Nuvio-IPTV-Manager/1.0',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      response = await fetchWithIptvFallback(
+        check.url.toString(),
+        'application/json, text/plain, */*',
+        timeoutMs,
+      );
     } catch (err) {
       if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         return { ok: false, status: 0, error: 'Przekroczono limit czasu połączenia z serwerem Xtream Codes.' };
@@ -185,7 +182,7 @@ async function fetchJsonSafe(
       return {
         ok: false,
         status: response.status,
-        error: `Serwer Xtream Codes odpowiedział kodem HTTP ${response.status}.`,
+        error: formatIptvHttpError('Serwer Xtream Codes', response.status),
       };
     }
 

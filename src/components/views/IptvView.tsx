@@ -20,6 +20,7 @@ import {
   Star,
   Trash2,
   Tv,
+  Upload,
   X,
 } from 'lucide-react';
 import type { AddonLinkInfo, IptvChannel, IptvEpgStatus, IptvPlaylist, IptvSummary } from '../../types';
@@ -802,10 +803,39 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
           )}
 
           {sourceMode === 'm3u_text' && (
-            <div>
-              <label htmlFor="iptv-m3u-text" className="block text-xs font-medium text-slate-300 mb-1">
-                Zawartość pliku M3U
-              </label>
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label htmlFor="iptv-m3u-text" className="block text-xs font-medium text-slate-300">
+                  Zawartość pliku M3U
+                </label>
+                <label className="min-h-[32px] px-3 py-1 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-[11px] font-semibold text-[#93C5FD] inline-flex items-center gap-1.5 cursor-pointer">
+                  <Upload className="w-3.5 h-3.5" />
+                  Wgraj plik .m3u / .m3u8
+                  <input
+                    type="file"
+                    accept=".m3u,.m3u8,.txt,audio/x-mpegurl,application/vnd.apple.mpegurl,text/plain"
+                    className="sr-only"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      e.target.value = '';
+                      if (!file) return;
+                      if (file.size > 10 * 1024 * 1024) {
+                        onToast('Plik M3U przekracza maksymalny rozmiar 10 MB.', 'error');
+                        return;
+                      }
+                      void file
+                        .text()
+                        .then((text) => {
+                          setM3uContent(text);
+                          onToast(`Wczytano plik „${file.name}” (${Math.round(file.size / 1024)} KB).`);
+                        })
+                        .catch(() => {
+                          onToast('Nie udało się odczytać wybranego pliku M3U.', 'error');
+                        });
+                    }}
+                  />
+                </label>
+              </div>
               <textarea
                 id="iptv-m3u-text"
                 required
@@ -815,8 +845,8 @@ export function IptvView({ onCreateAccount, onToast }: IptvViewProps) {
                 placeholder={`#EXTM3U\n#EXTINF:-1 tvg-logo="https://..." group-title="Informacje",TVP Info\nhttps://stream.example.com/live.m3u8`}
                 className="w-full px-3 py-2.5 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
               />
-              <p className="mt-1 text-[11px] text-slate-500">
-                Jeśli wkleisz pojedynczy link <span className="font-mono">http://</span> lub <span className="font-mono">https://</span> do playlisty, system automatycznie pobierze z niego wszystkie kanały.
+              <p className="text-[11px] text-slate-500">
+                Jeśli dostawca blokuje serwer kodem <strong>HTTP 403</strong>, pobierz plik <span className="font-mono">.m3u</span> na telefon/komputer i wgraj go przyciskiem powyżej. Możesz też wkleić pojedynczy link <span className="font-mono">http://</span> lub <span className="font-mono">https://</span>.
               </p>
             </div>
           )}

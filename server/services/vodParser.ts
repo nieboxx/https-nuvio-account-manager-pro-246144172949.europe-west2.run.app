@@ -1,4 +1,5 @@
 import { validateExternalMediaUrl } from '../security.ts';
+import { fetchWithIptvFallback, formatIptvHttpError } from './iptvFetchHeaders.ts';
 
 export interface ParsedVodMovie {
   externalKey: string;
@@ -298,15 +299,11 @@ export async function fetchVodM3uContent(
 
     let response: Response;
     try {
-      response = await fetch(check.url.toString(), {
-        method: 'GET',
-        headers: {
-          Accept: 'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*',
-          'User-Agent': 'Nuvio-VOD-Manager/1.0',
-        },
-        redirect: 'manual',
-        signal: AbortSignal.timeout(timeoutMs),
-      });
+      response = await fetchWithIptvFallback(
+        check.url.toString(),
+        'audio/x-mpegurl, application/vnd.apple.mpegurl, text/plain, */*',
+        timeoutMs,
+      );
     } catch (err) {
       if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError')) {
         return {
@@ -347,7 +344,7 @@ export async function fetchVodM3uContent(
       return {
         ok: false,
         latencyMs: Date.now() - started,
-        error: `Serwer VOD odpowiedział kodem HTTP ${response.status}.`,
+        error: formatIptvHttpError('Serwer VOD', response.status),
       };
     }
 
@@ -399,15 +396,11 @@ export async function detectVodLibraryFromIptvUrl(iptvUrl: string): Promise<stri
   if (!check.valid || !check.url) return null;
 
   try {
-    const response = await fetch(check.url.toString(), {
-      method: 'GET',
-      headers: {
-        Accept: 'audio/x-mpegurl, text/plain, */*',
-        'User-Agent': 'Nuvio-IPTV-Manager/1.0',
-      },
-      redirect: 'manual',
-      signal: AbortSignal.timeout(8000),
-    });
+    const response = await fetchWithIptvFallback(
+      check.url.toString(),
+      'audio/x-mpegurl, text/plain, */*',
+      8000,
+    );
     if (!response.ok || !response.body) return null;
 
     const reader = response.body.getReader();
