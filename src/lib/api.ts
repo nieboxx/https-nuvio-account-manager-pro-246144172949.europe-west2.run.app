@@ -161,6 +161,34 @@ export const api = {
       serverTime: string;
     }>(`/api/accounts/${encodeURIComponent(id)}/active-devices`),
 
+  quickCreateAccount: (payload: {
+    login?: string;
+    accountId?: string;
+    password?: string;
+    durationDays: number;
+    maxDevices: number;
+    notes?: string;
+    publicBaseUrl?: string;
+  }) =>
+    request<{
+      account: Account;
+      generatedPassword: string;
+      maxDevices: number;
+      allInOneManifestUrl: string;
+      manifestUrl: string;
+      webdavManifestUrl: string;
+      proxyLinks: ProxyAddonLink[];
+      clientMessage: string;
+      effectiveBaseUrl: string;
+      isPrivatePreviewHost: boolean;
+      tokenPrefix: string;
+      stats: DashboardStats;
+      serverTime: string;
+    }>('/api/accounts/quick-create', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
   createAccount: (payload: {
     login: string;
     accountId: string;

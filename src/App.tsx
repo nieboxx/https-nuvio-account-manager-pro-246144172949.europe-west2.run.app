@@ -36,6 +36,7 @@ import {
   GeneratedAddonLinkModal,
   type GeneratedAddonLinkData,
 } from './components/GeneratedAddonLinkModal';
+import { QuickAccountModal } from './components/QuickAccountModal';
 import { DashboardView } from './components/views/DashboardView';
 import { AccountsView } from './components/views/AccountsView';
 import { HistoryView } from './components/views/HistoryView';
@@ -101,6 +102,7 @@ export default function App() {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [rotatingAccountId, setRotatingAccountId] = useState<string | null>(null);
   const [rotatedLinkModal, setRotatedLinkModal] = useState<GeneratedAddonLinkData | null>(null);
+  const [quickAccountOpen, setQuickAccountOpen] = useState(false);
 
   // Toast feedback
   const [toast, setToast] = useState<{ id: number; text: string; tone: 'info' | 'error' } | null>(null);
@@ -663,6 +665,7 @@ export default function App() {
                 setSortDir(dir);
               }}
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onQuickCreateAccount={() => setQuickAccountOpen(true)}
               onExportCsv={() => void handleExportCsv()}
               onViewAccount={(acc) => setDetailAccountId(acc.id)}
               onEditAccount={(acc) => setAccountModal({ mode: 'edit', account: acc })}
@@ -765,6 +768,16 @@ export default function App() {
           onClose={() => setRotatedLinkModal(null)}
           onCopySuccess={() => showToast('Skopiowano nowy link manifest.json do schowka.')}
           onCopyError={() => showToast('Nie udało się skopiować automatycznie. Zaznacz link ręcznie.', 'error')}
+        />
+      )}
+
+      {quickAccountOpen && (
+        <QuickAccountModal
+          onClose={() => setQuickAccountOpen(false)}
+          onCreated={(msg) => {
+            showToast(msg);
+            refreshAllVisible();
+          }}
         />
       )}
 

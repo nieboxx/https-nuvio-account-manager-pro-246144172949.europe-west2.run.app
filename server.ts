@@ -8,6 +8,7 @@ import { and, asc, desc, eq, gt, ilike, inArray, lte, ne, or, sql } from 'drizzl
 import { db } from './src/db/index.ts';
 import { ensureDatabaseSchema } from './src/db/ensureSchema.ts';
 import {
+  accountLimits,
   accounts,
   addonTokens,
   apiKeys,
@@ -698,6 +699,237 @@ app.get('/api/accounts/:id/active-devices', requireAdmin, async (req: AuthReques
     }
     const result = await getActiveDevicesForAccount(db, rows[0].id);
     res.json({ ...result, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Quick-create ready-to-send Nuvio client account (account + password + device limit + addon link + message)
+app.post('/api/accounts/quick-create', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const rawLogin = typeof req.body?.login === 'string' ? req.body.login.trim() : '';
+    const rawAccountId = typeof req.body?.accountId === 'string' ? req.body.accountId.trim() : '';
+    const rawPassword = typeof req.body?.password === 'string' ? req.body.password.trim() : '';
+    const rawNotes = typeof req.body?.notes === 'string' ? req.body.notes.trim().slice(0, 500) : '';
+    const rawDurationDays = Number(req.body?.durationDays ?? 30);
+    const rawMaxDevices = Number(req.body?.maxDevices ?? 2);
+    const rawPublicBaseUrl =
+      typeof req.body?.publicBaseUrl === 'string' ? req.body.publicBaseUrl.trim() : '';
+
+    if (!Number.isInteger(rawDurationDays) || rawDurationDays < 1 || rawDurationDays > 3650) {
+      res.status(400).json({ error: 'Czas trwania musi być liczbą całkowitą od 1 do 3650 dni.' });
+      return;
+    }
+    if (!Number.isInteger(rawMaxDevices) || rawMaxDevices < 0 || rawMaxDevices > 50) {
+      res.status(400).json({ error: 'Limit urządzeń musi być liczbą całkowitą od 0 do 50.' });
+      return;
+    }
+    if (rawLogin && (rawLogin.length < 2 || rawLogin.length > 80)) {
+      res.status(400).json({ error: 'Login musi mieć od 2 do 80 znaków.' });
+      return;
+    }
+    if (rawAccountId && (rawAccountId.length < 2 || rawAccountId.length > 80)) {
+      res.status(400).json({ error: 'Identyfikator konta musi mieć od 2 do 80 znaków.' });
+      return;
+    }
+    if (rawPassword && (rawPassword.length < 6 || rawPassword.length > 128)) {
+      res.status(400).json({ error: 'Hasło musi mieć od 6 do 128 znaków.' });
+      return;
+    }
+
+    let overrideBaseUrl: string | null = null;
+    if (rawPublicBaseUrl) {
+      overrideBaseUrl = normalizePublicBaseUrl(rawPublicBaseUrl);
+      if (!overrideBaseUrl) {
+        res.status(400).json({
+          error: 'Podaj poprawny publiczny adres serwera (np. https://twoja-domena.pl).',
+        });
+        return;
+      }
+    }
+
+    let finalLogin = rawLogin;
+    let finalAccountId = rawAccountId;
+    if (!finalLogin || !finalAccountId) {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const candidateLogin =
+          rawLogin || `klient_${crypto.randomInt(1000, 9999)}${crypto.randomBytes(1).toString('hex')}`;
+        const candidateCode =
+          rawAccountId || `NUV-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const dup = await db
+          .select({ id: accounts.id })
+          .from(accounts)
+          .where(or(eq(accounts.login, candidateLogin), eq(accounts.accountId, candidateCode)))
+          .limit(1);
+        if (!dup[0]) {
+          finalLogin = candidateLogin;
+          finalAccountId = candidateCode;
+          break;
+        }
+      }
+      if (!finalLogin || !finalAccountId) {
+        res.status(409).json({ error: 'Nie udało się wygenerować unikalnego loginu. Spróbuj ponownie.' });
+        return;
+      }
+    } else {
+      const existing = await db
+        .select({ login: accounts.login, accountId: accounts.accountId })
+        .from(accounts)
+        .where(or(eq(accounts.login, finalLogin), eq(accounts.accountId, finalAccountId)))
+        .limit(1);
+      if (existing[0]) {
+        const conflictField =
+          existing[0].login.toLowerCase() === finalLogin.toLowerCase()
+            ? 'loginu'
+            : 'identyfikatora konta';
+        res.status(409).json({ error: `Konto o podanym ${conflictField} już istnieje w bazie.` });
+        return;
+      }
+    }
+
+    const generatedPassword = rawPassword || crypto.randomBytes(12).toString('base64url');
+    const passwordHash = await hashPassword(generatedPassword);
+    const { rawToken, prefix, hash: tokenHash } = generateAddonToken();
+
+    const now = new Date();
+    const timestamp = now.toISOString();
+    const endDateObj = new Date(now.getTime() + rawDurationDays * 24 * 60 * 60 * 1000);
+    const endIso = endDateObj.toISOString();
+    const accountRefId = crypto.randomUUID();
+    const actor = getActor(req);
+
+    const inserted = await db.transaction(async (tx) => {
+      const [createdRow] = await tx
+        .insert(accounts)
+        .values({
+          id: accountRefId,
+          login: finalLogin,
+          accountId: finalAccountId,
+          passwordHash,
+          startDate: timestamp,
+          endDate: endIso,
+          durationDays: rawDurationDays,
+          status: 'active',
+          notes: rawNotes,
+          integrationStatus: 'not_configured',
+          lastIntegrationSync: null,
+          createdAt: timestamp,
+          updatedAt: timestamp,
+        })
+        .returning();
+
+      if (rawMaxDevices > 0) {
+        await tx.insert(accountLimits).values({
+          accountRefId,
+          maxDevices: rawMaxDevices,
+          updatedAt: timestamp,
+        });
+      }
+
+      await tx.insert(addonTokens).values({
+        id: crypto.randomUUID(),
+        accountRefId,
+        tokenPrefix: prefix,
+        tokenHash,
+        isActive: true,
+        lastAccessedAt: null,
+        accessCount: 0,
+        createdBy: actor,
+        createdAt: timestamp,
+        revokedAt: null,
+      });
+
+      await createSubscriptionHistory(tx, {
+        accountRefId,
+        accountLogin: finalLogin,
+        accountCode: finalAccountId,
+        action: 'Utworzono gotowe konto Nuvio',
+        durationDays: rawDurationDays,
+        previousEndDate: null,
+        newEndDate: endIso,
+        performedBy: actor,
+      });
+
+      await createAuditLog(tx, {
+        eventType: 'ACCOUNT_QUICK_CREATED',
+        actor,
+        accountRefId,
+        accountLogin: finalLogin,
+        summary: `Utworzono gotowe konto Nuvio ${finalLogin} (${finalAccountId}) na ${rawDurationDays} dni z linkiem (${prefix}...).`,
+        details: {
+          accountId: finalAccountId,
+          durationDays: rawDurationDays,
+          maxDevices: rawMaxDevices,
+          tokenPrefix: prefix,
+        },
+      });
+
+      return createdRow;
+    });
+
+    const [savedPublicUrl, enabledProxies, stats] = await Promise.all([
+      resolveSavedAddonPublicUrl(db),
+      db
+        .select({ id: proxiedAddons.id, name: proxiedAddons.name })
+        .from(proxiedAddons)
+        .where(eq(proxiedAddons.isEnabled, true))
+        .orderBy(asc(proxiedAddons.createdAt)),
+      computeStats(),
+    ]);
+
+    const baseUrl = buildAddonBaseUrl(req, overrideBaseUrl, savedPublicUrl);
+    const allInOneManifestUrl = `${baseUrl}/addon/${rawToken}/all/manifest.json`;
+    const manifestUrl = `${baseUrl}/addon/${rawToken}/manifest.json`;
+    const webdavManifestUrl = `${baseUrl}/addon/${rawToken}/webdav/manifest.json`;
+    const endDatePl = new Intl.DateTimeFormat('pl-PL', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+    }).format(endDateObj);
+    const limitText = rawMaxDevices > 0 ? `${rawMaxDevices} urz.` : 'bez limitu';
+
+    const clientMessage = [
+      'Twoje gotowe konto Nuvio jest aktywne!',
+      `Login: ${finalLogin}`,
+      `ID konta: ${finalAccountId}`,
+      `Hasło: ${generatedPassword}`,
+      `Ważne do: ${endDatePl} (${rawDurationDays} dni)`,
+      `Limit urządzeń: ${limitText}`,
+      '',
+      'Link dodatku All-in-One (wklej w Nuvio):',
+      allInOneManifestUrl,
+      '',
+      'Jak zainstalować:',
+      '1. Otwórz aplikację Nuvio.',
+      '2. Wejdź w Ustawienia -> Dodatki (Addons) -> Dodaj dodatek.',
+      '3. Wklej powyższy link i zatwierdź.',
+    ].join('\n');
+
+    res.status(201).json({
+      account: {
+        ...sanitizeAccount(inserted),
+        activeDevices: 0,
+        maxDevices: rawMaxDevices,
+        hasActiveAddonLink: true,
+        activeTokenPrefix: prefix,
+      },
+      generatedPassword,
+      maxDevices: rawMaxDevices,
+      allInOneManifestUrl,
+      manifestUrl,
+      webdavManifestUrl,
+      proxyLinks: enabledProxies.map((proxy) => ({
+        proxyId: proxy.id,
+        name: proxy.name,
+        manifestUrl: `${baseUrl}/addon/${rawToken}/p/${proxy.id}/manifest.json`,
+      })),
+      clientMessage,
+      effectiveBaseUrl: baseUrl,
+      isPrivatePreviewHost: isPrivateOrAuthGatedBaseUrl(baseUrl),
+      tokenPrefix: prefix,
+      stats,
+      serverTime: timestamp,
+    });
   } catch (err) {
     next(err);
   }

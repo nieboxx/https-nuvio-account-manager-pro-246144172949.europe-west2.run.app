@@ -9,6 +9,7 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { Account, DashboardStats } from '../../types';
@@ -32,6 +33,7 @@ interface AccountsViewProps {
   onStatusFilterChange: (val: string) => void;
   onSortChange: (sortBy: string, sortDir: 'asc' | 'desc') => void;
   onCreateAccount: () => void;
+  onQuickCreateAccount: () => void;
   onExportCsv: () => void;
   onViewAccount: (account: Account) => void;
   onEditAccount: (account: Account) => void;
@@ -66,6 +68,7 @@ export function AccountsView({
   onStatusFilterChange,
   onSortChange,
   onCreateAccount,
+  onQuickCreateAccount,
   onExportCsv,
   onViewAccount,
   onEditAccount,
@@ -114,6 +117,14 @@ export function AccountsView({
           >
             <Download className="w-3.5 h-3.5" />
             {exportingCsv ? 'Eksportowanie...' : 'Eksport CSV'}
+          </button>
+          <button
+            type="button"
+            onClick={onQuickCreateAccount}
+            className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#2563EB]/70 bg-[#0D1A33] hover:bg-[#13264A] text-xs font-semibold text-[#93C5FD] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            Gotowe konto
           </button>
           <button
             type="button"

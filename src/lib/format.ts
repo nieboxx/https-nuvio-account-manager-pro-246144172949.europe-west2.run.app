@@ -132,6 +132,8 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Zrotowano link dodatku Nuvio';
     case 'ADDON_LINK_REVOKED':
       return 'Unieważniono dodatek Nuvio';
+    case 'ACCOUNT_QUICK_CREATED':
+      return 'Utworzono gotowe konto Nuvio';
     case 'WATCH_HISTORY_CLEARED':
       return 'Wyczyszczono historię oglądania';
     case 'ADDON_PROXY_CREATED':
