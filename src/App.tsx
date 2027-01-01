@@ -13,6 +13,7 @@ import {
   Puzzle,
   Settings,
   SlidersHorizontal,
+  Sparkles,
   Tv,
   Users,
   X,
@@ -49,6 +50,7 @@ import { AddonView } from './components/views/AddonView';
 import { WebdavView } from './components/views/WebdavView';
 import { IptvView } from './components/views/IptvView';
 import { VodView } from './components/views/VodView';
+import { GeneratorView } from './components/views/GeneratorView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -56,6 +58,7 @@ import { SettingsView } from './components/views/SettingsView';
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Pulpit', icon: LayoutDashboard },
   { id: 'accounts', label: 'Konta', icon: Users },
+  { id: 'generator', label: 'Generator', icon: Sparkles },
   { id: 'history', label: 'Historia', icon: History },
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
@@ -696,6 +699,13 @@ function AdminApp() {
               onToggleBlock={(acc) => void handleToggleBlock(acc)}
               onDeleteAccount={(acc) => setDeleteTarget(acc)}
               onExpireDetected={() => void handleCheckExpirations()}
+            />
+          )}
+
+          {activeTab === 'generator' && (
+            <GeneratorView
+              onToast={showToast}
+              onAccountSaved={refreshAllVisible}
             />
           )}
 

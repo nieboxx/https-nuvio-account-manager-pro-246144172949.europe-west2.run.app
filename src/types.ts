@@ -511,6 +511,7 @@ export interface WebdavEntry {
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
+  | 'generator'
   | 'history'
   | 'notifications'
   | 'tools'
