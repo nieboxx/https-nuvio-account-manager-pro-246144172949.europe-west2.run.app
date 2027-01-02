@@ -1511,6 +1511,16 @@ export const api = {
       entries: import('../types').JellyfinMediaEntry[];
       views: import('../types').JellyfinViewInfo[];
       counts: { live: number; movie: number; series: number; total: number };
+      diagnostics?: {
+        discoveredSeriesCount: number;
+        episodeLookupAttempts: number;
+        episodeLookupErrors: number;
+        includeLiveTv: boolean;
+        includeMovies: boolean;
+        includeSeries: boolean;
+        viewsSummary: string[];
+        note: string | null;
+      } | null;
       latencyMs: number;
       serverTime: string;
     }>(`/api/jellyfin/servers/${encodeURIComponent(id)}/items${refresh ? '?refresh=1' : ''}`),

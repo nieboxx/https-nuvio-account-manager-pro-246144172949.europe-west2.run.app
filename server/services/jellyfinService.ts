@@ -63,6 +63,7 @@ export interface JellyfinMediaEntry {
   channelNumber: string;
   hasImage: boolean;
   year: string;
+  overview: string;
   seriesName: string;
   seasonNumber: number | null;
   episodeNumber: number | null;
@@ -90,6 +91,16 @@ export interface JellyfinServerPreviewResult {
   entries: JellyfinMediaEntry[];
   views: JellyfinViewInfo[];
   counts: { live: number; movie: number; series: number; total: number };
+  diagnostics?: {
+    discoveredSeriesCount: number;
+    episodeLookupAttempts: number;
+    episodeLookupErrors: number;
+    includeLiveTv: boolean;
+    includeMovies: boolean;
+    includeSeries: boolean;
+    viewsSummary: string[];
+    note: string | null;
+  };
   latencyMs: number;
   error?: string;
 }
@@ -506,6 +517,17 @@ interface RawJellyfinItem {
   ImageTags?: Record<string, string>;
   Tags?: string[];
   CollectionType?: string;
+  Overview?: string;
+}
+
+function cleanOverviewText(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  return raw
+    .replace(/<[^>]+>/g, ' ')
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 500);
 }
 
 export async function fetchJellyfinServerPreview(
@@ -569,6 +591,7 @@ export async function fetchJellyfinServerPreview(
           channelNumber: item.ChannelNumber ? String(item.ChannelNumber).trim() : '',
           hasImage: Boolean(item.ImageTags?.Primary),
           year: '',
+          overview: cleanOverviewText(item.Overview),
           seriesName: '',
           seasonNumber: null,
           episodeNumber: null,
@@ -660,6 +683,7 @@ export async function fetchJellyfinServerPreview(
       channelNumber: '',
       hasImage: Boolean(item.ImageTags?.Primary),
       year: item.ProductionYear ? String(item.ProductionYear) : '',
+      overview: cleanOverviewText(item.Overview),
       seriesName,
       seasonNumber: seasonNum,
       episodeNumber: epNum,
@@ -687,9 +711,18 @@ export async function fetchJellyfinServerPreview(
         }
         if (includeTypes.length === 0) return { view, items: [] as RawJellyfinItem[] };
 
-        const url = `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?ParentId=${encodeURIComponent(view.id)}&IncludeItemTypes=${encodeURIComponent(includeTypes.join(','))}&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,SeriesName,ParentIndexNumber,IndexNumber`;
+        const url = `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?ParentId=${encodeURIComponent(view.id)}&IncludeItemTypes=${encodeURIComponent(includeTypes.join(','))}&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview,SeriesName,ParentIndexNumber,IndexNumber`;
         const res = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(url, { headers });
-        return { view, items: res.ok && Array.isArray(res.data?.Items) ? res.data.Items : [] };
+        let items = res.ok && Array.isArray(res.data?.Items) ? res.data.Items : [];
+        // Some Jellyfin/AIOStreams views ignore or reject IncludeItemTypes; retry plain ParentId query
+        if (items.length === 0) {
+          const fallbackUrl = `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?ParentId=${encodeURIComponent(view.id)}&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview,SeriesName,ParentIndexNumber,IndexNumber`;
+          const fbRes = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(fallbackUrl, { headers });
+          if (fbRes.ok && Array.isArray(fbRes.data?.Items)) {
+            items = fbRes.data.Items;
+          }
+        }
+        return { view, items };
       }),
     );
 
@@ -703,7 +736,7 @@ export async function fetchJellyfinServerPreview(
     const movieCountSoFar = entries.filter((e) => e.kind === 'movie').length;
     if (server.includeMovies && movieCountSoFar < 40) {
       const globalMovies = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
-        `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Movie&Recursive=true&Limit=250&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear`,
+        `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Movie&Recursive=true&Limit=250&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview`,
         { headers },
       );
       if (globalMovies.ok && Array.isArray(globalMovies.data?.Items)) {
@@ -716,7 +749,7 @@ export async function fetchJellyfinServerPreview(
     if (server.includeSeries) {
       // Also check direct Episode listings (works on standard Jellyfin servers)
       const directEps = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
-        `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,SeriesName,SeriesId,ParentIndexNumber,IndexNumber`,
+        `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview,SeriesName,SeriesId,ParentIndexNumber,IndexNumber`,
         { headers },
       );
       if (directEps.ok && Array.isArray(directEps.data?.Items)) {
@@ -738,52 +771,133 @@ export async function fetchJellyfinServerPreview(
         }
       }
 
-      // Expand Series -> Episodes (crucial for AIOStreams virtual Jellyfin layer)
+      // Expand Series -> Episodes using 3 standard Jellyfin fallbacks
       const seriesToExpand = discoveredSeries
         .filter((s) => !seriesWithEpisodes.has(s.id))
         .slice(0, 40);
+      let episodeLookupAttempts = 0;
+      let episodeLookupErrors = 0;
+
+      const appendEpisodes = (show: (typeof discoveredSeries)[number], eps: RawJellyfinItem[]) => {
+        for (const ep of eps) {
+          if (entries.length >= MAX_TOTAL_ENTRIES) break;
+          const epId = String(ep.Id || '').trim();
+          if (!epId) continue;
+          const seasonNum = typeof ep.ParentIndexNumber === 'number' ? ep.ParentIndexNumber : null;
+          const epNum = typeof ep.IndexNumber === 'number' ? ep.IndexNumber : null;
+          const epBadge =
+            seasonNum !== null && epNum !== null
+              ? ` S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
+              : ep.Name
+                ? ` - ${String(ep.Name).trim()}`
+                : '';
+          const showTitle = (ep.SeriesName ? String(ep.SeriesName).trim() : '') || show.name;
+          pushEntry({
+            id: epId,
+            serverId: server.id,
+            serverName: server.name,
+            kind: 'series',
+            title: `${showTitle}${epBadge}`.trim(),
+            groupTitle: show.groupTitle || 'Seriale',
+            channelNumber: '',
+            hasImage: Boolean(ep.ImageTags?.Primary),
+            year: show.year,
+            overview: cleanOverviewText(ep.Overview),
+            seriesName: showTitle,
+            seasonNumber: seasonNum,
+            episodeNumber: epNum,
+          });
+        }
+      };
+
       const batchSize = 6;
       for (let i = 0; i < seriesToExpand.length; i += batchSize) {
         if (entries.length >= MAX_TOTAL_ENTRIES) break;
         const batch = seriesToExpand.slice(i, i + batchSize);
         await Promise.all(
           batch.map(async (show) => {
+            episodeLookupAttempts += 1;
+            // A) /Shows/{id}/Episodes
             const epRes = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
-              `${server.baseUrl}/Shows/${encodeURIComponent(show.id)}/Episodes?UserId=${encodeURIComponent(auth.userId!)}&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,ParentIndexNumber,IndexNumber,SeriesName`,
+              `${server.baseUrl}/Shows/${encodeURIComponent(show.id)}/Episodes?UserId=${encodeURIComponent(auth.userId!)}&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,Overview,ParentIndexNumber,IndexNumber,SeriesName`,
               { headers, timeoutMs: 8_000 },
             );
-            const eps = epRes.ok && Array.isArray(epRes.data?.Items) ? epRes.data.Items : [];
-            for (const ep of eps) {
-              if (entries.length >= MAX_TOTAL_ENTRIES) break;
-              const epId = String(ep.Id || '').trim();
-              if (!epId) continue;
-              const seasonNum = typeof ep.ParentIndexNumber === 'number' ? ep.ParentIndexNumber : null;
-              const epNum = typeof ep.IndexNumber === 'number' ? ep.IndexNumber : null;
-              const epBadge =
-                seasonNum !== null && epNum !== null
-                  ? ` S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
-                  : ep.Name
-                    ? ` - ${String(ep.Name).trim()}`
-                    : '';
-              const showTitle = (ep.SeriesName ? String(ep.SeriesName).trim() : '') || show.name;
-              pushEntry({
-                id: epId,
-                serverId: server.id,
-                serverName: server.name,
-                kind: 'series',
-                title: `${showTitle}${epBadge}`.trim(),
-                groupTitle: show.groupTitle || 'Seriale',
-                channelNumber: '',
-                hasImage: Boolean(ep.ImageTags?.Primary),
-                year: show.year,
-                seriesName: showTitle,
-                seasonNumber: seasonNum,
-                episodeNumber: epNum,
-              });
+            let eps = epRes.ok && Array.isArray(epRes.data?.Items) ? epRes.data.Items : [];
+
+            // B) /Users/{userId}/Items?ParentId={show.id}&IncludeItemTypes=Episode&Recursive=true
+            if (eps.length === 0) {
+              const fbRes = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+                `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?ParentId=${encodeURIComponent(show.id)}&IncludeItemTypes=Episode&Recursive=true&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,Overview,ParentIndexNumber,IndexNumber,SeriesName`,
+                { headers, timeoutMs: 8_000 },
+              );
+              if (fbRes.ok && Array.isArray(fbRes.data?.Items)) {
+                eps = fbRes.data.Items;
+              } else if (!epRes.ok) {
+                episodeLookupErrors += 1;
+              }
+            }
+
+            // C) /Shows/{id}/Seasons -> Episodes per first 2 seasons
+            if (eps.length === 0) {
+              const seasonsRes = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+                `${server.baseUrl}/Shows/${encodeURIComponent(show.id)}/Seasons?UserId=${encodeURIComponent(auth.userId!)}`,
+                { headers, timeoutMs: 8_000 },
+              );
+              const seasons =
+                seasonsRes.ok && Array.isArray(seasonsRes.data?.Items)
+                  ? seasonsRes.data.Items.filter((s) => s.Id).slice(0, 2)
+                  : [];
+              for (const season of seasons) {
+                const sEpRes = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+                  `${server.baseUrl}/Shows/${encodeURIComponent(show.id)}/Episodes?UserId=${encodeURIComponent(auth.userId!)}&SeasonId=${encodeURIComponent(String(season.Id))}&Limit=40&EnableImages=true&Fields=PrimaryImageAspectRatio,Overview,ParentIndexNumber,IndexNumber,SeriesName`,
+                  { headers, timeoutMs: 8_000 },
+                );
+                if (sEpRes.ok && Array.isArray(sEpRes.data?.Items)) {
+                  eps.push(...sEpRes.data.Items);
+                }
+              }
+            }
+
+            if (eps.length > 0) {
+              appendEpisodes(show, eps);
             }
           }),
         );
       }
+
+      const counts = { live: 0, movie: 0, series: 0, total: entries.length };
+      for (const e of entries) {
+        counts[e.kind] += 1;
+      }
+
+      let note: string | null = null;
+      if (counts.series === 0) {
+        if (discoveredSeries.length === 0) {
+          note = 'Serwer Jellyfin nie zwrócił żadnego serialu w dostępnych bibliotekach. Sprawdź, czy w AIOStreams masz dodany katalog seriali (np. Cinemeta/TMDB Series).';
+        } else {
+          note = `Znaleziono ${discoveredSeries.length} seriali, ale serwer nie zwrócił dla nich odcinków (błędy: ${episodeLookupErrors}/${episodeLookupAttempts}).`;
+        }
+      }
+
+      const result: JellyfinServerPreviewResult = {
+        ok: true,
+        entries,
+        views,
+        counts,
+        diagnostics: {
+          discoveredSeriesCount: discoveredSeries.length,
+          episodeLookupAttempts,
+          episodeLookupErrors,
+          includeLiveTv: server.includeLiveTv,
+          includeMovies: server.includeMovies,
+          includeSeries: server.includeSeries,
+          viewsSummary: views.map((v) => `${v.name}${v.collectionType ? ` (${v.collectionType})` : ''}`),
+          note,
+        },
+        latencyMs: Date.now() - started,
+      };
+      setPreviewCache(server.id, result);
+      return result;
     }
   }
 
@@ -797,6 +911,18 @@ export async function fetchJellyfinServerPreview(
     entries,
     views,
     counts,
+    diagnostics: {
+      discoveredSeriesCount: discoveredSeries.length,
+      episodeLookupAttempts: 0,
+      episodeLookupErrors: 0,
+      includeLiveTv: server.includeLiveTv,
+      includeMovies: server.includeMovies,
+      includeSeries: server.includeSeries,
+      viewsSummary: views.map((v) => `${v.name}${v.collectionType ? ` (${v.collectionType})` : ''}`),
+      note: !server.includeSeries
+        ? 'Opcja „Seriale (odcinki)” jest wyłączona w ustawieniach tego serwera.'
+        : null,
+    },
     latencyMs: Date.now() - started,
   };
   setPreviewCache(server.id, result);
@@ -928,10 +1054,11 @@ export function buildJellyfinM3uPlaylist(
     counts.total += 1;
     const chnoAttr = entry.channelNumber ? ` tvg-chno="${escapeM3uAttr(entry.channelNumber)}"` : '';
     const logoAttr = entry.hasImage ? ` tvg-logo="${escapeM3uAttr(buildLogoUrl(entry.serverId, entry.id))}"` : '';
+    const descAttr = entry.overview ? ` description="${escapeM3uAttr(entry.overview)}"` : '';
     const groupTitle = entry.groupTitle || (entry.kind === 'live' ? 'TV na żywo' : entry.kind === 'movie' ? 'Filmy' : 'Seriale');
     const cleanTitle = entry.title.replace(/[\r\n]+/g, ' ').trim();
     lines.push(
-      `#EXTINF:-1 tvg-id="${escapeM3uAttr(`jf-${entry.serverId}-${entry.id}`)}" tvg-name="${escapeM3uAttr(cleanTitle)}"${chnoAttr}${logoAttr} group-title="${escapeM3uAttr(groupTitle)}",${cleanTitle}`,
+      `#EXTINF:-1 tvg-id="${escapeM3uAttr(`jf-${entry.serverId}-${entry.id}`)}" tvg-name="${escapeM3uAttr(cleanTitle)}"${chnoAttr}${logoAttr}${descAttr} group-title="${escapeM3uAttr(groupTitle)}",${cleanTitle}`,
     );
     lines.push(buildPlayUrl(entry.serverId, entry.id));
   }

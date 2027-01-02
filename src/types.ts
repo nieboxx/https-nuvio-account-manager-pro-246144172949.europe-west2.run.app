@@ -574,6 +574,7 @@ export interface JellyfinMediaEntry {
   channelNumber: string;
   hasImage: boolean;
   year: string;
+  overview?: string;
   seriesName: string;
   seasonNumber: number | null;
   episodeNumber: number | null;

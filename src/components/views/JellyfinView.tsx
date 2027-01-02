@@ -57,6 +57,9 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
   const [editPassword, setEditPassword] = useState('');
   const [editToken, setEditToken] = useState('');
   const [editUserId, setEditUserId] = useState('');
+  const [editIncludeLiveTv, setEditIncludeLiveTv] = useState(true);
+  const [editIncludeMovies, setEditIncludeMovies] = useState(true);
+  const [editIncludeSeries, setEditIncludeSeries] = useState(true);
   const [editSaving, setEditSaving] = useState(false);
 
   // Preview items
@@ -70,6 +73,13 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewFilter, setPreviewFilter] = useState<'all' | 'live' | 'movie' | 'series'>('all');
+  const [previewDiagnostics, setPreviewDiagnostics] = useState<{
+    discoveredSeriesCount: number;
+    episodeLookupAttempts: number;
+    episodeLookupErrors: number;
+    viewsSummary: string[];
+    note: string | null;
+  } | null>(null);
 
   // M3U link generator
   const [m3uScope, setM3uScope] = useState<M3uScope>('all');
@@ -182,9 +192,11 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
       const res = await api.getJellyfinServerItems(srv.id, refresh);
       setPreviewEntries(res.entries);
       setPreviewCounts(res.counts);
+      setPreviewDiagnostics(res.diagnostics || null);
     } catch (err) {
       setPreviewEntries([]);
       setPreviewCounts(null);
+      setPreviewDiagnostics(null);
       onToast(err instanceof ApiError ? err.message : 'Nie udało się pobrać zawartości serwera.', 'error');
     } finally {
       setPreviewLoading(false);
@@ -197,6 +209,9 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
     setEditPassword('');
     setEditToken('');
     setEditUserId(srv.userId || '');
+    setEditIncludeLiveTv(srv.includeLiveTv);
+    setEditIncludeMovies(srv.includeMovies);
+    setEditIncludeSeries(srv.includeSeries);
   }
 
   async function handleSaveEdit(event: FormEvent) {
@@ -209,10 +224,13 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
         ...(editPassword ? { password: editPassword } : {}),
         ...(editToken.trim() ? { accessToken: editToken.trim() } : {}),
         userId: editUserId.trim(),
+        includeLiveTv: editIncludeLiveTv,
+        includeMovies: editIncludeMovies,
+        includeSeries: editIncludeSeries,
       });
       setServers((prev) => prev.map((item) => (item.id === editTarget.id ? res.server : item)));
       setEditTarget(null);
-      onToast(`Zaktualizowano dane logowania dla „${res.server.name}”.`, 'info');
+      onToast(`Zaktualizowano ustawienia dla „${res.server.name}”.`, 'info');
     } catch (err) {
       onToast(err instanceof ApiError ? err.message : 'Nie udało się zapisać zmian.', 'error');
     } finally {
@@ -673,6 +691,17 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
             </div>
           )}
 
+          {previewDiagnostics?.note && !previewLoading && (
+            <div className="px-5 py-3 border-b border-[#1D2E4E] bg-amber-950/20 text-xs text-amber-200 space-y-1">
+              <p>{previewDiagnostics.note}</p>
+              {previewDiagnostics.viewsSummary.length > 0 && (
+                <p className="text-[11px] text-slate-400">
+                  Wykryte biblioteki: {previewDiagnostics.viewsSummary.join(', ')}
+                </p>
+              )}
+            </div>
+          )}
+
           {previewLoading ? (
             <div className="px-5 py-8 text-center text-xs text-slate-400">
               Pobieranie kanałów, filmów i odcinków seriali z serwera Jellyfin...
@@ -687,16 +716,26 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
                 .filter((e) => previewFilter === 'all' || e.kind === previewFilter)
                 .slice(0, 300)
                 .map((entry) => (
-                  <div key={`${entry.serverId}-${entry.id}`} className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs">
-                    <div className="min-w-0 flex items-center gap-2">
-                      {entry.kind === 'live' ? (
-                        <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                      ) : entry.kind === 'series' ? (
-                        <Film className="w-3.5 h-3.5 text-violet-400 shrink-0" />
-                      ) : (
-                        <Film className="w-3.5 h-3.5 text-[#60A5FA] shrink-0" />
+                  <div key={`${entry.serverId}-${entry.id}`} className="px-5 py-2.5 flex items-start justify-between gap-3 text-xs">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        {entry.kind === 'live' ? (
+                          <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        ) : entry.kind === 'series' ? (
+                          <Film className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                        ) : (
+                          <Film className="w-3.5 h-3.5 text-[#60A5FA] shrink-0" />
+                        )}
+                        <span className="font-medium text-[#E6ECF5] truncate">
+                          {entry.title}
+                          {entry.year ? <span className="text-slate-500 font-normal"> ({entry.year})</span> : null}
+                        </span>
+                      </div>
+                      {entry.overview && (
+                        <p className="text-[11px] text-slate-400 line-clamp-2 pl-5">
+                          {entry.overview}
+                        </p>
                       )}
-                      <span className="font-medium text-[#E6ECF5] truncate">{entry.title}</span>
                     </div>
                     <span className="text-[11px] text-slate-400 shrink-0">{entry.groupTitle}</span>
                   </div>
@@ -860,6 +899,35 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
                   onChange={(e) => setEditUserId(e.target.value)}
                   className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5]"
                 />
+              </div>
+              <div className="flex flex-wrap items-center gap-4 pt-1 text-xs text-slate-300">
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editIncludeLiveTv}
+                    onChange={(e) => setEditIncludeLiveTv(e.target.checked)}
+                    className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
+                  />
+                  TV na żywo
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editIncludeMovies}
+                    onChange={(e) => setEditIncludeMovies(e.target.checked)}
+                    className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
+                  />
+                  Filmy
+                </label>
+                <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={editIncludeSeries}
+                    onChange={(e) => setEditIncludeSeries(e.target.checked)}
+                    className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
+                  />
+                  Seriale (odcinki)
+                </label>
               </div>
             </div>
             <div className="flex justify-end gap-2 pt-2">

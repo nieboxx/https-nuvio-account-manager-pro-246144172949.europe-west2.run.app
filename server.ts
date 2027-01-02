@@ -5751,6 +5751,7 @@ app.get('/api/jellyfin/servers/:id/items', requireAdmin, async (req: AuthRequest
       entries: preview.entries,
       views: preview.views,
       counts: preview.counts,
+      diagnostics: preview.diagnostics || null,
       latencyMs: preview.latencyMs,
       serverTime: new Date().toISOString(),
     });
