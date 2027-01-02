@@ -751,17 +751,49 @@ export function clearReleaseMatchCache(): void {
   }
 }
 
+function normalizeComparableTitle(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+function isTitleMatchReasonable(query: string, candidate: string): boolean {
+  const qNorm = normalizeComparableTitle(query);
+  const cNorm = normalizeComparableTitle(candidate);
+  if (!qNorm || !cNorm) return false;
+  if (qNorm === cNorm) return true;
+  if (qNorm.length >= 4 && (cNorm.startsWith(qNorm) || qNorm.startsWith(cNorm))) return true;
+
+  const stop = new Set(['the', 'and', 'for', 'of', 'in', 'on', 'to', 'a', 'an', 'de', 'la', 'le']);
+  const qTokens = qNorm.split(' ').filter((t) => t.length >= 2 && !stop.has(t));
+  const cTokens = new Set(cNorm.split(' ').filter((t) => t.length >= 2 && !stop.has(t)));
+  if (qTokens.length === 0) return qNorm === cNorm;
+  const overlap = qTokens.filter((t) => cTokens.has(t)).length;
+  // Require strong overlap so short/foreign titles don't match random cartoons
+  if (qTokens.length === 1) {
+    return overlap === 1 && cNorm.length <= qNorm.length + 12;
+  }
+  return overlap / qTokens.length >= 0.6;
+}
+
 async function fetchCinemetaPosterMatch(
   query: string,
   primaryType: 'movie' | 'series',
   year?: string,
+  strictType = false,
 ): Promise<TmdbMetaSummary | null> {
-  const cacheKey = `cinemeta:${primaryType}:${year || ''}:${query.toLowerCase()}`;
+  const cacheKey = `cinemeta:${strictType ? 's:' : ''}${primaryType}:${year || ''}:${query.toLowerCase()}`;
   const cached = getCached<{ item: TmdbMetaSummary | null }>(cacheKey);
   if (cached) return cached.item;
 
-  const typesToTry: Array<'movie' | 'series'> =
-    primaryType === 'series' ? ['series', 'movie'] : ['movie', 'series'];
+  const typesToTry: Array<'movie' | 'series'> = strictType
+    ? [primaryType]
+    : primaryType === 'series'
+      ? ['series', 'movie']
+      : ['movie', 'series'];
 
   for (const mediaType of typesToTry) {
     try {
@@ -789,12 +821,18 @@ async function fetchCinemetaPosterMatch(
         }>;
       };
       const metas = Array.isArray(json.metas) ? json.metas : [];
-      const withPoster = metas.filter((m) => typeof m?.poster === 'string' && m.poster.startsWith('http'));
-      if (withPoster.length === 0) continue;
+      const matched = metas.filter(
+        (m) =>
+          typeof m?.poster === 'string' &&
+          m.poster.startsWith('http') &&
+          typeof m.name === 'string' &&
+          isTitleMatchReasonable(query, m.name),
+      );
+      if (matched.length === 0) continue;
 
-      let chosen = withPoster[0]!;
+      let chosen = matched[0]!;
       if (year) {
-        const yearHit = withPoster.find(
+        const yearHit = matched.find(
           (m) => typeof m.releaseInfo === 'string' && m.releaseInfo.includes(year),
         );
         if (yearHit) chosen = yearHit;
@@ -824,13 +862,18 @@ async function fetchCinemetaPosterMatch(
   return null;
 }
 
-export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMetaSummary | null> {
+export async function findTmdbMatchForRelease(
+  rawName: string,
+  options?: { preferredType?: 'movie' | 'series' },
+): Promise<TmdbMetaSummary | null> {
   const { candidates, year, isSeries } = buildReleaseTitleCandidates(rawName);
   const primaryTitle = candidates[0];
   if (!primaryTitle || primaryTitle.length < 2) return null;
 
-  const primaryType: 'movie' | 'series' = isSeries ? 'series' : 'movie';
-  const cacheKey = `match:${primaryType}:${year || ''}:${primaryTitle.toLowerCase()}`;
+  const strictType = Boolean(options?.preferredType);
+  const primaryType: 'movie' | 'series' =
+    options?.preferredType || (isSeries ? 'series' : 'movie');
+  const cacheKey = `match:${strictType ? 's:' : ''}${primaryType}:${year || ''}:${primaryTitle.toLowerCase()}`;
   const cached = getCached<{ item: TmdbMetaSummary | null }>(cacheKey);
   if (cached) return cached.item;
 
@@ -860,7 +903,15 @@ export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMeta
         const list = (res.results || []).filter((r) =>
           useMulti ? (r?.media_type === 'movie' || r?.media_type === 'tv') && r?.id : Boolean(r?.id),
         );
-        const picked = list.find((r) => typeof r?.poster_path === 'string' && r.poster_path);
+        const picked = list.find((r) => {
+          if (typeof r?.poster_path !== 'string' || !r.poster_path) return false;
+          const label = String(r.title || r.name || '');
+          const origLabel = String(r.original_title || r.original_name || '');
+          return (
+            isTitleMatchReasonable(query, label) ||
+            (Boolean(origLabel) && isTitleMatchReasonable(query, origLabel))
+          );
+        });
         if (!picked) return null;
         const resolvedType: 'movie' | 'series' = useMulti
           ? picked.media_type === 'tv'
@@ -880,8 +931,10 @@ export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMeta
         if (found) break;
         found = await searchOne(cand, 'en-US', false, false);
         if (found) break;
-        found = await searchOne(cand, 'pl-PL', false, true);
-        if (found) break;
+        if (!strictType) {
+          found = await searchOne(cand, 'pl-PL', false, true);
+          if (found) break;
+        }
       }
 
       if (found) {
@@ -901,7 +954,7 @@ export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMeta
 
   // 2) Free Cinemeta (IMDb/Metahub) poster fallback — works even without TMDB_API_KEY
   for (const cand of candidates.slice(0, 3)) {
-    const cm = await fetchCinemetaPosterMatch(cand, primaryType, year);
+    const cm = await fetchCinemetaPosterMatch(cand, primaryType, year, strictType);
     if (cm?.poster) {
       setCached(cacheKey, { item: cm }, 24 * 60 * 60 * 1000);
       return cm;
