@@ -1,3 +1,4 @@
+import { Readable } from 'node:stream';
 import express from 'express';
 import type { NextFunction, Request, Response } from 'express';
 import { and, asc, eq, sql } from 'drizzle-orm';
@@ -17,6 +18,13 @@ import { SlidingWindowRateLimiter, hashApiKey, validateExternalMediaUrl } from '
 import { processExpiredAccounts } from '../services/expirationService.ts';
 import { buildM3uExport } from '../services/iptvParser.ts';
 import { getEpgScheduleMap, getRawXmltv } from '../services/epgService.ts';
+import {
+  fetchJellyfinServerPreview,
+  loadJellyfinServers,
+  resolveJellyfinPlayback,
+  type JellyfinMediaEntry,
+  type StoredJellyfinServer,
+} from '../services/jellyfinService.ts';
 import { buildAddonBaseUrl, resolveSavedAddonPublicUrl } from './addon.ts';
 
 interface XtreamRequest extends Request {
@@ -42,6 +50,140 @@ function toXtreamDateLabel(ms: number): string {
   const d = new Date(ms);
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+}
+
+interface JellyfinGroupedSeries {
+  seriesKey: string;
+  seriesNumId: number;
+  serverId: string;
+  name: string;
+  groupTitle: string;
+  year: string;
+  overview: string;
+  posterEntry: JellyfinMediaEntry | null;
+  episodes: JellyfinMediaEntry[];
+}
+
+function buildCategoryMaps(names: string[]) {
+  const unique = Array.from(new Set(names.map((n) => (n || '').trim()).filter(Boolean))).sort((a, b) =>
+    a.localeCompare(b, 'pl', { numeric: true }),
+  );
+  const idByName = new Map<string, string>();
+  const nameById = new Map<string, string>();
+  const list = unique.map((name, idx) => {
+    const cid = String(idx + 1);
+    idByName.set(name, cid);
+    nameById.set(cid, name);
+    return { category_id: cid, category_name: name, parent_id: 0 };
+  });
+  return { list, idByName, nameById };
+}
+
+function buildJellyfinPosterUrl(baseUrl: string, token: string, entry: JellyfinMediaEntry | null): string {
+  if (!entry || !entry.hasImage) return '';
+  return `${baseUrl}/addon/${encodeURIComponent(token)}/jellyfin/img/${encodeURIComponent(entry.serverId)}/${encodeURIComponent(entry.id)}`;
+}
+
+function groupJellyfinSeries(entries: JellyfinMediaEntry[]): JellyfinGroupedSeries[] {
+  const map = new Map<string, JellyfinGroupedSeries>();
+  for (const e of entries) {
+    if (e.kind !== 'series') continue;
+    const baseName = (e.seriesName || e.title).trim();
+    if (!baseName) continue;
+    const seriesKey = `${e.serverId}::${baseName.toLowerCase()}`;
+    let group = map.get(seriesKey);
+    if (!group) {
+      group = {
+        seriesKey,
+        seriesNumId: toStableNumericId(`jfs:${seriesKey}`),
+        serverId: e.serverId,
+        name: baseName,
+        groupTitle: e.groupTitle || 'Seriale',
+        year: e.year || '',
+        overview: e.overview || '',
+        posterEntry: e.hasImage ? e : null,
+        episodes: [],
+      };
+      map.set(seriesKey, group);
+    } else {
+      if (!group.year && e.year) group.year = e.year;
+      if (!group.overview && e.overview) group.overview = e.overview;
+      if (!group.posterEntry && e.hasImage) group.posterEntry = e;
+    }
+    group.episodes.push(e);
+  }
+  return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name, 'pl', { numeric: true }));
+}
+
+async function loadJellyfinCatalog(db: AppDatabase): Promise<{
+  serversById: Map<string, StoredJellyfinServer>;
+  entries: JellyfinMediaEntry[];
+}> {
+  const serversById = new Map<string, StoredJellyfinServer>();
+  try {
+    const allServers = await loadJellyfinServers(db);
+    const enabled = allServers.filter(
+      (s) => s.isEnabled && (Boolean(s.accessTokenEnc) || (Boolean(s.username) && Boolean(s.passwordEnc))),
+    );
+    if (enabled.length === 0) return { serversById, entries: [] };
+    for (const s of enabled) serversById.set(s.id, s);
+
+    const batches = await Promise.all(
+      enabled.map((srv) => fetchJellyfinServerPreview(srv, false).catch(() => null)),
+    );
+    const entries: JellyfinMediaEntry[] = [];
+    for (const b of batches) {
+      if (b?.ok) entries.push(...b.entries);
+    }
+    return { serversById, entries };
+  } catch {
+    return { serversById, entries: [] };
+  }
+}
+
+async function sendJellyfinPlayback(
+  server: StoredJellyfinServer,
+  itemId: string,
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const resolved = await resolveJellyfinPlayback(server, itemId);
+  if (!resolved.ok) {
+    res.status(resolved.status).send(resolved.error);
+    return;
+  }
+  if (resolved.kind === 'redirect') {
+    res.redirect(302, resolved.url);
+    return;
+  }
+  const upstreamHeaders: Record<string, string> = { ...resolved.headers };
+  if (typeof req.headers.range === 'string') {
+    upstreamHeaders.Range = req.headers.range;
+  }
+  const upstream = await fetch(resolved.url, {
+    method: 'GET',
+    headers: upstreamHeaders,
+    redirect: 'follow',
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!upstream.ok && upstream.status !== 206) {
+    res.status(upstream.status === 404 ? 404 : 502).end();
+    return;
+  }
+  res.status(upstream.status);
+  for (const h of ['content-type', 'content-length', 'content-range', 'accept-ranges']) {
+    const val = upstream.headers.get(h);
+    if (val) res.setHeader(h, val);
+  }
+  if (!upstream.body) {
+    res.end();
+    return;
+  }
+  const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+  res.on('close', () => {
+    nodeStream.destroy();
+  });
+  nodeStream.pipe(res);
 }
 
 export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioTVAdapter }) {
@@ -206,77 +348,94 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
       }
 
       if (action === 'get_live_categories') {
-        const rows = await db
-          .select({ groupTitle: iptvChannels.groupTitle })
-          .from(iptvChannels)
-          .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
-          .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
-          .groupBy(iptvChannels.groupTitle)
-          .orderBy(asc(iptvChannels.groupTitle));
-
-        res.json(
-          rows.map((r, idx) => ({
-            category_id: String(idx + 1),
-            category_name: r.groupTitle || 'Ogólne',
-            parent_id: 0,
-          })),
-        );
+        const [rows, jf] = await Promise.all([
+          db
+            .select({ groupTitle: iptvChannels.groupTitle })
+            .from(iptvChannels)
+            .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+            .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+            .groupBy(iptvChannels.groupTitle)
+            .orderBy(asc(iptvChannels.groupTitle)),
+          loadJellyfinCatalog(db),
+        ]);
+        const jfLiveGroups = jf.entries
+          .filter((e) => e.kind === 'live')
+          .map((e) => e.groupTitle || `${e.serverName} · TV`);
+        const cats = buildCategoryMaps([
+          ...rows.map((r) => r.groupTitle || 'Ogólne'),
+          ...jfLiveGroups,
+        ]);
+        res.json(cats.list);
         return;
       }
 
       if (action === 'get_live_streams') {
         const catFilter = String(req.query.category_id || req.body?.category_id || '').trim();
-        const catRows = await db
-          .select({ groupTitle: iptvChannels.groupTitle })
-          .from(iptvChannels)
-          .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
-          .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
-          .groupBy(iptvChannels.groupTitle)
-          .orderBy(asc(iptvChannels.groupTitle));
-        const catIdByName = new Map<string, string>();
-        const catNameById = new Map<string, string>();
-        catRows.forEach((r, idx) => {
-          const cid = String(idx + 1);
-          const name = r.groupTitle || 'Ogólne';
-          catIdByName.set(name, cid);
-          catNameById.set(cid, name);
-        });
+        const [rows, jf, savedPublicUrl] = await Promise.all([
+          db
+            .select({
+              id: iptvChannels.id,
+              name: iptvChannels.name,
+              groupTitle: iptvChannels.groupTitle,
+              logoUrl: iptvChannels.logoUrl,
+              tvgId: iptvChannels.tvgId,
+              createdAt: iptvChannels.createdAt,
+            })
+            .from(iptvChannels)
+            .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
+            .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)))
+            .orderBy(asc(iptvPlaylists.createdAt), asc(iptvChannels.sortOrder), asc(iptvChannels.name)),
+          loadJellyfinCatalog(db),
+          resolveSavedAddonPublicUrl(db),
+        ]);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        const token = req.xtreamRawPassword || '';
+        const jfLive = jf.entries.filter((e) => e.kind === 'live');
+        const cats = buildCategoryMaps([
+          ...rows.map((r) => r.groupTitle || 'Ogólne'),
+          ...jfLive.map((e) => e.groupTitle || `${e.serverName} · TV`),
+        ]);
+        const wantedCat = catFilter ? cats.nameById.get(catFilter) : undefined;
 
-        const conditions = [eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)];
-        if (catFilter && catNameById.has(catFilter)) {
-          conditions.push(eq(iptvChannels.groupTitle, catNameById.get(catFilter)!));
-        }
-
-        const rows = await db
-          .select({
-            id: iptvChannels.id,
-            name: iptvChannels.name,
-            groupTitle: iptvChannels.groupTitle,
-            logoUrl: iptvChannels.logoUrl,
-            tvgId: iptvChannels.tvgId,
-            createdAt: iptvChannels.createdAt,
-          })
-          .from(iptvChannels)
-          .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
-          .where(and(...conditions))
-          .orderBy(asc(iptvPlaylists.createdAt), asc(iptvChannels.sortOrder), asc(iptvChannels.name));
-
-        res.json(
-          rows.map((ch, idx) => ({
-            num: idx + 1,
+        const out: Array<Record<string, unknown>> = [];
+        let num = 1;
+        for (const ch of rows) {
+          const grp = ch.groupTitle || 'Ogólne';
+          if (wantedCat && grp !== wantedCat) continue;
+          out.push({
+            num: num++,
             name: ch.name,
             stream_type: 'live',
             stream_id: toStableNumericId(ch.id),
             stream_icon: ch.logoUrl || '',
             epg_channel_id: ch.tvgId || '',
             added: String(Math.floor(Date.parse(ch.createdAt) / 1000) || 0),
-            category_id: catIdByName.get(ch.groupTitle || 'Ogólne') || '1',
+            category_id: cats.idByName.get(grp) || '1',
             custom_sid: '',
             tv_archive: 0,
             direct_source: '',
             tv_archive_duration: 0,
-          })),
-        );
+          });
+        }
+        for (const e of jfLive) {
+          const grp = e.groupTitle || `${e.serverName} · TV`;
+          if (wantedCat && grp !== wantedCat) continue;
+          out.push({
+            num: num++,
+            name: e.title,
+            stream_type: 'live',
+            stream_id: toStableNumericId(`jf:${e.serverId}:${e.id}`),
+            stream_icon: buildJellyfinPosterUrl(baseUrl, token, e),
+            epg_channel_id: '',
+            added: '0',
+            category_id: cats.idByName.get(grp) || '1',
+            custom_sid: '',
+            tv_archive: 0,
+            direct_source: '',
+            tv_archive_duration: 0,
+          });
+        }
+        res.json(out);
         return;
       }
 
@@ -324,57 +483,62 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
       }
 
       if (action === 'get_vod_categories') {
-        const rows = await db
-          .select({ groupTitle: vodItems.groupTitle })
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie')))
-          .groupBy(vodItems.groupTitle)
-          .orderBy(asc(vodItems.groupTitle));
-        res.json(rows.map((r, idx) => ({ category_id: String(idx + 1), category_name: r.groupTitle || 'Inne', parent_id: 0 })));
+        const [rows, jf] = await Promise.all([
+          db
+            .select({ groupTitle: vodItems.groupTitle })
+            .from(vodItems)
+            .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+            .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie')))
+            .groupBy(vodItems.groupTitle)
+            .orderBy(asc(vodItems.groupTitle)),
+          loadJellyfinCatalog(db),
+        ]);
+        const jfMovieGroups = jf.entries
+          .filter((e) => e.kind === 'movie')
+          .map((e) => e.groupTitle || 'Filmy');
+        const cats = buildCategoryMaps([
+          ...rows.map((r) => r.groupTitle || 'Inne'),
+          ...jfMovieGroups,
+        ]);
+        res.json(cats.list);
         return;
       }
 
       if (action === 'get_vod_streams') {
         const catFilter = String(req.query.category_id || req.body?.category_id || '').trim();
-        const catRows = await db
-          .select({ groupTitle: vodItems.groupTitle })
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie')))
-          .groupBy(vodItems.groupTitle)
-          .orderBy(asc(vodItems.groupTitle));
-        const catIdByName = new Map<string, string>();
-        const catNameById = new Map<string, string>();
-        catRows.forEach((r, idx) => {
-          const cid = String(idx + 1);
-          const name = r.groupTitle || 'Inne';
-          catIdByName.set(name, cid);
-          catNameById.set(cid, name);
-        });
+        const [rows, jf, savedPublicUrl] = await Promise.all([
+          db
+            .select({
+              id: vodItems.id,
+              title: vodItems.title,
+              groupTitle: vodItems.groupTitle,
+              posterUrl: vodItems.posterUrl,
+              rating: vodItems.rating,
+              addedTs: vodItems.addedTs,
+            })
+            .from(vodItems)
+            .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+            .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie')))
+            .orderBy(asc(vodItems.title)),
+          loadJellyfinCatalog(db),
+          resolveSavedAddonPublicUrl(db),
+        ]);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        const token = req.xtreamRawPassword || '';
+        const jfMovies = jf.entries.filter((e) => e.kind === 'movie');
+        const cats = buildCategoryMaps([
+          ...rows.map((r) => r.groupTitle || 'Inne'),
+          ...jfMovies.map((e) => e.groupTitle || 'Filmy'),
+        ]);
+        const wantedCat = catFilter ? cats.nameById.get(catFilter) : undefined;
 
-        const conditions = [eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie')];
-        if (catFilter && catNameById.has(catFilter)) {
-          conditions.push(eq(vodItems.groupTitle, catNameById.get(catFilter)!));
-        }
-
-        const rows = await db
-          .select({
-            id: vodItems.id,
-            title: vodItems.title,
-            groupTitle: vodItems.groupTitle,
-            posterUrl: vodItems.posterUrl,
-            rating: vodItems.rating,
-            addedTs: vodItems.addedTs,
-          })
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(...conditions))
-          .orderBy(asc(vodItems.title));
-
-        res.json(
-          rows.map((m, idx) => ({
-            num: idx + 1,
+        const out: Array<Record<string, unknown>> = [];
+        let num = 1;
+        for (const m of rows) {
+          const grp = m.groupTitle || 'Inne';
+          if (wantedCat && grp !== wantedCat) continue;
+          out.push({
+            num: num++,
             name: m.title,
             stream_type: 'movie',
             stream_id: toStableNumericId(m.id),
@@ -382,59 +546,161 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
             rating: m.rating || '0',
             rating_5based: m.rating ? Number((Number.parseFloat(m.rating) / 2).toFixed(1)) : 0,
             added: String(m.addedTs || 0),
-            category_id: catIdByName.get(m.groupTitle || 'Inne') || '1',
+            category_id: cats.idByName.get(grp) || '1',
             container_extension: 'mp4',
             direct_source: '',
-          })),
+          });
+        }
+        for (const e of jfMovies) {
+          const grp = e.groupTitle || 'Filmy';
+          if (wantedCat && grp !== wantedCat) continue;
+          out.push({
+            num: num++,
+            name: e.title,
+            stream_type: 'movie',
+            stream_id: toStableNumericId(`jf:${e.serverId}:${e.id}`),
+            stream_icon: buildJellyfinPosterUrl(baseUrl, token, e),
+            rating: '0',
+            rating_5based: 0,
+            added: '0',
+            category_id: cats.idByName.get(grp) || '1',
+            container_extension: 'mp4',
+            direct_source: '',
+          });
+        }
+        res.json(out);
+        return;
+      }
+
+      if (action === 'get_vod_info') {
+        const vodNumId = Number.parseInt(String(req.query.vod_id || req.body?.vod_id || '0'), 10);
+        const [rows, jf, savedPublicUrl] = await Promise.all([
+          db
+            .select()
+            .from(vodItems)
+            .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+            .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie'))),
+          loadJellyfinCatalog(db),
+          resolveSavedAddonPublicUrl(db),
+        ]);
+        const matchedDb = rows.find((r) => toStableNumericId(r.vod_items.id) === vodNumId)?.vod_items;
+        if (matchedDb) {
+          res.json({
+            info: {
+              movie_image: matchedDb.posterUrl || '',
+              cover_big: matchedDb.posterUrl || '',
+              tmdb_id: matchedDb.tmdbId || '',
+              name: matchedDb.title,
+              o_name: matchedDb.title,
+              plot: matchedDb.description || '',
+              description: matchedDb.description || '',
+              cast: matchedDb.castList || '',
+              director: matchedDb.director || '',
+              genre: matchedDb.genres || matchedDb.groupTitle || '',
+              releasedate: matchedDb.year || '',
+              release_date: matchedDb.year || '',
+              rating: matchedDb.rating || '0',
+              duration_secs: matchedDb.durationSec || 0,
+            },
+            movie_data: {
+              stream_id: vodNumId,
+              name: matchedDb.title,
+              added: String(matchedDb.addedTs || 0),
+              category_id: '1',
+              container_extension: 'mp4',
+              custom_sid: '',
+              direct_source: '',
+            },
+          });
+          return;
+        }
+        const matchedJf = jf.entries.find(
+          (e) => e.kind === 'movie' && toStableNumericId(`jf:${e.serverId}:${e.id}`) === vodNumId,
         );
+        if (matchedJf) {
+          const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+          const poster = buildJellyfinPosterUrl(baseUrl, req.xtreamRawPassword || '', matchedJf);
+          res.json({
+            info: {
+              movie_image: poster,
+              cover_big: poster,
+              tmdb_id: '',
+              name: matchedJf.title,
+              o_name: matchedJf.title,
+              plot: matchedJf.overview || '',
+              description: matchedJf.overview || '',
+              cast: '',
+              director: '',
+              genre: matchedJf.groupTitle || 'Filmy',
+              releasedate: matchedJf.year || '',
+              release_date: matchedJf.year || '',
+              rating: '0',
+              duration_secs: 0,
+            },
+            movie_data: {
+              stream_id: vodNumId,
+              name: matchedJf.title,
+              added: '0',
+              category_id: '1',
+              container_extension: 'mp4',
+              custom_sid: '',
+              direct_source: '',
+            },
+          });
+          return;
+        }
+        res.json({ info: {}, movie_data: {} });
         return;
       }
 
       if (action === 'get_series_categories') {
-        const rows = await db
-          .select({ groupTitle: vodItems.groupTitle })
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series')))
-          .groupBy(vodItems.groupTitle)
-          .orderBy(asc(vodItems.groupTitle));
-        res.json(rows.map((r, idx) => ({ category_id: String(idx + 1), category_name: r.groupTitle || 'Inne', parent_id: 0 })));
+        const [rows, jf] = await Promise.all([
+          db
+            .select({ groupTitle: vodItems.groupTitle })
+            .from(vodItems)
+            .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+            .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series')))
+            .groupBy(vodItems.groupTitle)
+            .orderBy(asc(vodItems.groupTitle)),
+          loadJellyfinCatalog(db),
+        ]);
+        const jfSeriesGroups = groupJellyfinSeries(jf.entries).map((g) => g.groupTitle || 'Seriale');
+        const cats = buildCategoryMaps([
+          ...rows.map((r) => r.groupTitle || 'Inne'),
+          ...jfSeriesGroups,
+        ]);
+        res.json(cats.list);
         return;
       }
 
       if (action === 'get_series') {
         const catFilter = String(req.query.category_id || req.body?.category_id || '').trim();
-        const catRows = await db
-          .select({ groupTitle: vodItems.groupTitle })
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series')))
-          .groupBy(vodItems.groupTitle)
-          .orderBy(asc(vodItems.groupTitle));
-        const catIdByName = new Map<string, string>();
-        const catNameById = new Map<string, string>();
-        catRows.forEach((r, idx) => {
-          const cid = String(idx + 1);
-          const name = r.groupTitle || 'Inne';
-          catIdByName.set(name, cid);
-          catNameById.set(cid, name);
-        });
+        const [rows, jf, savedPublicUrl] = await Promise.all([
+          db
+            .select()
+            .from(vodItems)
+            .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+            .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series')))
+            .orderBy(asc(vodItems.title)),
+          loadJellyfinCatalog(db),
+          resolveSavedAddonPublicUrl(db),
+        ]);
+        const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+        const token = req.xtreamRawPassword || '';
+        const jfShows = groupJellyfinSeries(jf.entries);
+        const cats = buildCategoryMaps([
+          ...rows.map(({ vod_items: s }) => s.groupTitle || 'Inne'),
+          ...jfShows.map((g) => g.groupTitle || 'Seriale'),
+        ]);
+        const wantedCat = catFilter ? cats.nameById.get(catFilter) : undefined;
 
-        const conditions = [eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series')];
-        if (catFilter && catNameById.has(catFilter)) {
-          conditions.push(eq(vodItems.groupTitle, catNameById.get(catFilter)!));
-        }
-
-        const rows = await db
-          .select()
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(...conditions))
-          .orderBy(asc(vodItems.title));
-
-        res.json(
-          rows.map(({ vod_items: s }, idx) => ({
-            num: idx + 1,
+        const out: Array<Record<string, unknown>> = [];
+        let num = 1;
+        for (const { vod_items: s } of rows) {
+          const grp = s.groupTitle || 'Inne';
+          if (wantedCat && grp !== wantedCat) continue;
+          out.push({
+            num: num++,
             name: s.title,
             series_id: toStableNumericId(s.id),
             cover: s.posterUrl || '',
@@ -444,66 +710,142 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
             genre: s.genres || s.groupTitle || '',
             releaseDate: s.year || '',
             rating: s.rating || '0',
-            category_id: catIdByName.get(s.groupTitle || 'Inne') || '1',
-          })),
-        );
+            category_id: cats.idByName.get(grp) || '1',
+          });
+        }
+        for (const g of jfShows) {
+          const grp = g.groupTitle || 'Seriale';
+          if (wantedCat && grp !== wantedCat) continue;
+          out.push({
+            num: num++,
+            name: g.name,
+            series_id: g.seriesNumId,
+            cover: buildJellyfinPosterUrl(baseUrl, token, g.posterEntry),
+            plot: g.overview || '',
+            cast: '',
+            director: '',
+            genre: grp,
+            releaseDate: g.year || '',
+            rating: '0',
+            category_id: cats.idByName.get(grp) || '1',
+          });
+        }
+        res.json(out);
         return;
       }
 
       if (action === 'get_series_info') {
         const seriesNumId = Number.parseInt(String(req.query.series_id || req.body?.series_id || '0'), 10);
-        const allSeries = await db
-          .select({ item: vodItems })
-          .from(vodItems)
-          .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
-          .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series')));
+        const [allSeries, jf, savedPublicUrl] = await Promise.all([
+          db
+            .select({ item: vodItems })
+            .from(vodItems)
+            .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
+            .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'series'))),
+          loadJellyfinCatalog(db),
+          resolveSavedAddonPublicUrl(db),
+        ]);
         const matched = allSeries.find((r) => toStableNumericId(r.item.id) === seriesNumId)?.item;
-        if (!matched) {
-          res.json({ seasons: [], info: {}, episodes: {} });
+        if (matched) {
+          const eps = await db
+            .select()
+            .from(vodEpisodes)
+            .where(eq(vodEpisodes.seriesItemId, matched.id))
+            .orderBy(asc(vodEpisodes.season), asc(vodEpisodes.episode));
+
+          const episodesBySeason: Record<string, Array<Record<string, unknown>>> = {};
+          const seasonSet = new Set<number>();
+          for (const ep of eps) {
+            seasonSet.add(ep.season);
+            const sKey = String(ep.season);
+            if (!episodesBySeason[sKey]) episodesBySeason[sKey] = [];
+            episodesBySeason[sKey]!.push({
+              id: String(toStableNumericId(ep.id)),
+              episode_num: ep.episode,
+              title: ep.title,
+              container_extension: 'mp4',
+              info: {
+                duration_secs: ep.durationSec || 0,
+                movie_image: ep.thumbnailUrl || matched.posterUrl || '',
+              },
+              season: ep.season,
+            });
+          }
+
+          res.json({
+            seasons: Array.from(seasonSet)
+              .sort((a, b) => a - b)
+              .map((s) => ({ season_number: s, name: `Sezon ${s}` })),
+            info: {
+              name: matched.title,
+              cover: matched.posterUrl || '',
+              plot: matched.description || '',
+              cast: matched.castList || '',
+              director: matched.director || '',
+              genre: matched.genres || matched.groupTitle || '',
+              releaseDate: matched.year || '',
+              rating: matched.rating || '0',
+            },
+            episodes: episodesBySeason,
+          });
           return;
         }
 
-        const eps = await db
-          .select()
-          .from(vodEpisodes)
-          .where(eq(vodEpisodes.seriesItemId, matched.id))
-          .orderBy(asc(vodEpisodes.season), asc(vodEpisodes.episode));
-
-        const episodesBySeason: Record<string, Array<Record<string, unknown>>> = {};
-        const seasonSet = new Set<number>();
-        for (const ep of eps) {
-          seasonSet.add(ep.season);
-          const sKey = String(ep.season);
-          if (!episodesBySeason[sKey]) episodesBySeason[sKey] = [];
-          episodesBySeason[sKey]!.push({
-            id: String(toStableNumericId(ep.id)),
-            episode_num: ep.episode,
-            title: ep.title,
-            container_extension: 'mp4',
-            info: {
-              duration_secs: ep.durationSec || 0,
-              movie_image: ep.thumbnailUrl || matched.posterUrl || '',
-            },
-            season: ep.season,
+        const matchedJf = groupJellyfinSeries(jf.entries).find((g) => g.seriesNumId === seriesNumId);
+        if (matchedJf) {
+          const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+          const token = req.xtreamRawPassword || '';
+          const cover = buildJellyfinPosterUrl(baseUrl, token, matchedJf.posterEntry);
+          const episodesBySeason: Record<string, Array<Record<string, unknown>>> = {};
+          const seasonSet = new Set<number>();
+          const sortedEps = [...matchedJf.episodes].sort((a, b) => {
+            const sa = a.seasonNumber ?? 1;
+            const sb = b.seasonNumber ?? 1;
+            if (sa !== sb) return sa - sb;
+            const ea = a.episodeNumber ?? 0;
+            const eb = b.episodeNumber ?? 0;
+            if (ea !== eb) return ea - eb;
+            return a.title.localeCompare(b.title, 'pl', { numeric: true });
           });
+          sortedEps.forEach((ep, idx) => {
+            const sNum = ep.seasonNumber ?? 1;
+            const eNum = ep.episodeNumber ?? idx + 1;
+            seasonSet.add(sNum);
+            const sKey = String(sNum);
+            if (!episodesBySeason[sKey]) episodesBySeason[sKey] = [];
+            episodesBySeason[sKey]!.push({
+              id: String(toStableNumericId(`jf:${ep.serverId}:${ep.id}`)),
+              episode_num: eNum,
+              title: ep.title,
+              container_extension: 'mp4',
+              info: {
+                duration_secs: 0,
+                plot: ep.overview || matchedJf.overview || '',
+                movie_image: buildJellyfinPosterUrl(baseUrl, token, ep) || cover,
+              },
+              season: sNum,
+            });
+          });
+          res.json({
+            seasons: Array.from(seasonSet)
+              .sort((a, b) => a - b)
+              .map((s) => ({ season_number: s, name: `Sezon ${s}` })),
+            info: {
+              name: matchedJf.name,
+              cover,
+              plot: matchedJf.overview || '',
+              cast: '',
+              director: '',
+              genre: matchedJf.groupTitle || 'Seriale',
+              releaseDate: matchedJf.year || '',
+              rating: '0',
+            },
+            episodes: episodesBySeason,
+          });
+          return;
         }
 
-        res.json({
-          seasons: Array.from(seasonSet)
-            .sort((a, b) => a - b)
-            .map((s) => ({ season_number: s, name: `Sezon ${s}` })),
-          info: {
-            name: matched.title,
-            cover: matched.posterUrl || '',
-            plot: matched.description || '',
-            cast: matched.castList || '',
-            director: matched.director || '',
-            genre: matched.genres || matched.groupTitle || '',
-            releaseDate: matched.year || '',
-            rating: matched.rating || '0',
-          },
-          episodes: episodesBySeason,
-        });
+        res.json({ seasons: [], info: {}, episodes: {} });
         return;
       }
 
@@ -590,16 +932,25 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
         .innerJoin(iptvPlaylists, eq(iptvChannels.playlistId, iptvPlaylists.id))
         .where(and(eq(iptvPlaylists.isEnabled, true), eq(iptvChannels.isEnabled, true)));
       const found = allCh.find((c) => toStableNumericId(c.id) === numId);
-      if (!found) {
-        res.status(404).send('Nie znaleziono kanału.');
+      if (found) {
+        const targetCheck = validateExternalMediaUrl(found.streamUrl);
+        if (!targetCheck.valid || !targetCheck.url) {
+          res.status(400).send('Nieprawidłowy adres strumienia.');
+          return;
+        }
+        res.redirect(302, targetCheck.url.toString());
         return;
       }
-      const targetCheck = validateExternalMediaUrl(found.streamUrl);
-      if (!targetCheck.valid || !targetCheck.url) {
-        res.status(400).send('Nieprawidłowy adres strumienia.');
+      const jf = await loadJellyfinCatalog(db);
+      const jfHit = jf.entries.find(
+        (e) => e.kind === 'live' && toStableNumericId(`jf:${e.serverId}:${e.id}`) === numId,
+      );
+      const jfSrv = jfHit ? jf.serversById.get(jfHit.serverId) : undefined;
+      if (jfHit && jfSrv) {
+        await sendJellyfinPlayback(jfSrv, jfHit.id, req, res);
         return;
       }
-      res.redirect(302, targetCheck.url.toString());
+      res.status(404).send('Nie znaleziono kanału.');
     } catch (err) {
       next(err);
     }
@@ -618,16 +969,25 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
         .innerJoin(vodLibraries, eq(vodItems.libraryId, vodLibraries.id))
         .where(and(eq(vodLibraries.isEnabled, true), eq(vodItems.isEnabled, true), eq(vodItems.type, 'movie')));
       const found = allMovies.find((m) => toStableNumericId(m.id) === numId);
-      if (!found || !found.streamUrl) {
-        res.status(404).send('Nie znaleziono filmu.');
+      if (found && found.streamUrl) {
+        const targetCheck = validateExternalMediaUrl(found.streamUrl);
+        if (!targetCheck.valid || !targetCheck.url) {
+          res.status(400).send('Nieprawidłowy adres strumienia.');
+          return;
+        }
+        res.redirect(302, targetCheck.url.toString());
         return;
       }
-      const targetCheck = validateExternalMediaUrl(found.streamUrl);
-      if (!targetCheck.valid || !targetCheck.url) {
-        res.status(400).send('Nieprawidłowy adres strumienia.');
+      const jf = await loadJellyfinCatalog(db);
+      const jfHit = jf.entries.find(
+        (e) => e.kind === 'movie' && toStableNumericId(`jf:${e.serverId}:${e.id}`) === numId,
+      );
+      const jfSrv = jfHit ? jf.serversById.get(jfHit.serverId) : undefined;
+      if (jfHit && jfSrv) {
+        await sendJellyfinPlayback(jfSrv, jfHit.id, req, res);
         return;
       }
-      res.redirect(302, targetCheck.url.toString());
+      res.status(404).send('Nie znaleziono filmu.');
     } catch (err) {
       next(err);
     }
@@ -646,16 +1006,25 @@ export function createXtreamRouter(deps: { db: AppDatabase; nuvioAdapter: NuvioT
         .innerJoin(vodLibraries, eq(vodEpisodes.libraryId, vodLibraries.id))
         .where(eq(vodLibraries.isEnabled, true));
       const found = allEps.find((e) => toStableNumericId(e.id) === numId);
-      if (!found || !found.streamUrl) {
-        res.status(404).send('Nie znaleziono odcinka.');
+      if (found && found.streamUrl) {
+        const targetCheck = validateExternalMediaUrl(found.streamUrl);
+        if (!targetCheck.valid || !targetCheck.url) {
+          res.status(400).send('Nieprawidłowy adres strumienia.');
+          return;
+        }
+        res.redirect(302, targetCheck.url.toString());
         return;
       }
-      const targetCheck = validateExternalMediaUrl(found.streamUrl);
-      if (!targetCheck.valid || !targetCheck.url) {
-        res.status(400).send('Nieprawidłowy adres strumienia.');
+      const jf = await loadJellyfinCatalog(db);
+      const jfHit = jf.entries.find(
+        (e) => e.kind === 'series' && toStableNumericId(`jf:${e.serverId}:${e.id}`) === numId,
+      );
+      const jfSrv = jfHit ? jf.serversById.get(jfHit.serverId) : undefined;
+      if (jfHit && jfSrv) {
+        await sendJellyfinPlayback(jfSrv, jfHit.id, req, res);
         return;
       }
-      res.redirect(302, targetCheck.url.toString());
+      res.status(404).send('Nie znaleziono odcinka.');
     } catch (err) {
       next(err);
     }

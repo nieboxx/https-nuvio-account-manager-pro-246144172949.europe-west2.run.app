@@ -88,6 +88,7 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
   const [generatedModal, setGeneratedModal] = useState<{
     login: string;
     m3uUrl: string;
+    xtream?: { serverUrl: string; username: string; password: string };
   } | null>(null);
   const [copiedUrl, setCopiedUrl] = useState<string | null>(null);
 
@@ -272,6 +273,13 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
       setGeneratedModal({
         login: res.accountLogin,
         m3uUrl: qs ? `${baseM3u}?${qs}` : baseM3u,
+        xtream: res.xtream
+          ? {
+              serverUrl: res.xtream.serverUrl,
+              username: res.xtream.username,
+              password: res.xtream.password,
+            }
+          : undefined,
       });
       setCopiedUrl(null);
     } catch (err) {
@@ -281,13 +289,13 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
     }
   }
 
-  async function handleCopyUrl(url: string) {
+  async function handleCopyUrl(url: string, label = 'link playlisty M3U') {
     try {
       await navigator.clipboard.writeText(url);
       setCopiedUrl(url);
-      onToast('Skopiowano link playlisty M3U.', 'info');
+      onToast(`Skopiowano ${label}.`, 'info');
     } catch {
-      onToast('Nie udało się skopiować linku — zaznacz go ręcznie.', 'error');
+      onToast('Nie udało się skopiować — zaznacz tekst ręcznie.', 'error');
     }
   }
 
@@ -752,10 +760,10 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
             <div>
               <h2 className="text-sm font-semibold text-[#E6ECF5] flex items-center gap-2">
                 <Link2 className="w-4 h-4 text-[#60A5FA]" />
-                Wygeneruj link listy M3U IPTV z Jellyfin
+                Wygeneruj dane dla TiviMate (Xtream Codes i M3U)
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Link działa w TiviMate, IPTV Smarters, VLC, OTT Navigator i Nuvio TV — wygasa automatycznie razem z abonamentem konta.
+                Dla opisów filmów i sezonów seriali w TiviMate użyj danych <span className="text-slate-200 font-medium">Xtream Codes</span>. Zwykły link M3U działa również w VLC, OTT Navigator i Nuvio TV.
               </p>
             </div>
             {links.length === 0 && (
@@ -950,7 +958,7 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
         </div>
       )}
 
-      {/* Generated M3U modal */}
+      {/* Generated M3U + Xtream modal */}
       {generatedModal && (
         <div
           role="dialog"
@@ -960,7 +968,7 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
           <div className="w-full max-w-lg rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-5 space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="text-sm font-semibold text-[#E6ECF5]">
-                Link playlisty M3U IPTV — {generatedModal.login}
+                Dane IPTV / TiviMate — {generatedModal.login}
               </h3>
               <button
                 type="button"
@@ -970,9 +978,39 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3 font-mono text-[11px] text-[#93C5FD] break-all">
-              {generatedModal.m3uUrl}
+
+            {generatedModal.xtream && (
+              <div className="rounded-lg bg-[#060A12] border border-[#2563EB]/50 p-3.5 space-y-2">
+                <div className="text-[11px] font-semibold text-[#93C5FD]">
+                  Xtream Codes (zalecane do TiviMate — opisy filmów i sezony seriali)
+                </div>
+                {[
+                  { label: 'Serwer', value: generatedModal.xtream.serverUrl },
+                  { label: 'Login', value: generatedModal.xtream.username },
+                  { label: 'Hasło', value: generatedModal.xtream.password },
+                ].map((row) => (
+                  <div key={row.label} className="flex items-center justify-between gap-2 text-[11px]">
+                    <span className="text-slate-400 shrink-0 w-14">{row.label}:</span>
+                    <span className="font-mono text-[#E6ECF5] break-all flex-1">{row.value}</span>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyUrl(row.value, row.label.toLowerCase())}
+                      className="px-2 py-1 rounded border border-[#1D2E4E] hover:bg-[#101A2E] text-slate-300 shrink-0"
+                    >
+                      {copiedUrl === row.value ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] text-slate-400">Alternatywnie — zwykła lista M3U:</div>
+              <div className="rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3 font-mono text-[11px] text-[#93C5FD] break-all">
+                {generatedModal.m3uUrl}
+              </div>
             </div>
+
             <div className="flex justify-end gap-2">
               <button
                 type="button"
