@@ -84,6 +84,15 @@ import {
   computeTorboxListLockStatus,
   loadTorboxListLock,
 } from '../services/torboxLockService.ts';
+import {
+  buildJellyfinM3uPlaylist,
+  fetchJellyfinServerPreview,
+  getJellyfinImageAuth,
+  loadJellyfinServers,
+  resolveJellyfinPlayback,
+  type JellyfinM3uScope,
+  type JellyfinMediaEntry,
+} from '../services/jellyfinService.ts';
 import { Readable } from 'node:stream';
 import {
   decodeWebdavPathId,
@@ -2996,6 +3005,196 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       const subUrl = await getTorboxStreamRedirectUrl(torrentId, fileId);
       res.setHeader('Cache-Control', 'no-store');
       res.redirect(302, subUrl);
+    } catch {
+      res.status(404).end();
+    }
+  });
+
+  // =========================================================
+  // Subscription-gated Jellyfin / AIOStreams -> IPTV M3U
+  // =========================================================
+  router.get('/:token/jellyfin/playlist.m3u', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res
+          .status(403)
+          .type('text/plain; charset=utf-8')
+          .send('#EXTM3U\n# Konto wygasło lub zostało zablokowane.\n');
+        return;
+      }
+
+      const serverIdFilter = typeof req.query.serverId === 'string' ? req.query.serverId.trim() : '';
+      const rawScope = typeof req.query.scope === 'string' ? req.query.scope.trim() : 'all';
+      const scope: JellyfinM3uScope =
+        rawScope === 'live' || rawScope === 'movies' || rawScope === 'series' ? rawScope : 'all';
+      const forceRefresh = req.query.refresh === 'true';
+      const token = String(req.params.token || '');
+
+      const [savedPublicUrl, allServers] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        loadJellyfinServers(db),
+      ]);
+      const targetServers = allServers.filter(
+        (s) => s.isEnabled && (!serverIdFilter || s.id === serverIdFilter),
+      );
+
+      if (targetServers.length === 0) {
+        res
+          .status(404)
+          .type('text/plain; charset=utf-8')
+          .send('#EXTM3U\n# Brak aktywnych serwerów Jellyfin skonfigurowanych w panelu.\n');
+        return;
+      }
+
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const batches = await Promise.all(
+        targetServers.map((srv) => fetchJellyfinServerPreview(srv, forceRefresh)),
+      );
+      const allEntries: JellyfinMediaEntry[] = [];
+      for (const b of batches) {
+        if (b.ok) allEntries.push(...b.entries);
+      }
+
+      const { m3u, counts } = buildJellyfinM3uPlaylist(
+        allEntries,
+        (srvId, itemId) =>
+          `${baseUrl}/addon/${encodeURIComponent(token)}/jellyfin/play/${encodeURIComponent(srvId)}/${encodeURIComponent(itemId)}`,
+        (srvId, itemId) =>
+          `${baseUrl}/addon/${encodeURIComponent(token)}/jellyfin/img/${encodeURIComponent(srvId)}/${encodeURIComponent(itemId)}`,
+        { scope },
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+      res.setHeader('Content-Disposition', 'inline; filename="jellyfin-iptv.m3u"');
+      res.setHeader('X-Jellyfin-Counts', JSON.stringify(counts));
+      res.send(m3u);
+    } catch (err) {
+      res
+        .status(502)
+        .type('text/plain; charset=utf-8')
+        .send(
+          `#EXTM3U\n# Błąd pobierania listy Jellyfin: ${err instanceof Error ? err.message : 'nieznany'}\n`,
+        );
+    }
+  });
+
+  router.get('/:token/jellyfin/play/:serverId/:itemId', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).json({ error: 'Abonament wygasł lub konto zostało zablokowane.' });
+        return;
+      }
+      const serverId = safeDecodeParam(req.params.serverId);
+      const itemId = safeDecodeParam(req.params.itemId);
+      if (!serverId || !itemId || !isSafePathSegment(itemId)) {
+        res.status(400).json({ error: 'Nieprawidłowy identyfikator pozycji Jellyfin.' });
+        return;
+      }
+
+      const servers = await loadJellyfinServers(db);
+      const server = servers.find((s) => s.id === serverId && s.isEnabled);
+      if (!server) {
+        res.status(404).json({ error: 'Serwer Jellyfin nie został znaleziony lub jest wyłączony.' });
+        return;
+      }
+
+      const resolved = await resolveJellyfinPlayback(server, itemId);
+      if (!resolved.ok) {
+        res.status(resolved.status).json({ error: resolved.error });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'no-store');
+      if (resolved.kind === 'redirect') {
+        res.redirect(302, resolved.url);
+        return;
+      }
+
+      const upstreamHeaders: Record<string, string> = { ...resolved.headers };
+      if (typeof req.headers.range === 'string') {
+        upstreamHeaders.Range = req.headers.range;
+      }
+      const upstream = await fetch(resolved.url, {
+        method: 'GET',
+        headers: upstreamHeaders,
+        redirect: 'follow',
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!upstream.ok && upstream.status !== 206) {
+        res.status(upstream.status === 404 ? 404 : 502).end();
+        return;
+      }
+      res.status(upstream.status);
+      const contentType = upstream.headers.get('content-type');
+      if (contentType) res.setHeader('Content-Type', contentType);
+      const contentLength = upstream.headers.get('content-length');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      const contentRange = upstream.headers.get('content-range');
+      if (contentRange) res.setHeader('Content-Range', contentRange);
+      const acceptRanges = upstream.headers.get('accept-ranges');
+      if (acceptRanges) res.setHeader('Accept-Ranges', acceptRanges);
+
+      if (!upstream.body) {
+        res.end();
+        return;
+      }
+      const nodeStream = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0]);
+      res.on('close', () => {
+        nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
+    } catch {
+      if (!res.headersSent) {
+        res.status(502).json({ error: 'Nie udało się uruchomić strumienia Jellyfin.' });
+      }
+    }
+  });
+
+  router.get('/:token/jellyfin/img/:serverId/:itemId', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).end();
+        return;
+      }
+      const serverId = safeDecodeParam(req.params.serverId);
+      const itemId = safeDecodeParam(req.params.itemId);
+      if (!serverId || !itemId || !isSafePathSegment(itemId)) {
+        res.status(400).end();
+        return;
+      }
+      const servers = await loadJellyfinServers(db);
+      const server = servers.find((s) => s.id === serverId && s.isEnabled);
+      if (!server) {
+        res.status(404).end();
+        return;
+      }
+      const img = await getJellyfinImageAuth(server, itemId);
+      if (!img.ok) {
+        res.status(404).end();
+        return;
+      }
+      const upstream = await fetch(img.url, {
+        method: 'GET',
+        headers: img.headers,
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!upstream.ok || !upstream.body) {
+        res.status(404).end();
+        return;
+      }
+      const ct = (upstream.headers.get('content-type') || '').toLowerCase();
+      if (!ct.startsWith('image/')) {
+        res.status(404).end();
+        return;
+      }
+      res.setHeader('Content-Type', ct);
+      res.setHeader('Cache-Control', 'public, max-age=3600');
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      res.send(buf);
     } catch {
       res.status(404).end();
     }

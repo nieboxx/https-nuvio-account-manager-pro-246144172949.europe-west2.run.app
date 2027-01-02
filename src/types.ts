@@ -543,6 +543,48 @@ export interface GeneratorRecordItem {
   updatedAt: string;
 }
 
+export interface JellyfinServer {
+  id: string;
+  name: string;
+  baseUrl: string;
+  host: string;
+  username: string;
+  hasPassword: boolean;
+  hasAccessToken: boolean;
+  hasAuth: boolean;
+  userId: string;
+  serverName: string;
+  serverVersion: string;
+  productName: string;
+  includeLiveTv: boolean;
+  includeMovies: boolean;
+  includeSeries: boolean;
+  isEnabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface JellyfinMediaEntry {
+  id: string;
+  serverId: string;
+  serverName: string;
+  kind: 'live' | 'movie' | 'series';
+  title: string;
+  groupTitle: string;
+  channelNumber: string;
+  hasImage: boolean;
+  year: string;
+  seriesName: string;
+  seasonNumber: number | null;
+  episodeNumber: number | null;
+}
+
+export interface JellyfinViewInfo {
+  id: string;
+  name: string;
+  collectionType: string;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
@@ -554,6 +596,7 @@ export type ActiveTab =
   | 'iptv'
   | 'vod'
   | 'torbox'
+  | 'jellyfin'
   | 'addon'
   | 'api'
   | 'integration'

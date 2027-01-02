@@ -12,6 +12,7 @@ import {
   PlugZap,
   Plus,
   Puzzle,
+  Server,
   Settings,
   SlidersHorizontal,
   Sparkles,
@@ -53,6 +54,7 @@ import { IptvView } from './components/views/IptvView';
 import { VodView } from './components/views/VodView';
 import { TorboxView } from './components/views/TorboxView';
 import { GeneratorView } from './components/views/GeneratorView';
+import { JellyfinView } from './components/views/JellyfinView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
 import { SettingsView } from './components/views/SettingsView';
@@ -68,6 +70,7 @@ const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashbo
   { id: 'iptv', label: 'IPTV', icon: Tv },
   { id: 'vod', label: 'VOD', icon: Clapperboard },
   { id: 'torbox', label: 'TorBox', icon: Cloud },
+  { id: 'jellyfin', label: 'Jellyfin', icon: Server },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -738,6 +741,13 @@ function AdminApp() {
 
           {activeTab === 'torbox' && (
             <TorboxView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'jellyfin' && (
+            <JellyfinView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
               onToast={showToast}
             />

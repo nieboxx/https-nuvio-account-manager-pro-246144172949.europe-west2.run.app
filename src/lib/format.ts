@@ -156,6 +156,12 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Usunięto duplikaty z TorBox';
     case 'TORBOX_LIST_LOCK_UPDATED':
       return 'Zmieniono blokadę czasową listy TorBox';
+    case 'JELLYFIN_SERVER_CREATED':
+      return 'Dodano serwer Jellyfin';
+    case 'JELLYFIN_SERVER_UPDATED':
+      return 'Zaktualizowano serwer Jellyfin';
+    case 'JELLYFIN_SERVER_DELETED':
+      return 'Usunięto serwer Jellyfin';
     default:
       return eventType;
   }

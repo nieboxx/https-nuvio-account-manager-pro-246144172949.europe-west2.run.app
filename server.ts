@@ -125,6 +125,17 @@ import {
   saveTorboxListLock,
 } from './server/services/torboxLockService.ts';
 import {
+  clearJellyfinCache,
+  encryptJellyfinSecret,
+  fetchJellyfinServerPreview,
+  loadJellyfinServers,
+  normalizeJellyfinBaseUrl,
+  probeJellyfinPublicInfo,
+  saveJellyfinServers,
+  toPublicJellyfinServer,
+  type StoredJellyfinServer,
+} from './server/services/jellyfinService.ts';
+import {
   generateAddonToken,
   generateApiKey,
   hashPassword,
@@ -2646,6 +2657,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       tmdbManifestUrl: `${baseUrl}/addon/${rawToken}/tmdb/manifest.json`,
       torboxManifestUrl: `${baseUrl}/addon/${rawToken}/torbox/manifest.json`,
       torboxM3uUrl: `${baseUrl}/addon/${rawToken}/torbox/playlist.m3u`,
+      jellyfinM3uUrl: `${baseUrl}/addon/${rawToken}/jellyfin/playlist.m3u`,
       debridlinkManifestUrl: `${baseUrl}/addon/${rawToken}/debridlink/manifest.json`,
       webdavManifestUrl: `${baseUrl}/addon/${rawToken}/webdav/manifest.json`,
       subtitlesManifestUrl: `${baseUrl}/addon/${rawToken}/subtitles/manifest.json`,
@@ -5487,6 +5499,287 @@ app.get('/api/generator/export.csv', requireAdmin, async (_req: AuthRequest, res
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
     res.setHeader('Content-Disposition', `attachment; filename="nuvio-generator-pro-${dateStamp}.csv"`);
     res.send(csv);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin Jellyfin / AIOStreams Servers Management API
+// =========================================================
+app.get('/api/jellyfin/servers', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const servers = await loadJellyfinServers(db);
+    res.json({
+      servers: servers.map(toPublicJellyfinServer),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/jellyfin/servers', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+    const name = String(body.name || '').trim().slice(0, 80);
+    const rawUrl = String(body.baseUrl || '').trim();
+    const username = String(body.username || '').trim().slice(0, 160);
+    const password = typeof body.password === 'string' ? body.password.slice(0, 300) : '';
+    const accessToken = typeof body.accessToken === 'string' ? body.accessToken.trim().slice(0, 400) : '';
+    const userId = String(body.userId || '').trim().slice(0, 120);
+    const includeLiveTv = body.includeLiveTv !== false;
+    const includeMovies = body.includeMovies !== false;
+    const includeSeries = body.includeSeries !== false;
+    const isEnabled = body.isEnabled !== false;
+
+    if (name.length < 2) {
+      res.status(400).json({ error: 'Nazwa serwera musi mieć co najmniej 2 znaki.' });
+      return;
+    }
+    const norm = normalizeJellyfinBaseUrl(rawUrl);
+    if (!norm.valid || !norm.baseUrl) {
+      res.status(400).json({ error: norm.reason || 'Nieprawidłowy adres serwera Jellyfin.' });
+      return;
+    }
+
+    const probe = await probeJellyfinPublicInfo(norm.baseUrl);
+    if (!probe.ok) {
+      res.status(400).json({ error: probe.error || 'Serwer nie odpowiada jako Jellyfin API.' });
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    const newServer: StoredJellyfinServer = {
+      id: crypto.randomUUID(),
+      name,
+      baseUrl: norm.baseUrl,
+      username,
+      passwordEnc: password ? encryptJellyfinSecret(password) : '',
+      accessTokenEnc: accessToken ? encryptJellyfinSecret(accessToken) : '',
+      userId,
+      serverName: probe.serverName || name,
+      serverVersion: probe.serverVersion || '',
+      productName: probe.productName || 'Jellyfin Server',
+      includeLiveTv,
+      includeMovies,
+      includeSeries,
+      isEnabled,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    let previewCounts: { live: number; movie: number; series: number; total: number } | null = null;
+    let authWarning: string | null = null;
+    if (newServer.accessTokenEnc || (newServer.username && newServer.passwordEnc)) {
+      const preview = await fetchJellyfinServerPreview(newServer, true);
+      if (!preview.ok) {
+        res.status(400).json({
+          error: preview.error || 'Połączono z serwerem, ale logowanie nie powiodło się.',
+        });
+        return;
+      }
+      previewCounts = preview.counts;
+    } else {
+      authWarning = 'Serwer zapisany i zweryfikowany. Uzupełnij login i hasło (lub token API), aby wygenerować listę IPTV.';
+    }
+
+    const existing = await loadJellyfinServers(db);
+    await saveJellyfinServers(db, [...existing, newServer], getActor(req));
+    await createAuditLog(db, {
+      eventType: 'JELLYFIN_SERVER_CREATED',
+      actor: getActor(req),
+      summary: `Dodano serwer Jellyfin „${name}”.`,
+      details: { serverId: newServer.id, host: toPublicJellyfinServer(newServer).host },
+    });
+
+    res.status(201).json({
+      server: toPublicJellyfinServer(newServer),
+      probe,
+      counts: previewCounts,
+      authWarning,
+      serverTime: nowIso,
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/jellyfin/servers/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadJellyfinServers(db);
+    const idx = servers.findIndex((s) => s.id === targetId);
+    if (idx === -1) {
+      res.status(404).json({ error: 'Serwer Jellyfin nie został znaleziony.' });
+      return;
+    }
+    const existing = servers[idx]!;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+
+    const nextBaseUrl =
+      typeof body.baseUrl === 'string' && body.baseUrl.trim()
+        ? (() => {
+            const norm = normalizeJellyfinBaseUrl(body.baseUrl);
+            if (!norm.valid || !norm.baseUrl) {
+              throw Object.assign(new Error(norm.reason || 'Nieprawidłowy adres URL.'), { statusCode: 400 });
+            }
+            return norm.baseUrl;
+          })()
+        : existing.baseUrl;
+
+    const updated: StoredJellyfinServer = {
+      ...existing,
+      name:
+        typeof body.name === 'string' && body.name.trim().length >= 2
+          ? body.name.trim().slice(0, 80)
+          : existing.name,
+      baseUrl: nextBaseUrl,
+      username: typeof body.username === 'string' ? body.username.trim().slice(0, 160) : existing.username,
+      passwordEnc:
+        typeof body.password === 'string' && body.password.length > 0
+          ? encryptJellyfinSecret(body.password.slice(0, 300))
+          : body.clearPassword === true
+            ? ''
+            : existing.passwordEnc,
+      accessTokenEnc:
+        typeof body.accessToken === 'string' && body.accessToken.trim().length > 0
+          ? encryptJellyfinSecret(body.accessToken.trim().slice(0, 400))
+          : body.clearAccessToken === true
+            ? ''
+            : existing.accessTokenEnc,
+      userId: typeof body.userId === 'string' ? body.userId.trim().slice(0, 120) : existing.userId,
+      includeLiveTv: typeof body.includeLiveTv === 'boolean' ? body.includeLiveTv : existing.includeLiveTv,
+      includeMovies: typeof body.includeMovies === 'boolean' ? body.includeMovies : existing.includeMovies,
+      includeSeries: typeof body.includeSeries === 'boolean' ? body.includeSeries : existing.includeSeries,
+      isEnabled: typeof body.isEnabled === 'boolean' ? body.isEnabled : existing.isEnabled,
+      updatedAt: new Date().toISOString(),
+    };
+
+    const nextList = [...servers];
+    nextList[idx] = updated;
+    await saveJellyfinServers(db, nextList, getActor(req));
+    clearJellyfinCache(updated.id);
+
+    await createAuditLog(db, {
+      eventType: 'JELLYFIN_SERVER_UPDATED',
+      actor: getActor(req),
+      summary: `Zaktualizowano serwer Jellyfin „${updated.name}”.`,
+      details: { serverId: updated.id },
+    });
+
+    res.json({
+      server: toPublicJellyfinServer(updated),
+      serverTime: updated.updatedAt,
+    });
+  } catch (err) {
+    const statusCode = (err as { statusCode?: number }).statusCode;
+    if (statusCode === 400) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Nieprawidłowe dane.' });
+      return;
+    }
+    next(err);
+  }
+});
+
+app.post('/api/jellyfin/servers/:id/test', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadJellyfinServers(db);
+    const server = servers.find((s) => s.id === targetId);
+    if (!server) {
+      res.status(404).json({ error: 'Serwer Jellyfin nie został znaleziony.' });
+      return;
+    }
+
+    const probe = await probeJellyfinPublicInfo(server.baseUrl);
+    if (!probe.ok) {
+      res.status(400).json({ error: probe.error || 'Serwer nie odpowiada.' });
+      return;
+    }
+
+    if (!server.accessTokenEnc && !(server.username && server.passwordEnc)) {
+      res.json({
+        ok: true,
+        authenticated: false,
+        probe,
+        counts: { live: 0, movie: 0, series: 0, total: 0 },
+        message: 'Serwer działa! Uzupełnij login/hasło lub token API, aby pobrać kanały i listę IPTV.',
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const preview = await fetchJellyfinServerPreview(server, true);
+    if (!preview.ok) {
+      res.status(400).json({
+        error: preview.error || 'Połączenie działa, ale logowanie nie powiodło się.',
+      });
+      return;
+    }
+
+    res.json({
+      ok: true,
+      authenticated: true,
+      probe,
+      counts: preview.counts,
+      viewsCount: preview.views.length,
+      latencyMs: preview.latencyMs,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/jellyfin/servers/:id/items', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const refresh = req.query.refresh === '1' || req.query.refresh === 'true';
+    const servers = await loadJellyfinServers(db);
+    const server = servers.find((s) => s.id === targetId);
+    if (!server) {
+      res.status(404).json({ error: 'Serwer Jellyfin nie został znaleziony.' });
+      return;
+    }
+    const preview = await fetchJellyfinServerPreview(server, refresh);
+    if (!preview.ok) {
+      res.status(400).json({ error: preview.error || 'Nie udało się pobrać listy z serwera Jellyfin.' });
+      return;
+    }
+    res.json({
+      entries: preview.entries,
+      views: preview.views,
+      counts: preview.counts,
+      latencyMs: preview.latencyMs,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/jellyfin/servers/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const targetId = String(req.params.id || '');
+    const servers = await loadJellyfinServers(db);
+    const target = servers.find((s) => s.id === targetId);
+    if (!target) {
+      res.status(404).json({ error: 'Serwer Jellyfin nie został znaleziony.' });
+      return;
+    }
+    const nextList = servers.filter((s) => s.id !== targetId);
+    await saveJellyfinServers(db, nextList, getActor(req));
+    clearJellyfinCache(targetId);
+
+    await createAuditLog(db, {
+      eventType: 'JELLYFIN_SERVER_DELETED',
+      actor: getActor(req),
+      summary: `Usunięto serwer Jellyfin „${target.name}”.`,
+      details: { serverId: target.id },
+    });
+
+    res.json({ ok: true, serverTime: new Date().toISOString() });
   } catch (err) {
     next(err);
   }

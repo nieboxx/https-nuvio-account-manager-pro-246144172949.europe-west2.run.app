@@ -455,6 +455,7 @@ export const api = {
       tmdbManifestUrl?: string;
       torboxManifestUrl?: string;
       torboxM3uUrl?: string;
+      jellyfinM3uUrl?: string;
       debridlinkManifestUrl?: string;
       webdavManifestUrl?: string;
       subtitlesManifestUrl?: string;
@@ -1442,6 +1443,81 @@ export const api = {
   deleteWebdavServer: (id: string) =>
     request<{ ok: boolean; serverTime: string }>(
       `/api/webdav/servers/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  // Jellyfin / AIOStreams -> IPTV M3U
+  getJellyfinServers: () =>
+    request<{ servers: import('../types').JellyfinServer[]; serverTime: string }>('/api/jellyfin/servers'),
+
+  createJellyfinServer: (payload: {
+    name: string;
+    baseUrl: string;
+    username?: string;
+    password?: string;
+    accessToken?: string;
+    userId?: string;
+    includeLiveTv?: boolean;
+    includeMovies?: boolean;
+    includeSeries?: boolean;
+    isEnabled?: boolean;
+  }) =>
+    request<{
+      server: import('../types').JellyfinServer;
+      counts: { live: number; movie: number; series: number; total: number } | null;
+      authWarning: string | null;
+      serverTime: string;
+    }>('/api/jellyfin/servers', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  updateJellyfinServer: (
+    id: string,
+    payload: {
+      name?: string;
+      baseUrl?: string;
+      username?: string;
+      password?: string;
+      accessToken?: string;
+      userId?: string;
+      includeLiveTv?: boolean;
+      includeMovies?: boolean;
+      includeSeries?: boolean;
+      isEnabled?: boolean;
+    },
+  ) =>
+    request<{ server: import('../types').JellyfinServer; serverTime: string }>(
+      `/api/jellyfin/servers/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  testJellyfinServer: (id: string) =>
+    request<{
+      ok: boolean;
+      authenticated: boolean;
+      counts: { live: number; movie: number; series: number; total: number };
+      viewsCount?: number;
+      latencyMs?: number;
+      message?: string;
+      serverTime: string;
+    }>(`/api/jellyfin/servers/${encodeURIComponent(id)}/test`, { method: 'POST' }),
+
+  getJellyfinServerItems: (id: string, refresh = false) =>
+    request<{
+      entries: import('../types').JellyfinMediaEntry[];
+      views: import('../types').JellyfinViewInfo[];
+      counts: { live: number; movie: number; series: number; total: number };
+      latencyMs: number;
+      serverTime: string;
+    }>(`/api/jellyfin/servers/${encodeURIComponent(id)}/items${refresh ? '?refresh=1' : ''}`),
+
+  deleteJellyfinServer: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/jellyfin/servers/${encodeURIComponent(id)}`,
       { method: 'DELETE' },
     ),
 };
