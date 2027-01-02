@@ -135,6 +135,7 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
   }>({ Filmy: 0, Seriale: 0, Inne: 0, total: 0, dedupedCount: 0 });
   const [m3uCategory, setM3uCategory] = useState<'all' | 'Filmy' | 'Seriale' | 'Inne'>('all');
   const [m3uDedupe, setM3uDedupe] = useState(true);
+  const [m3uCleanTitles, setM3uCleanTitles] = useState(true);
   const [autoRefreshMinutes, setAutoRefreshMinutes] = useState<number>(5);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
   const [refreshingPosters, setRefreshingPosters] = useState(false);
@@ -472,6 +473,7 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
       const m3uParams = new URLSearchParams();
       if (m3uCategory !== 'all') m3uParams.set('category', m3uCategory);
       if (!m3uDedupe) m3uParams.set('dedupe', 'false');
+      if (!m3uCleanTitles) m3uParams.set('cleanTitles', 'false');
       const m3uQs = m3uParams.toString();
       const categoryM3u = m3uQs ? `${baseM3u}?${m3uQs}` : baseM3u;
       setGeneratedModal({
@@ -715,15 +717,26 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1D2E4E]">
-          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={m3uDedupe}
-              onChange={(e) => setM3uDedupe(e.target.checked)}
-              className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
-            />
-            Ukryj powtarzające się filmy na liście M3U (zostaw najlepszą jakość / PL)
-          </label>
+          <div className="flex flex-col sm:flex-row sm:items-center gap-3">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={m3uDedupe}
+                onChange={(e) => setM3uDedupe(e.target.checked)}
+                className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
+              />
+              Ukryj powtarzające się filmy na liście M3U (zostaw najlepszą jakość / PL)
+            </label>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={m3uCleanTitles}
+                onChange={(e) => setM3uCleanTitles(e.target.checked)}
+                className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
+              />
+              Czyste tytuły filmów bez dopisków (bez 1080p, WEB-DL, [LEKTOR])
+            </label>
+          </div>
           <button
             type="button"
             disabled={refreshingPosters || !status?.configured}
@@ -1221,7 +1234,9 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
                 className="px-5 py-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
               >
                 <div className="min-w-0 space-y-1">
-                  <div className="text-xs font-semibold text-[#E6ECF5] break-all">{item.name}</div>
+                  <div className="text-xs font-semibold text-[#E6ECF5] break-words">
+                    {item.displayTitle || item.name}
+                  </div>
                   <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-400">
                     <span className={`font-semibold ${polishColorClass(item.polishTag)}`}>{item.polishLabel}</span>
                     <span>{item.qualityLabel}</span>

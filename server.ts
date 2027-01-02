@@ -111,6 +111,7 @@ import {
 import {
   addTorboxMagnet,
   buildTorboxM3uPlaylist,
+  cleanDisplayTitleWithoutTags,
   deleteTorboxTorrent,
   findTorboxDuplicates,
   getTorboxAccountStatus,
@@ -4805,7 +4806,10 @@ app.get('/api/torbox/library', requireAdmin, async (req: AuthRequest, res, next)
 
     res.json({
       configured: true,
-      items: filtered,
+      items: filtered.map((item) => ({
+        ...item,
+        displayTitle: cleanDisplayTitleWithoutTags(item.name) || item.name,
+      })),
       total: allItems.length,
       plCount: allItems.filter((i) => i.polishTag !== 'none').length,
       serverTime: new Date().toISOString(),

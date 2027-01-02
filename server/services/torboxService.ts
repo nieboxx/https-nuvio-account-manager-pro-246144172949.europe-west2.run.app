@@ -1,3 +1,5 @@
+import { parseReleaseTitleForTmdb } from './tmdbService.ts';
+
 export type PolishTag = 'lektor' | 'dubbing' | 'napisy' | 'pl' | 'none';
 
 export interface TorboxAccountStatus {
@@ -903,6 +905,18 @@ function cleanM3uDisplayTitle(raw: string): string {
     .slice(0, 140);
 }
 
+export function cleanDisplayTitleWithoutTags(raw: string): string {
+  const cleaned = cleanM3uDisplayTitle(raw);
+  if (!cleaned) return '';
+  const parsed = parseReleaseTitleForTmdb(cleaned).title.trim();
+  const base = parsed.includes(' / ') ? parsed.split(' / ')[0]!.trim() : parsed;
+  return (base || cleaned)
+    .replace(/\s*[-–—:,|]+\s*$/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
+}
+
 export function classifyTorboxCategory(
   item: TorboxTorrentItem,
   file?: TorboxFileEntry,
@@ -1044,7 +1058,9 @@ export function buildTorboxM3uPlaylist(
   options?: {
     category?: TorboxM3uCategory | 'all';
     postersByTorrentId?: Record<number, string>;
+    titlesByTorrentId?: Record<number, string>;
     dedupe?: boolean;
+    cleanTitles?: boolean;
   },
 ): {
   m3u: string;
@@ -1052,7 +1068,9 @@ export function buildTorboxM3uPlaylist(
 } {
   const filterCategory = options?.category && options.category !== 'all' ? options.category : null;
   const posters = options?.postersByTorrentId;
+  const officialTitles = options?.titlesByTorrentId;
   const shouldDedupe = options?.dedupe !== false;
+  const useCleanTitles = options?.cleanTitles !== false;
   const counts = { Filmy: 0, Seriale: 0, Inne: 0, total: 0, dedupedCount: 0 };
   const rawEntries: Array<{
     category: TorboxM3uCategory;
@@ -1069,20 +1087,40 @@ export function buildTorboxM3uPlaylist(
     const usableFiles = item.videoFiles.filter((vf) => !SAMPLE_FILE_RE.test(vf.shortName));
     if (usableFiles.length === 0) continue;
     const itemLogo = posters?.[item.id] || '';
+    const officialTitle = officialTitles?.[item.id]?.trim() || '';
 
     for (const vf of usableFiles) {
       const category = classifyTorboxCategory(item, vf);
-      const baseTitle =
-        usableFiles.length === 1
-          ? cleanM3uDisplayTitle(item.name || vf.shortName)
-          : cleanM3uDisplayTitle(vf.shortName || item.name);
       const episodeBadge =
         vf.season !== null && vf.episode !== null
           ? ` S${String(vf.season).padStart(2, '0')}E${String(vf.episode).padStart(2, '0')}`
           : '';
-      const hasEpisodeInTitle = /\bs\d{1,2}\s*e\d{1,3}\b/i.test(baseTitle);
-      const plBadge = vf.polishTag !== 'none' ? ` [${vf.polishTag.toUpperCase()}]` : '';
-      const title = `${baseTitle}${hasEpisodeInTitle ? '' : episodeBadge}${plBadge}`.trim();
+
+      let title: string;
+      if (useCleanTitles) {
+        if (officialTitle) {
+          const hasEp = /\bs\d{1,2}\s*e\d{1,3}\b/i.test(officialTitle);
+          title = `${officialTitle}${hasEp ? '' : episodeBadge}`.trim();
+        } else {
+          const rawForTitle =
+            usableFiles.length === 1
+              ? item.name || vf.shortName
+              : episodeBadge
+                ? item.name || vf.shortName
+                : vf.shortName || item.name;
+          const cleanBase = cleanDisplayTitleWithoutTags(rawForTitle);
+          const hasEp = /\bs\d{1,2}\s*e\d{1,3}\b/i.test(cleanBase);
+          title = `${cleanBase}${hasEp ? '' : episodeBadge}`.trim();
+        }
+      } else {
+        const baseTitle =
+          usableFiles.length === 1
+            ? cleanM3uDisplayTitle(item.name || vf.shortName)
+            : cleanM3uDisplayTitle(vf.shortName || item.name);
+        const hasEpisodeInTitle = /\bs\d{1,2}\s*e\d{1,3}\b/i.test(baseTitle);
+        const plBadge = vf.polishTag !== 'none' ? ` [${vf.polishTag.toUpperCase()}]` : '';
+        title = `${baseTitle}${hasEpisodeInTitle ? '' : episodeBadge}${plBadge}`.trim();
+      }
 
       const dedupeSource =
         usableFiles.length === 1 ? item.name || vf.shortName : `${vf.shortName}${episodeBadge}`;

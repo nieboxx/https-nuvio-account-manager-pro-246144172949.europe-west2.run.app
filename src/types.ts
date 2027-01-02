@@ -402,6 +402,7 @@ export interface TorboxTorrentItem {
   id: number;
   hash: string;
   name: string;
+  displayTitle?: string;
   sizeBytes: number;
   downloadState: string;
   downloadFinished: boolean;

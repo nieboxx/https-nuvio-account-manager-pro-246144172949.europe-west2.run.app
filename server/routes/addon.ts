@@ -69,6 +69,7 @@ import {
 } from '../services/tmdbService.ts';
 import {
   buildTorboxM3uPlaylist,
+  cleanDisplayTitleWithoutTags,
   formatBytesPl,
   getTorboxLibrary,
   getTorboxStreamRedirectUrl,
@@ -328,7 +329,7 @@ function isSafePathSegment(segment: string): boolean {
   return true;
 }
 
-const torboxM3uPosterCache = new Map<string, { url: string; expiresAt: number }>();
+const torboxM3uPosterCache = new Map<string, { url: string; title: string; expiresAt: number }>();
 const MAX_TORBOX_POSTER_CACHE = 800;
 
 export function clearTorboxM3uPosterCache(): void {
@@ -340,10 +341,12 @@ export async function resolveTorboxM3uPosters(
   fallbackPosterUrl: string,
 ): Promise<{
   posters: Record<number, string>;
+  titles: Record<number, string>;
   matchedCount: number;
   eligibleCount: number;
 }> {
   const posters: Record<number, string> = {};
+  const titles: Record<number, string> = {};
   const now = Date.now();
   const pending: TorboxTorrentItem[] = [];
   let eligibleCount = 0;
@@ -358,6 +361,7 @@ export async function resolveTorboxM3uPosters(
     if (cached && cached.expiresAt > now) {
       if (cached.url) matchedCount += 1;
       posters[item.id] = cached.url || fallbackPosterUrl;
+      if (cached.title) titles[item.id] = cached.title;
     } else {
       pending.push(item);
     }
@@ -377,16 +381,19 @@ export async function resolveTorboxM3uPosters(
           match = await findTmdbMatchForRelease(firstVideo).catch(() => null);
         }
         const posterUrl = match?.poster || '';
+        const cleanTitle = match?.name?.trim() || '';
         if (torboxM3uPosterCache.size >= MAX_TORBOX_POSTER_CACHE) {
           const oldest = torboxM3uPosterCache.keys().next().value;
           if (oldest !== undefined) torboxM3uPosterCache.delete(oldest);
         }
         torboxM3uPosterCache.set(cacheKey, {
           url: posterUrl,
-          expiresAt: Date.now() + (posterUrl ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000),
+          title: cleanTitle,
+          expiresAt: Date.now() + (posterUrl || cleanTitle ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000),
         });
         if (posterUrl) matchedCount += 1;
         posters[item.id] = posterUrl || fallbackPosterUrl;
+        if (cleanTitle) titles[item.id] = cleanTitle;
       }),
     );
   }
@@ -395,7 +402,7 @@ export async function resolveTorboxM3uPosters(
     posters[item.id] = fallbackPosterUrl;
   }
 
-  return { posters, matchedCount, eligibleCount };
+  return { posters, titles, matchedCount, eligibleCount };
 }
 
 export async function resolveSavedAddonPublicUrl(db: AppDatabase): Promise<string | null> {
@@ -2597,7 +2604,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     const meta: Record<string, unknown> = {
       id: metaId,
       type: 'other',
-      name: item.name,
+      name: cleanDisplayTitleWithoutTags(item.name) || item.name,
       poster: `${baseUrl}/addon/poster-active.png`,
       background: `${baseUrl}/addon/banner.png`,
       description: [
@@ -2916,6 +2923,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
           ? rawCategory
           : 'all';
       const dedupe = req.query.dedupe !== 'false';
+      const cleanTitles = req.query.cleanTitles !== 'false';
       const forceRefresh = req.query.refresh === 'true';
       const token = String(req.params.token || '');
 
@@ -2924,7 +2932,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         getTorboxLibrary(forceRefresh),
       ]);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
-      const { posters: postersByTorrentId, matchedCount } = await resolveTorboxM3uPosters(
+      const {
+        posters: postersByTorrentId,
+        titles: titlesByTorrentId,
+        matchedCount,
+      } = await resolveTorboxM3uPosters(
         items,
         `${baseUrl}/addon/poster-active.png`,
       );
@@ -2932,7 +2944,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         items,
         (torrentId, fileId) =>
           `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play/${torrentId}/${fileId}`,
-        { category, postersByTorrentId, dedupe },
+        { category, postersByTorrentId, titlesByTorrentId, dedupe, cleanTitles },
       );
 
       res.setHeader('Cache-Control', 'no-store');
