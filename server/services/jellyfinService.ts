@@ -7,7 +7,7 @@ import { validateExternalMediaUrl } from '../security.ts';
 export const JELLYFIN_SETTINGS_ID = 'jellyfin_servers';
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
 const MAX_REDIRECTS = 3;
-const CACHE_TTL_MS = 2 * 60 * 1000;
+const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 60;
 const REQUEST_TIMEOUT_MS = 12_000;
 
@@ -500,6 +500,7 @@ interface RawJellyfinItem {
   ChannelNumber?: string;
   ProductionYear?: number;
   SeriesName?: string;
+  SeriesId?: string;
   ParentIndexNumber?: number;
   IndexNumber?: number;
   ImageTags?: Record<string, string>;
@@ -592,64 +593,196 @@ export async function fetchJellyfinServerPreview(
     }
   }
 
-  const maxLibraryItems = 300;
-  if (server.includeMovies || server.includeSeries) {
-    const includeTypes: string[] = [];
-    if (server.includeMovies) includeTypes.push('Movie');
-    if (server.includeSeries) includeTypes.push('Episode');
-    const typesParam = includeTypes.join(',');
+  const MAX_TOTAL_ENTRIES = 2000;
+  const discoveredSeries: Array<{
+    id: string;
+    name: string;
+    groupTitle: string;
+    hasImage: boolean;
+    year: string;
+  }> = [];
+  const seenSeriesIds = new Set<string>();
+  const seriesWithEpisodes = new Set<string>();
 
+  const pushSeriesCandidate = (item: RawJellyfinItem, groupTitle: string) => {
+    const id = String(item.Id || '').trim();
+    const name = String(item.Name || '').trim();
+    if (!id || !name || seenSeriesIds.has(id)) return;
+    seenSeriesIds.add(id);
+    discoveredSeries.push({
+      id,
+      name,
+      groupTitle: groupTitle || 'Seriale',
+      hasImage: Boolean(item.ImageTags?.Primary),
+      year: item.ProductionYear ? String(item.ProductionYear) : '',
+    });
+  };
+
+  const pushMovieOrEpisode = (item: RawJellyfinItem, groupTitle: string) => {
+    if (entries.length >= MAX_TOTAL_ENTRIES) return;
+    const id = String(item.Id || '').trim();
+    const rawTitle = String(item.Name || '').trim();
+    if (!id || !rawTitle) return;
+
+    if (item.Type === 'Series') {
+      if (server.includeSeries) {
+        pushSeriesCandidate(item, groupTitle);
+      }
+      return;
+    }
+
+    const isEpisode = item.Type === 'Episode';
+    const isMovie = item.Type === 'Movie';
+    if (!isEpisode && !isMovie) return;
+    if (isMovie && !server.includeMovies) return;
+    if (isEpisode && !server.includeSeries) return;
+
+    const seasonNum = typeof item.ParentIndexNumber === 'number' ? item.ParentIndexNumber : null;
+    const epNum = typeof item.IndexNumber === 'number' ? item.IndexNumber : null;
+    const seriesName = item.SeriesName ? String(item.SeriesName).trim() : '';
+    const epBadge =
+      isEpisode && seasonNum !== null && epNum !== null
+        ? ` S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
+        : '';
+    const displayTitle = isEpisode && seriesName ? `${seriesName}${epBadge}` : rawTitle;
+
+    if (isEpisode && item.SeriesId) {
+      seriesWithEpisodes.add(String(item.SeriesId));
+    }
+
+    pushEntry({
+      id,
+      serverId: server.id,
+      serverName: server.name,
+      kind: isEpisode ? 'series' : 'movie',
+      title: displayTitle,
+      groupTitle: groupTitle || (isEpisode ? 'Seriale' : 'Filmy'),
+      channelNumber: '',
+      hasImage: Boolean(item.ImageTags?.Primary),
+      year: item.ProductionYear ? String(item.ProductionYear) : '',
+      seriesName,
+      seasonNumber: seasonNum,
+      episodeNumber: epNum,
+    });
+  };
+
+  if (server.includeMovies || server.includeSeries) {
     const targetViews = views.filter((v) => {
       const ct = v.collectionType.toLowerCase();
       if (ct === 'livetv' || ct === 'music' || ct === 'books' || ct === 'photos') return false;
       return true;
     });
 
-    const perViewLimit = targetViews.length > 0 ? Math.max(40, Math.floor(maxLibraryItems / targetViews.length)) : 120;
-
-    if (targetViews.length > 0) {
-      const viewBatches = await Promise.all(
-        targetViews.slice(0, 8).map(async (view) => {
-          const url = `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?ParentId=${encodeURIComponent(view.id)}&IncludeItemTypes=${encodeURIComponent(typesParam)}&Recursive=true&Limit=${perViewLimit}&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,SeriesName,ParentIndexNumber,IndexNumber`;
-          const res = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(url, { headers });
-          return { view, items: res.ok && Array.isArray(res.data?.Items) ? res.data.Items : [] };
-        }),
-      );
-
-      for (const batch of viewBatches) {
-        for (const item of batch.items) {
-          if (entries.length >= 800) break;
-          const id = String(item.Id || '').trim();
-          const rawTitle = String(item.Name || '').trim();
-          if (!id || !rawTitle) continue;
-          const isEpisode = item.Type === 'Episode';
-          const isMovie = item.Type === 'Movie';
-          if (!isEpisode && !isMovie) continue;
-
-          const seasonNum = typeof item.ParentIndexNumber === 'number' ? item.ParentIndexNumber : null;
-          const epNum = typeof item.IndexNumber === 'number' ? item.IndexNumber : null;
-          const seriesName = item.SeriesName ? String(item.SeriesName).trim() : '';
-          const epBadge =
-            isEpisode && seasonNum !== null && epNum !== null
-              ? ` S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
-              : '';
-          const displayTitle = isEpisode && seriesName ? `${seriesName}${epBadge}` : rawTitle;
-
-          pushEntry({
-            id,
-            serverId: server.id,
-            serverName: server.name,
-            kind: isEpisode ? 'series' : 'movie',
-            title: displayTitle,
-            groupTitle: batch.view.name || (isEpisode ? 'Seriale' : 'Filmy'),
-            channelNumber: '',
-            hasImage: Boolean(item.ImageTags?.Primary),
-            year: item.ProductionYear ? String(item.ProductionYear) : '',
-            seriesName,
-            seasonNumber: seasonNum,
-            episodeNumber: epNum,
-          });
+    const viewBatches = await Promise.all(
+      targetViews.slice(0, 20).map(async (view) => {
+        const ct = view.collectionType.toLowerCase();
+        const includeTypes: string[] = [];
+        if (ct === 'movies') {
+          if (server.includeMovies) includeTypes.push('Movie');
+        } else if (ct === 'tvshows') {
+          if (server.includeSeries) includeTypes.push('Series');
+        } else {
+          if (server.includeMovies) includeTypes.push('Movie');
+          if (server.includeSeries) includeTypes.push('Series');
         }
+        if (includeTypes.length === 0) return { view, items: [] as RawJellyfinItem[] };
+
+        const url = `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?ParentId=${encodeURIComponent(view.id)}&IncludeItemTypes=${encodeURIComponent(includeTypes.join(','))}&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,SeriesName,ParentIndexNumber,IndexNumber`;
+        const res = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(url, { headers });
+        return { view, items: res.ok && Array.isArray(res.data?.Items) ? res.data.Items : [] };
+      }),
+    );
+
+    for (const batch of viewBatches) {
+      for (const item of batch.items) {
+        pushMovieOrEpisode(item, batch.view.name);
+      }
+    }
+
+    // Fallback global queries for servers whose Views don't enumerate all items
+    const movieCountSoFar = entries.filter((e) => e.kind === 'movie').length;
+    if (server.includeMovies && movieCountSoFar < 40) {
+      const globalMovies = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+        `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Movie&Recursive=true&Limit=250&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear`,
+        { headers },
+      );
+      if (globalMovies.ok && Array.isArray(globalMovies.data?.Items)) {
+        for (const item of globalMovies.data.Items) {
+          pushMovieOrEpisode(item, 'Filmy');
+        }
+      }
+    }
+
+    if (server.includeSeries) {
+      // Also check direct Episode listings (works on standard Jellyfin servers)
+      const directEps = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+        `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Episode&Recursive=true&Limit=150&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,SeriesName,SeriesId,ParentIndexNumber,IndexNumber`,
+        { headers },
+      );
+      if (directEps.ok && Array.isArray(directEps.data?.Items)) {
+        for (const item of directEps.data.Items) {
+          pushMovieOrEpisode(item, 'Seriale');
+        }
+      }
+
+      // Global Series discovery if view queries returned no series
+      if (discoveredSeries.length === 0) {
+        const globalSeries = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+          `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Series&Recursive=true&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear`,
+          { headers },
+        );
+        if (globalSeries.ok && Array.isArray(globalSeries.data?.Items)) {
+          for (const item of globalSeries.data.Items) {
+            pushSeriesCandidate(item, 'Seriale');
+          }
+        }
+      }
+
+      // Expand Series -> Episodes (crucial for AIOStreams virtual Jellyfin layer)
+      const seriesToExpand = discoveredSeries
+        .filter((s) => !seriesWithEpisodes.has(s.id))
+        .slice(0, 40);
+      const batchSize = 6;
+      for (let i = 0; i < seriesToExpand.length; i += batchSize) {
+        if (entries.length >= MAX_TOTAL_ENTRIES) break;
+        const batch = seriesToExpand.slice(i, i + batchSize);
+        await Promise.all(
+          batch.map(async (show) => {
+            const epRes = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
+              `${server.baseUrl}/Shows/${encodeURIComponent(show.id)}/Episodes?UserId=${encodeURIComponent(auth.userId!)}&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,ParentIndexNumber,IndexNumber,SeriesName`,
+              { headers, timeoutMs: 8_000 },
+            );
+            const eps = epRes.ok && Array.isArray(epRes.data?.Items) ? epRes.data.Items : [];
+            for (const ep of eps) {
+              if (entries.length >= MAX_TOTAL_ENTRIES) break;
+              const epId = String(ep.Id || '').trim();
+              if (!epId) continue;
+              const seasonNum = typeof ep.ParentIndexNumber === 'number' ? ep.ParentIndexNumber : null;
+              const epNum = typeof ep.IndexNumber === 'number' ? ep.IndexNumber : null;
+              const epBadge =
+                seasonNum !== null && epNum !== null
+                  ? ` S${String(seasonNum).padStart(2, '0')}E${String(epNum).padStart(2, '0')}`
+                  : ep.Name
+                    ? ` - ${String(ep.Name).trim()}`
+                    : '';
+              const showTitle = (ep.SeriesName ? String(ep.SeriesName).trim() : '') || show.name;
+              pushEntry({
+                id: epId,
+                serverId: server.id,
+                serverName: server.name,
+                kind: 'series',
+                title: `${showTitle}${epBadge}`.trim(),
+                groupTitle: show.groupTitle || 'Seriale',
+                channelNumber: '',
+                hasImage: Boolean(ep.ImageTags?.Primary),
+                year: show.year,
+                seriesName: showTitle,
+                seasonNumber: seasonNum,
+                episodeNumber: epNum,
+              });
+            }
+          }),
+        );
       }
     }
   }

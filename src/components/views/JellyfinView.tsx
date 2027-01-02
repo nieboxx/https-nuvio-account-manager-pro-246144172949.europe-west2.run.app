@@ -69,6 +69,7 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
     total: number;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
+  const [previewFilter, setPreviewFilter] = useState<'all' | 'live' | 'movie' | 'series'>('all');
 
   // M3U link generator
   const [m3uScope, setM3uScope] = useState<M3uScope>('all');
@@ -648,29 +649,58 @@ export function JellyfinView({ onCreateAccount, onToast }: JellyfinViewProps) {
             </div>
           </div>
 
+          {previewCounts && !previewLoading && (
+            <div className="px-5 py-2.5 border-b border-[#1D2E4E] flex flex-wrap gap-2 bg-[#060A12]/50">
+              {[
+                { id: 'all' as const, label: `Wszystkie (${previewCounts.total})` },
+                { id: 'live' as const, label: `TV (${previewCounts.live})` },
+                { id: 'movie' as const, label: `Filmy (${previewCounts.movie})` },
+                { id: 'series' as const, label: `Seriale (${previewCounts.series})` },
+              ].map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setPreviewFilter(tab.id)}
+                  className={`px-2.5 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                    previewFilter === tab.id
+                      ? 'bg-[#2563EB] border-[#2563EB] text-white'
+                      : 'border-[#1D2E4E] text-slate-300 hover:bg-[#101A2E]'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
+
           {previewLoading ? (
             <div className="px-5 py-8 text-center text-xs text-slate-400">
-              Pobieranie kanałów i bibliotek z serwera Jellyfin...
+              Pobieranie kanałów, filmów i odcinków seriali z serwera Jellyfin...
             </div>
           ) : previewEntries.length === 0 ? (
             <div className="px-5 py-8 text-center text-xs text-slate-500">
-              Serwer nie zwrócił jeszcze żadnych kanałów TV ani filmów dla tego profilu.
+              Serwer nie zwrócił jeszcze żadnych kanałów TV, filmów ani seriali dla tego profilu.
             </div>
           ) : (
-            <div className="max-h-[360px] overflow-y-auto divide-y divide-[#1D2E4E]">
-              {previewEntries.slice(0, 120).map((entry) => (
-                <div key={`${entry.serverId}-${entry.id}`} className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs">
-                  <div className="min-w-0 flex items-center gap-2">
-                    {entry.kind === 'live' ? (
-                      <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
-                    ) : (
-                      <Film className="w-3.5 h-3.5 text-[#60A5FA] shrink-0" />
-                    )}
-                    <span className="font-medium text-[#E6ECF5] truncate">{entry.title}</span>
+            <div className="max-h-[400px] overflow-y-auto divide-y divide-[#1D2E4E]">
+              {previewEntries
+                .filter((e) => previewFilter === 'all' || e.kind === previewFilter)
+                .slice(0, 300)
+                .map((entry) => (
+                  <div key={`${entry.serverId}-${entry.id}`} className="px-5 py-2.5 flex items-center justify-between gap-3 text-xs">
+                    <div className="min-w-0 flex items-center gap-2">
+                      {entry.kind === 'live' ? (
+                        <Tv className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                      ) : entry.kind === 'series' ? (
+                        <Film className="w-3.5 h-3.5 text-violet-400 shrink-0" />
+                      ) : (
+                        <Film className="w-3.5 h-3.5 text-[#60A5FA] shrink-0" />
+                      )}
+                      <span className="font-medium text-[#E6ECF5] truncate">{entry.title}</span>
+                    </div>
+                    <span className="text-[11px] text-slate-400 shrink-0">{entry.groupTitle}</span>
                   </div>
-                  <span className="text-[11px] text-slate-400 shrink-0">{entry.groupTitle}</span>
-                </div>
-              ))}
+                ))}
             </div>
           )}
         </section>
