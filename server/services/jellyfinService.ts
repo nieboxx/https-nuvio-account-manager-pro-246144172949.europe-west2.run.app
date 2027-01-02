@@ -3,6 +3,7 @@ import { eq } from 'drizzle-orm';
 import type { AppDatabase } from '../../src/db/index.ts';
 import { appSettings } from '../../src/db/schema.ts';
 import { validateExternalMediaUrl } from '../security.ts';
+import { findTmdbMatchForRelease } from './tmdbService.ts';
 
 export const JELLYFIN_SETTINGS_ID = 'jellyfin_servers';
 const MAX_JSON_BYTES = 8 * 1024 * 1024;
@@ -760,13 +761,27 @@ export async function fetchJellyfinServerPreview(
 
       // Global Series discovery if view queries returned no series
       if (discoveredSeries.length === 0) {
-        const globalSeries = await fetchJsonSafe<{ Items?: RawJellyfinItem[] }>(
-          `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Series&Recursive=true&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear`,
-          { headers },
-        );
-        if (globalSeries.ok && Array.isArray(globalSeries.data?.Items)) {
-          for (const item of globalSeries.data.Items) {
-            pushSeriesCandidate(item, 'Seriale');
+        const globalUrls = [
+          `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items?IncludeItemTypes=Series&Recursive=true&Limit=60&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview`,
+          `${server.baseUrl}/Items?UserId=${encodeURIComponent(auth.userId!)}&IncludeItemTypes=Series&Recursive=true&Limit=80&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview`,
+          `${server.baseUrl}/Users/${encodeURIComponent(auth.userId!)}/Items/Latest?Limit=60&IncludeItemTypes=Series,Episode&EnableImages=true&Fields=PrimaryImageAspectRatio,ProductionYear,Overview`,
+        ];
+        for (const gUrl of globalUrls) {
+          if (discoveredSeries.length > 0) break;
+          const res = await fetchJsonSafe<{ Items?: RawJellyfinItem[] } | RawJellyfinItem[]>(gUrl, { headers });
+          const rawArr = Array.isArray(res.data)
+            ? res.data
+            : Array.isArray(res.data?.Items)
+              ? res.data.Items
+              : [];
+          if (res.ok && rawArr.length > 0) {
+            for (const item of rawArr) {
+              if (item.Type === 'Episode') {
+                pushMovieOrEpisode(item, 'Seriale');
+              } else {
+                pushSeriesCandidate(item, 'Seriale');
+              }
+            }
           }
         }
       }
@@ -865,6 +880,9 @@ export async function fetchJellyfinServerPreview(
         );
       }
 
+      // Enrich missing movie/series descriptions via TMDB (pl-PL) or free Cinemeta fallback
+      await enrichMissingOverviews(entries);
+
       const counts = { live: 0, movie: 0, series: 0, total: entries.length };
       for (const e of entries) {
         counts[e.kind] += 1;
@@ -901,6 +919,8 @@ export async function fetchJellyfinServerPreview(
     }
   }
 
+  await enrichMissingOverviews(entries);
+
   const counts = { live: 0, movie: 0, series: 0, total: entries.length };
   for (const e of entries) {
     counts[e.kind] += 1;
@@ -927,6 +947,50 @@ export async function fetchJellyfinServerPreview(
   };
   setPreviewCache(server.id, result);
   return result;
+}
+
+async function enrichMissingOverviews(entries: JellyfinMediaEntry[]): Promise<void> {
+  const missing = entries.filter(
+    (e) => (e.kind === 'movie' || e.kind === 'series') && !e.overview,
+  );
+  if (missing.length === 0) return;
+
+  // Deduplicate lookups by movie title or series name
+  const queryByKey = new Map<string, string>();
+  for (const entry of missing) {
+    const q = (entry.kind === 'series' && entry.seriesName ? entry.seriesName : entry.title).trim();
+    if (q.length < 2) continue;
+    const key = q.toLowerCase();
+    if (!queryByKey.has(key)) {
+      queryByKey.set(key, q);
+    }
+  }
+
+  const resolved = new Map<string, { overview: string; year: string }>();
+  const uniqueKeys = Array.from(queryByKey.entries()).slice(0, 40);
+  const batchSize = 6;
+  for (let i = 0; i < uniqueKeys.length; i += batchSize) {
+    const batch = uniqueKeys.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async ([key, query]) => {
+        const match = await findTmdbMatchForRelease(query).catch(() => null);
+        if (match?.description) {
+          resolved.set(key, {
+            overview: cleanOverviewText(match.description),
+            year: match.releaseInfo || '',
+          });
+        }
+      }),
+    );
+  }
+
+  for (const entry of missing) {
+    const q = (entry.kind === 'series' && entry.seriesName ? entry.seriesName : entry.title).trim().toLowerCase();
+    const hit = resolved.get(q);
+    if (!hit) continue;
+    if (!entry.overview && hit.overview) entry.overview = hit.overview;
+    if (!entry.year && hit.year) entry.year = hit.year;
+  }
 }
 
 export async function resolveJellyfinPlayback(
