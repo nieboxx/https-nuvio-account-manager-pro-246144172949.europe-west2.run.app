@@ -14,6 +14,7 @@ import {
   apiKeys,
   appSettings,
   auditLogs,
+  generatorRecords,
   integrationSettings,
   iptvChannels,
   iptvPlaylists,
@@ -106,6 +107,7 @@ import {
 } from './server/services/tmdbService.ts';
 import {
   addTorboxMagnet,
+  buildTorboxM3uPlaylist,
   deleteTorboxTorrent,
   getTorboxAccountStatus,
   getTorboxLibrary,
@@ -2633,6 +2635,7 @@ app.post('/api/addon/links/:accountId/generate', requireAdmin, async (req: AuthR
       vodManifestUrl: `${baseUrl}/addon/${rawToken}/vod/manifest.json`,
       tmdbManifestUrl: `${baseUrl}/addon/${rawToken}/tmdb/manifest.json`,
       torboxManifestUrl: `${baseUrl}/addon/${rawToken}/torbox/manifest.json`,
+      torboxM3uUrl: `${baseUrl}/addon/${rawToken}/torbox/playlist.m3u`,
       debridlinkManifestUrl: `${baseUrl}/addon/${rawToken}/debridlink/manifest.json`,
       webdavManifestUrl: `${baseUrl}/addon/${rawToken}/webdav/manifest.json`,
       subtitlesManifestUrl: `${baseUrl}/addon/${rawToken}/subtitles/manifest.json`,
@@ -4937,6 +4940,348 @@ app.get('/api/torbox/preview', requireAdmin, async (req: AuthRequest, res, next)
   }
 });
 
+app.get('/api/torbox/playlist-summary', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.json({
+        configured: false,
+        counts: { Filmy: 0, Seriale: 0, Inne: 0, total: 0 },
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const refresh = req.query.refresh === 'true';
+    const items = await getTorboxLibrary(refresh);
+    const { counts } = buildTorboxM3uPlaylist(
+      items,
+      (torrentId, fileId) => `https://placeholder.invalid/${torrentId}/${fileId}`,
+    );
+
+    res.json({
+      configured: true,
+      counts,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// =========================================================
+// Admin Account Generator PRO (DB-backed, AES-256-GCM passwords)
+// =========================================================
+const GEN_LOWER = 'abcdefghijkmnopqrstuvwxyz';
+const GEN_UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
+const GEN_DIGITS = '23456789';
+const GEN_SYMBOLS = '!@#$%&*-_';
+const GEN_ALL = GEN_LOWER + GEN_UPPER + GEN_DIGITS + GEN_SYMBOLS;
+
+function generateStrongServerPassword(length: number): string {
+  const safeLen = Math.min(32, Math.max(12, Math.floor(length) || 16));
+  const chars: string[] = [
+    GEN_LOWER[crypto.randomInt(GEN_LOWER.length)]!,
+    GEN_UPPER[crypto.randomInt(GEN_UPPER.length)]!,
+    GEN_DIGITS[crypto.randomInt(GEN_DIGITS.length)]!,
+    GEN_SYMBOLS[crypto.randomInt(GEN_SYMBOLS.length)]!,
+  ];
+  while (chars.length < safeLen) {
+    chars.push(GEN_ALL[crypto.randomInt(GEN_ALL.length)]!);
+  }
+  for (let i = chars.length - 1; i > 0; i--) {
+    const j = crypto.randomInt(i + 1);
+    const tmp = chars[i]!;
+    chars[i] = chars[j]!;
+    chars[j] = tmp;
+  }
+  return chars.join('');
+}
+
+function sanitizeGeneratorStatus(raw: string): 'pending' | 'created' | 'inactive' {
+  if (raw === 'created' || raw === 'inactive') return raw;
+  return 'pending';
+}
+
+function mapGeneratorRecord(row: typeof generatorRecords.$inferSelect) {
+  let password = '';
+  try {
+    password = decryptClientToken(row.encryptedPassword) ?? '';
+  } catch {
+    password = '';
+  }
+  return {
+    id: row.id,
+    login: row.login,
+    accountId: row.accountId,
+    email: row.email,
+    password,
+    status: sanitizeGeneratorStatus(row.status),
+    savedAccountRefId: row.savedAccountRefId,
+    createdBy: row.createdBy,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+  };
+}
+
+function formatGeneratorStatusPl(status: 'pending' | 'created' | 'inactive'): string {
+  if (status === 'created') return 'Utworzone';
+  if (status === 'inactive') return 'Nieaktywne';
+  return 'Do rejestracji';
+}
+
+app.get('/api/generator/records', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const rows = await db
+      .select()
+      .from(generatorRecords)
+      .orderBy(desc(generatorRecords.createdAt), asc(generatorRecords.login));
+    res.json({
+      records: rows.map(mapGeneratorRecord),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/generator/generate', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const rawCount = Number(req.body?.count);
+    const count = Number.isFinite(rawCount) ? Math.min(50, Math.max(1, Math.floor(rawCount))) : 10;
+    const rawPwLen = Number(req.body?.passwordLength);
+    const passwordLength = Number.isFinite(rawPwLen) ? Math.min(32, Math.max(12, Math.floor(rawPwLen))) : 16;
+
+    const rawPrefix = typeof req.body?.prefix === 'string' ? req.body.prefix : 'nuvio';
+    const prefix =
+      rawPrefix
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9._-]+/g, '')
+        .slice(0, 24) || 'nuvio';
+
+    const rawEmailDomain = typeof req.body?.emailDomain === 'string' ? req.body.emailDomain : '';
+    const emailDomain = rawEmailDomain
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9.-]+/g, '')
+      .replace(/^\.+|\.+$/g, '')
+      .slice(0, 64);
+
+    const [existingGenRows, existingAccRows] = await Promise.all([
+      db.select({ login: generatorRecords.login, accountId: generatorRecords.accountId }).from(generatorRecords),
+      db.select({ login: accounts.login, accountId: accounts.accountId }).from(accounts),
+    ]);
+
+    const usedLogins = new Set<string>();
+    const usedCodes = new Set<string>();
+    for (const r of existingGenRows) {
+      usedLogins.add(r.login.toLowerCase());
+      usedCodes.add(r.accountId.toUpperCase());
+    }
+    for (const a of existingAccRows) {
+      usedLogins.add(a.login.toLowerCase());
+      usedCodes.add(a.accountId.toUpperCase());
+    }
+
+    const actor = getActor(req);
+    const nowIso = new Date().toISOString();
+    const toInsert: Array<typeof generatorRecords.$inferInsert> = [];
+
+    for (let i = 0; i < count; i++) {
+      let login = '';
+      let accountId = '';
+      for (let attempt = 0; attempt < 40; attempt++) {
+        const suffix = crypto.randomBytes(3).toString('hex');
+        const candidateLogin = `${prefix}_${suffix}`;
+        const candidateCode = `NUV-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        if (!usedLogins.has(candidateLogin.toLowerCase()) && !usedCodes.has(candidateCode)) {
+          login = candidateLogin;
+          accountId = candidateCode;
+          usedLogins.add(candidateLogin.toLowerCase());
+          usedCodes.add(candidateCode);
+          break;
+        }
+      }
+      if (!login) continue;
+
+      const password = generateStrongServerPassword(passwordLength);
+      const email = emailDomain ? `${login}@${emailDomain}` : '';
+
+      toInsert.push({
+        id: crypto.randomUUID(),
+        login,
+        accountId,
+        email,
+        encryptedPassword: encryptClientToken(password),
+        status: 'pending',
+        savedAccountRefId: null,
+        createdBy: actor,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+    }
+
+    if (toInsert.length > 0) {
+      await db.transaction(async (tx) => {
+        await tx.insert(generatorRecords).values(toInsert);
+      });
+    }
+
+    await createAuditLog(db, {
+      eventType: 'GENERATOR_BATCH_CREATED',
+      actor,
+      summary: `Wygenerowano ${toInsert.length} rekordów w Account Generator PRO.`,
+      details: { count: toInsert.length, passwordLength, prefix, hasEmailDomain: Boolean(emailDomain) },
+    });
+
+    const allRows = await db
+      .select()
+      .from(generatorRecords)
+      .orderBy(desc(generatorRecords.createdAt), asc(generatorRecords.login));
+
+    res.status(201).json({
+      createdCount: toInsert.length,
+      records: allRows.map(mapGeneratorRecord),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.patch('/api/generator/records/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    if (!id) {
+      res.status(400).json({ error: 'Brak identyfikatora rekordu.' });
+      return;
+    }
+
+    const [existing] = await db
+      .select()
+      .from(generatorRecords)
+      .where(eq(generatorRecords.id, id))
+      .limit(1);
+    if (!existing) {
+      res.status(404).json({ error: 'Nie znaleziono rekordu.' });
+      return;
+    }
+
+    const updates: Partial<typeof generatorRecords.$inferInsert> = {
+      updatedAt: new Date().toISOString(),
+    };
+
+    if (typeof req.body?.email === 'string') {
+      const trimmedEmail = req.body.email.trim().slice(0, 120);
+      if (trimmedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
+        res.status(400).json({ error: 'Podaj poprawny adres e-mail lub zostaw pole puste.' });
+        return;
+      }
+      updates.email = trimmedEmail;
+    }
+
+    if (typeof req.body?.status === 'string') {
+      if (
+        req.body.status !== 'pending' &&
+        req.body.status !== 'created' &&
+        req.body.status !== 'inactive'
+      ) {
+        res.status(400).json({ error: 'Nieprawidłowy status rekordu.' });
+        return;
+      }
+      updates.status = req.body.status;
+    }
+
+    if (req.body?.savedAccountRefId === null || typeof req.body?.savedAccountRefId === 'string') {
+      updates.savedAccountRefId =
+        typeof req.body.savedAccountRefId === 'string' && req.body.savedAccountRefId.trim()
+          ? req.body.savedAccountRefId.trim().slice(0, 80)
+          : null;
+    }
+
+    const [updated] = await db
+      .update(generatorRecords)
+      .set(updates)
+      .where(eq(generatorRecords.id, id))
+      .returning();
+
+    res.json({
+      record: mapGeneratorRecord(updated!),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/generator/records/:id', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const id = String(req.params.id || '').trim();
+    const deleted = await db
+      .delete(generatorRecords)
+      .where(eq(generatorRecords.id, id))
+      .returning({ id: generatorRecords.id });
+    if (deleted.length === 0) {
+      res.status(404).json({ error: 'Nie znaleziono rekordu.' });
+      return;
+    }
+    res.json({ ok: true, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.delete('/api/generator/records', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const deleted = await db.delete(generatorRecords).returning({ id: generatorRecords.id });
+    await createAuditLog(db, {
+      eventType: 'GENERATOR_RECORDS_CLEARED',
+      actor: getActor(req),
+      summary: `Usunięto wszystkie rekordy Account Generator PRO (${deleted.length}).`,
+      details: { deletedCount: deleted.length },
+    });
+    res.json({ ok: true, deletedCount: deleted.length, serverTime: new Date().toISOString() });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/generator/export.csv', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const rows = await db
+      .select()
+      .from(generatorRecords)
+      .orderBy(desc(generatorRecords.createdAt), asc(generatorRecords.login));
+
+    const header = ['Login', 'ID konta', 'E-mail', 'Hasło', 'Status', 'Utworzono']
+      .map(neutralizeCsvCell)
+      .join(',');
+
+    const lines = rows.map((row) => {
+      const mapped = mapGeneratorRecord(row);
+      return [
+        mapped.login,
+        mapped.accountId,
+        mapped.email,
+        mapped.password,
+        formatGeneratorStatusPl(mapped.status),
+        mapped.createdAt,
+      ]
+        .map(neutralizeCsvCell)
+        .join(',');
+    });
+
+    const csv = `\uFEFF${[header, ...lines].join('\r\n')}\r\n`;
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="nuvio-generator-pro-${dateStamp}.csv"`);
+    res.send(csv);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // =========================================================
 // Admin WebDAV Servers Management API
 // =========================================================
@@ -5282,10 +5627,24 @@ async function startServer() {
     }
   }
 
+  // Background TorBox library auto-refresh (keeps M3U playlist & Stremio cache warm every 10 min)
+  let torboxRefreshTimer: ReturnType<typeof setInterval> | null = null;
+  if (isTorboxConfigured()) {
+    const refreshTorboxCache = () => {
+      void getTorboxLibrary(true).catch(() => undefined);
+    };
+    torboxRefreshTimer = setInterval(refreshTorboxCache, 10 * 60 * 1000);
+    torboxRefreshTimer.unref?.();
+  }
+
   const shutdown = () => {
     if (keepAliveTimer) {
       clearInterval(keepAliveTimer);
       keepAliveTimer = null;
+    }
+    if (torboxRefreshTimer) {
+      clearInterval(torboxRefreshTimer);
+      torboxRefreshTimer = null;
     }
     server.close(() => {
       process.exit(0);

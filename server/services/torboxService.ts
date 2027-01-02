@@ -881,3 +881,123 @@ export function formatBytesPl(bytes: number): string {
   }
   return `${value >= 10 || idx === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[idx]}`;
 }
+
+export type TorboxM3uCategory = 'Filmy' | 'Seriale' | 'Inne';
+
+const SERIES_MARKER_RE =
+  /(?:\bs\d{1,2}\s*e\d{1,3}\b|\b\d{1,2}x\d{1,3}\b|\bsezon\s*\d+|\bseason\s*\d+|\bodcinek\s*\d+|\bcomplete[\s._-]+series\b|\bminiseries\b)/i;
+const MOVIE_MARKER_RE =
+  /(?:\b(19\d{2}|20\d{2})\b|\b(2160p|4k|uhd|1080p|720p|bluray|bdrip|web[\s._-]?dl|webrip|hdrip|dvdrip|remux)\b|\b(lektor|dubbing|napisy)\b)/i;
+const SAMPLE_FILE_RE = /(?:^|[\s._/-])sample(?:[\s._/-]|\.)/i;
+
+function escapeM3uAttr(value: string): string {
+  return value.replaceAll('"', "'").replaceAll('\r', ' ').replaceAll('\n', ' ').trim();
+}
+
+function cleanM3uDisplayTitle(raw: string): string {
+  return raw
+    .replace(/\.[a-z0-9]{2,4}$/i, '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 140);
+}
+
+export function classifyTorboxCategory(
+  item: TorboxTorrentItem,
+  file?: TorboxFileEntry,
+): TorboxM3uCategory {
+  const fileText = file ? `${file.shortName} ${file.name}` : '';
+  const combined = `${item.name} ${fileText}`.trim();
+
+  if (
+    (file && file.season !== null && file.episode !== null) ||
+    SERIES_MARKER_RE.test(fileText) ||
+    SERIES_MARKER_RE.test(item.name)
+  ) {
+    return 'Seriale';
+  }
+
+  const episodeFileCount = item.videoFiles.filter(
+    (vf) => vf.season !== null || vf.episode !== null || SERIES_MARKER_RE.test(vf.shortName),
+  ).length;
+  if (episodeFileCount >= 2) {
+    return 'Seriale';
+  }
+
+  const sizeBytes = file?.sizeBytes ?? item.sizeBytes;
+  if (sizeBytes >= 80 * 1024 * 1024 || MOVIE_MARKER_RE.test(combined)) {
+    return 'Filmy';
+  }
+
+  return 'Inne';
+}
+
+export function buildTorboxM3uPlaylist(
+  items: TorboxTorrentItem[],
+  buildStreamUrl: (torrentId: number, fileId: number) => string,
+  options?: { category?: TorboxM3uCategory | 'all' },
+): {
+  m3u: string;
+  counts: { Filmy: number; Seriale: number; Inne: number; total: number };
+} {
+  const filterCategory = options?.category && options.category !== 'all' ? options.category : null;
+  const counts = { Filmy: 0, Seriale: 0, Inne: 0, total: 0 };
+  const entries: Array<{ category: TorboxM3uCategory; title: string; url: string; id: string }> = [];
+
+  for (const item of items) {
+    if (!item.downloadFinished && !item.cached) continue;
+    const usableFiles = item.videoFiles.filter((vf) => !SAMPLE_FILE_RE.test(vf.shortName));
+    if (usableFiles.length === 0) continue;
+
+    for (const vf of usableFiles) {
+      const category = classifyTorboxCategory(item, vf);
+      counts[category] += 1;
+      counts.total += 1;
+      if (filterCategory && category !== filterCategory) continue;
+
+      const baseTitle =
+        usableFiles.length === 1
+          ? cleanM3uDisplayTitle(item.name || vf.shortName)
+          : cleanM3uDisplayTitle(vf.shortName || item.name);
+      const episodeBadge =
+        vf.season !== null && vf.episode !== null
+          ? ` S${String(vf.season).padStart(2, '0')}E${String(vf.episode).padStart(2, '0')}`
+          : '';
+      const hasEpisodeInTitle = /\bs\d{1,2}\s*e\d{1,3}\b/i.test(baseTitle);
+      const plBadge = vf.polishTag !== 'none' ? ` [${vf.polishTag.toUpperCase()}]` : '';
+      const title = `${baseTitle}${hasEpisodeInTitle ? '' : episodeBadge}${plBadge}`.trim();
+
+      entries.push({
+        category,
+        title: title || `TorBox #${item.id}`,
+        url: buildStreamUrl(item.id, vf.id),
+        id: `torbox-${item.id}-${vf.id}`,
+      });
+    }
+  }
+
+  const orderRank: Record<TorboxM3uCategory, number> = {
+    Filmy: 0,
+    Seriale: 1,
+    Inne: 2,
+  };
+  entries.sort((a, b) => {
+    const rankDiff = orderRank[a.category] - orderRank[b.category];
+    if (rankDiff !== 0) return rankDiff;
+    return a.title.localeCompare(b.title, 'pl', { numeric: true });
+  });
+
+  const lines = ['#EXTM3U'];
+  for (const entry of entries) {
+    lines.push(
+      `#EXTINF:-1 tvg-id="${escapeM3uAttr(entry.id)}" tvg-name="${escapeM3uAttr(entry.title)}" group-title="${escapeM3uAttr(entry.category)}",${entry.title}`,
+    );
+    lines.push(entry.url);
+  }
+
+  return {
+    m3u: `${lines.join('\n')}\n`,
+    counts,
+  };
+}

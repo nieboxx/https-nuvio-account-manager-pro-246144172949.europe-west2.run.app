@@ -12,6 +12,8 @@ import type {
   DashboardStats,
   DebridlinkAccountStatus,
   DebridlinkTorrentItem,
+  GeneratorRecordItem,
+  GeneratorRecordStatus,
   IptvChannel,
   IptvPlaylist,
   IptvSummary,
@@ -450,6 +452,7 @@ export const api = {
       vodManifestUrl?: string;
       tmdbManifestUrl?: string;
       torboxManifestUrl?: string;
+      torboxM3uUrl?: string;
       debridlinkManifestUrl?: string;
       webdavManifestUrl?: string;
       subtitlesManifestUrl?: string;
@@ -1026,6 +1029,94 @@ export const api = {
       manifest: Record<string, unknown>;
       effectiveBaseUrl: string;
     }>('/api/torbox/preview'),
+
+  getTorboxPlaylistSummary: (refresh = false) =>
+    request<{
+      configured: boolean;
+      counts: { Filmy: number; Seriale: number; Inne: number; total: number };
+      serverTime: string;
+    }>(`/api/torbox/playlist-summary${refresh ? '?refresh=true' : ''}`),
+
+  // Account Generator PRO
+  getGeneratorRecords: () =>
+    request<{ records: GeneratorRecordItem[]; serverTime: string }>('/api/generator/records'),
+
+  generateGeneratorRecords: (payload: {
+    count?: number;
+    passwordLength?: number;
+    prefix?: string;
+    emailDomain?: string;
+  }) =>
+    request<{ createdCount: number; records: GeneratorRecordItem[]; serverTime: string }>(
+      '/api/generator/generate',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  updateGeneratorRecord: (
+    id: string,
+    payload: {
+      email?: string;
+      status?: GeneratorRecordStatus;
+      savedAccountRefId?: string | null;
+    },
+  ) =>
+    request<{ record: GeneratorRecordItem; serverTime: string }>(
+      `/api/generator/records/${encodeURIComponent(id)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      },
+    ),
+
+  deleteGeneratorRecord: (id: string) =>
+    request<{ ok: boolean; serverTime: string }>(
+      `/api/generator/records/${encodeURIComponent(id)}`,
+      { method: 'DELETE' },
+    ),
+
+  deleteAllGeneratorRecords: () =>
+    request<{ ok: boolean; deletedCount: number; serverTime: string }>('/api/generator/records', {
+      method: 'DELETE',
+    }),
+
+  async exportGeneratorCsv(): Promise<void> {
+    const headers = new Headers();
+    headers.set('X-Requested-With', 'NuvioAdmin');
+    if (envSessionToken) {
+      headers.set('Authorization', `Bearer ${envSessionToken}`);
+    } else {
+      const token = await getFirebaseIdToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+    }
+
+    const response = await fetch('/api/generator/export.csv', {
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+    });
+    if (response.status === 401 && onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+      throw new ApiError('Sesja wygasła. Zaloguj się ponownie.', 401);
+    }
+    if (!response.ok) {
+      throw new ApiError('Nie udało się wyeksportować pliku CSV.', response.status);
+    }
+
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `nuvio-generator-pro-${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  },
 
   // Alerts
   getAlertSettings: () =>

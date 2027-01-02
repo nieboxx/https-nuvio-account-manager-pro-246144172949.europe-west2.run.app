@@ -394,6 +394,26 @@ export const accountWatchHistory = pgTable(
   ],
 );
 
+export const generatorRecords = pgTable(
+  'generator_records',
+  {
+    id: text('id').primaryKey(),
+    login: text('login').notNull().unique(),
+    accountId: text('account_id').notNull().unique(),
+    email: text('email').notNull().default(''),
+    encryptedPassword: text('encrypted_password').notNull(),
+    status: text('status').notNull().default('pending'), // 'pending' | 'created' | 'inactive'
+    savedAccountRefId: text('saved_account_ref_id'),
+    createdBy: text('created_by').notNull(),
+    createdAt: text('created_at').notNull(),
+    updatedAt: text('updated_at').notNull(),
+  },
+  (table) => [
+    index('idx_generator_records_created_at').on(table.createdAt),
+    index('idx_generator_records_status').on(table.status),
+  ],
+);
+
 export type UserRecord = typeof users.$inferSelect;
 export type AccountRecord = typeof accounts.$inferSelect;
 export type SubscriptionHistoryRecord = typeof subscriptionHistory.$inferSelect;
@@ -416,3 +436,4 @@ export type AccountLimitRecord = typeof accountLimits.$inferSelect;
 export type AccountDeviceSessionRecord = typeof accountDeviceSessions.$inferSelect;
 export type AlertSettingsRecord = typeof alertSettings.$inferSelect;
 export type AccountWatchHistoryRecord = typeof accountWatchHistory.$inferSelect;
+export type GeneratorRecord = typeof generatorRecords.$inferSelect;

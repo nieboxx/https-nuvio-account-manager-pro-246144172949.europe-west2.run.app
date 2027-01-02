@@ -508,6 +508,21 @@ export interface WebdavEntry {
   contentType: string;
 }
 
+export type GeneratorRecordStatus = 'pending' | 'created' | 'inactive';
+
+export interface GeneratorRecordItem {
+  id: string;
+  login: string;
+  accountId: string;
+  email: string;
+  password: string;
+  status: GeneratorRecordStatus;
+  savedAccountRefId: string | null;
+  createdBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'accounts'
@@ -518,6 +533,7 @@ export type ActiveTab =
   | 'webdav'
   | 'iptv'
   | 'vod'
+  | 'torbox'
   | 'addon'
   | 'api'
   | 'integration'

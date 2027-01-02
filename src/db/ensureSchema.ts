@@ -288,6 +288,20 @@ const SCHEMA_STATEMENTS: string[] = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_watch_history_account_time ON account_watch_history (account_ref_id, watched_at)`,
   `CREATE INDEX IF NOT EXISTS idx_watch_history_time ON account_watch_history (watched_at)`,
+  `CREATE TABLE IF NOT EXISTS generator_records (
+    id TEXT PRIMARY KEY,
+    login TEXT NOT NULL UNIQUE,
+    account_id TEXT NOT NULL UNIQUE,
+    email TEXT NOT NULL DEFAULT '',
+    encrypted_password TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    saved_account_ref_id TEXT,
+    created_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_generator_records_created_at ON generator_records (created_at)`,
+  `CREATE INDEX IF NOT EXISTS idx_generator_records_status ON generator_records (status)`,
 ];
 
 const REQUIRED_TABLES = [
@@ -313,6 +327,7 @@ const REQUIRED_TABLES = [
   'account_device_sessions',
   'alert_settings',
   'account_watch_history',
+  'generator_records',
 ];
 
 const REQUIRED_COLUMNS: Array<{ table: string; column: string; ddl: string }> = [

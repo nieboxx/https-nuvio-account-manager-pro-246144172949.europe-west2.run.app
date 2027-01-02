@@ -6,6 +6,7 @@ import {
   FileJson,
   HardDrive,
   Link2,
+  ListVideo,
   Magnet,
   Plus,
   RefreshCw,
@@ -111,12 +112,24 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
   const [generatedModal, setGeneratedModal] = useState<{
     login: string;
     torboxManifestUrl: string;
+    torboxM3uUrl?: string;
     tmdbManifestUrl?: string;
     iptvManifestUrl?: string;
     vodManifestUrl?: string;
   } | null>(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [previewManifestJson, setPreviewManifestJson] = useState<string | null>(null);
+
+  // M3U playlist summary & auto-refresh
+  const [m3uCounts, setM3uCounts] = useState<{
+    Filmy: number;
+    Seriale: number;
+    Inne: number;
+    total: number;
+  }>({ Filmy: 0, Seriale: 0, Inne: 0, total: 0 });
+  const [m3uCategory, setM3uCategory] = useState<'all' | 'Filmy' | 'Seriale' | 'Inne'>('all');
+  const [autoRefreshMinutes, setAutoRefreshMinutes] = useState<number>(5);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
 
   const loadData = useCallback(async (forceRefresh = false) => {
     if (forceRefresh) {
@@ -126,15 +139,20 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
     }
     setError('');
     try {
-      const [statusRes, libRes, linksRes] = await Promise.all([
+      const [statusRes, libRes, linksRes, m3uRes] = await Promise.all([
         api.getTorboxStatus(forceRefresh),
         api.getTorboxLibrary({ refresh: forceRefresh }),
         api.getAddonLinks(),
+        api.getTorboxPlaylistSummary(forceRefresh).catch(() => null),
       ]);
       setStatus(statusRes);
       setLibrary(libRes.items);
       setLibraryTotal(libRes.total);
       setLibraryPlCount(libRes.plCount ?? libRes.items.filter((i) => i.polishTag !== 'none').length);
+      if (m3uRes) {
+        setM3uCounts(m3uRes.counts);
+      }
+      setLastRefreshedAt(new Date().toISOString());
       setLinks(linksRes.links);
       setSavedPublicUrl(linksRes.savedPublicUrl ?? linksRes.envPublicUrl ?? null);
       void api
@@ -152,6 +170,16 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    if (autoRefreshMinutes <= 0) return;
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void loadData(true);
+      }
+    }, autoRefreshMinutes * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [autoRefreshMinutes, loadData]);
 
   const filteredLibrary = library.filter((item) => {
     if (libPlOnly && item.polishTag === 'none') return false;
@@ -272,9 +300,16 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
     try {
       const res = await api.generateAddonLink(item.accountRefId, savedPublicUrl || undefined);
       const fallbackUrl = res.manifestUrl.replace(/\/manifest\.json$/, '/torbox/manifest.json');
+      const fallbackM3u = res.manifestUrl.replace(/\/manifest\.json$/, '/torbox/playlist.m3u');
+      const baseM3u = res.torboxM3uUrl || fallbackM3u;
+      const categoryM3u =
+        m3uCategory === 'all'
+          ? baseM3u
+          : `${baseM3u}?category=${encodeURIComponent(m3uCategory)}`;
       setGeneratedModal({
         login: res.accountLogin,
         torboxManifestUrl: res.torboxManifestUrl || fallbackUrl,
+        torboxM3uUrl: categoryM3u,
         tmdbManifestUrl: res.tmdbManifestUrl,
         iptvManifestUrl: res.iptvManifestUrl,
         vodManifestUrl: res.vodManifestUrl,
@@ -416,6 +451,79 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
             </ol>
           </div>
         )}
+      </section>
+
+      {/* M3U Playlist & Auto-refresh */}
+      <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-[#E6ECF5] flex items-center gap-2">
+              <ListVideo className="w-4 h-4 text-[#60A5FA]" />
+              Playlista M3U TorBox (Filmy / Seriale / Inne)
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Automatyczne dzielenie biblioteki TorBox na kategorie <strong className="text-slate-200">Filmy</strong>, <strong className="text-slate-200">Seriale</strong> i <strong className="text-slate-200">Inne</strong> oraz odświeżanie listy w tle (serwer co 10 min + panel).
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <label htmlFor="tb-auto-refresh" className="text-xs text-slate-400 whitespace-nowrap">
+              Auto-odświeżanie:
+            </label>
+            <select
+              id="tb-auto-refresh"
+              value={autoRefreshMinutes}
+              onChange={(e) => setAutoRefreshMinutes(Number(e.target.value))}
+              className="min-h-[36px] px-2.5 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
+            >
+              <option value={0}>Wyłączone</option>
+              <option value={2}>Co 2 min</option>
+              <option value={5}>Co 5 min</option>
+              <option value={10}>Co 10 min</option>
+              <option value={30}>Co 30 min</option>
+            </select>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-2 border-t border-[#1D2E4E]">
+          {(
+            [
+              { id: 'all', label: 'Wszystkie', value: m3uCounts.total },
+              { id: 'Filmy', label: 'Filmy', value: m3uCounts.Filmy },
+              { id: 'Seriale', label: 'Seriale', value: m3uCounts.Seriale },
+              { id: 'Inne', label: 'Inne', value: m3uCounts.Inne },
+            ] as const
+          ).map((cat) => (
+            <button
+              key={cat.id}
+              type="button"
+              onClick={() => setM3uCategory(cat.id)}
+              className={`rounded-lg border p-3 text-left transition-colors ${
+                m3uCategory === cat.id
+                  ? 'bg-[#12203B] border-[#2563EB] text-white'
+                  : 'bg-[#060A12] border-[#1D2E4E] text-slate-300 hover:border-[#2B4677]'
+              }`}
+            >
+              <div className="text-[11px] text-slate-400">{cat.label}</div>
+              <div className="text-lg font-bold font-mono tabular-nums mt-0.5">{cat.value}</div>
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
+          <span>
+            Wybrana kategoria linku M3U:{' '}
+            <strong className="text-slate-200">
+              {m3uCategory === 'all' ? 'Wszystkie (Filmy, Seriale, Inne)' : m3uCategory}
+            </strong>
+          </span>
+          {lastRefreshedAt && (
+            <span>Ostatnie odświeżenie: {formatDateTimePl(lastRefreshedAt)}</span>
+          )}
+        </div>
+        <p className="text-[11px] text-slate-500">
+          Aby pobrać gotowy link M3U dla wybranej kategorii, kliknij <strong className="text-slate-300">Generuj link TorBox</strong> przy wybranym koncie poniżej.
+        </p>
       </section>
 
       {/* Unified Search (Library + External with PL priority) */}
@@ -837,6 +945,33 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
                 </button>
               </div>
             </div>
+
+            {generatedModal.torboxM3uUrl && (
+              <div>
+                <div className="text-[11px] font-medium text-slate-300 mb-1.5">
+                  Playlista M3U TorBox ({m3uCategory === 'all' ? 'Filmy, Seriale, Inne' : m3uCategory})
+                </div>
+                <div className="flex flex-col sm:flex-row sm:items-center gap-2 rounded-lg bg-[#060A12] border border-[#1D2E4E] p-3">
+                  <code className="flex-1 min-w-0 font-mono text-xs text-[#93C5FD] break-all select-all">
+                    {generatedModal.torboxM3uUrl}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      void handleCopyUrl(generatedModal.torboxM3uUrl!, 'link playlisty M3U TorBox')
+                    }
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] flex items-center justify-center gap-1.5 shrink-0"
+                  >
+                    {copiedUrl === generatedModal.torboxM3uUrl ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    {copiedUrl === generatedModal.torboxM3uUrl ? 'Skopiowano' : 'Kopiuj M3U'}
+                  </button>
+                </div>
+              </div>
+            )}
 
             <div className="flex justify-end pt-2 border-t border-[#1D2E4E]">
               <button

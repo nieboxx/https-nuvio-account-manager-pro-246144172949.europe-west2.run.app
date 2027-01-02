@@ -148,6 +148,10 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Rotacja hasła i wylogowanie (wygaśnięcie)';
     case 'PASSWORD_ROTATED_MANUAL':
       return 'Ręczna rotacja hasła i wylogowanie';
+    case 'GENERATOR_BATCH_CREATED':
+      return 'Wygenerowano rekordy (Account Generator PRO)';
+    case 'GENERATOR_RECORDS_CLEARED':
+      return 'Wyczyszczono rekordy generatora';
     default:
       return eventType;
   }

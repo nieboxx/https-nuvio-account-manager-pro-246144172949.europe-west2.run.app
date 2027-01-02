@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   Copy,
@@ -8,29 +8,20 @@ import {
   Info,
   KeyRound,
   Plus,
+  RefreshCw,
   Sparkles,
   Trash2,
 } from 'lucide-react';
+import type { GeneratorRecordItem, GeneratorRecordStatus } from '../../types';
 import { api, ApiError } from '../../lib/api';
-
-interface GeneratedRecord {
-  id: string;
-  login: string;
-  accountId: string;
-  password: string;
-  createdAt: string;
-  savedAccountId?: string;
-  allInOneManifestUrl?: string;
-  clientPortalUrl?: string;
-}
+import { formatDateTimePl } from '../../lib/format';
 
 interface GeneratorViewProps {
   onToast: (message: string, tone?: 'info' | 'error') => void;
   onAccountSaved?: () => void;
 }
 
-const RECORD_COUNT_OPTIONS = [1, 5, 10, 20, 50, 100];
-const PASSWORD_LENGTH_OPTIONS = [12, 16, 20, 24];
+const PASSWORD_LENGTH_OPTIONS = [12, 16, 20, 24, 32];
 const DURATION_OPTIONS = [7, 30, 90, 180, 365];
 const DEVICE_LIMIT_OPTIONS = [
   { label: '1 urz.', value: 1 },
@@ -39,150 +30,200 @@ const DEVICE_LIMIT_OPTIONS = [
   { label: 'Bez limitu', value: 0 },
 ];
 
-const LOWER = 'abcdefghijkmnopqrstuvwxyz';
-const UPPER = 'ABCDEFGHJKLMNPQRSTUVWXYZ';
-const DIGITS = '23456789';
-const SYMBOLS = '!@#$%&*-_';
-const ALL_CHARS = LOWER + UPPER + DIGITS + SYMBOLS;
+const STATUS_OPTIONS: Array<{ value: GeneratorRecordStatus; label: string }> = [
+  { value: 'pending', label: 'Do rejestracji' },
+  { value: 'created', label: 'Utworzone' },
+  { value: 'inactive', label: 'Nieaktywne' },
+];
 
-function randomIndex(max: number): number {
-  const buf = new Uint32Array(1);
-  const limit = Math.floor(0x100000000 / max) * max;
-  let value = 0;
-  do {
-    window.crypto.getRandomValues(buf);
-    value = buf[0]!;
-  } while (value >= limit);
-  return value % max;
-}
-
-function generateStrongPassword(length: number): string {
-  const chars: string[] = [
-    LOWER[randomIndex(LOWER.length)]!,
-    UPPER[randomIndex(UPPER.length)]!,
-    DIGITS[randomIndex(DIGITS.length)]!,
-    SYMBOLS[randomIndex(SYMBOLS.length)]!,
-  ];
-  while (chars.length < length) {
-    chars.push(ALL_CHARS[randomIndex(ALL_CHARS.length)]!);
+function getStatusBadgeClass(status: GeneratorRecordStatus): string {
+  if (status === 'created') {
+    return 'bg-emerald-950/60 border-emerald-700/70 text-emerald-200';
   }
-  for (let i = chars.length - 1; i > 0; i--) {
-    const j = randomIndex(i + 1);
-    const tmp = chars[i]!;
-    chars[i] = chars[j]!;
-    chars[j] = tmp;
+  if (status === 'inactive') {
+    return 'bg-slate-900/80 border-slate-700 text-slate-300';
   }
-  return chars.join('');
-}
-
-function randomHex(byteCount: number): string {
-  const buf = new Uint8Array(byteCount);
-  window.crypto.getRandomValues(buf);
-  return Array.from(buf, (b) => b.toString(16).padStart(2, '0')).join('');
-}
-
-function csvCell(value: string): string {
-  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
-  return `"${safe.replaceAll('"', '""')}"`;
+  return 'bg-amber-950/50 border-amber-700/60 text-amber-200';
 }
 
 export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
-  const [recordCount, setRecordCount] = useState(10);
   const [passwordLength, setPasswordLength] = useState(16);
   const [loginPrefix, setLoginPrefix] = useState('nuvio');
-  const [emailDomain, setEmailDomain] = useState('example.invalid');
+  const [emailDomain, setEmailDomain] = useState('');
   const [defaultDurationDays, setDefaultDurationDays] = useState(30);
   const [defaultMaxDevices, setDefaultMaxDevices] = useState(2);
 
-  // Kept strictly in React memory (never persisted in localStorage/sessionStorage)
-  const [records, setRecords] = useState<GeneratedRecord[]>([]);
+  const [records, setRecords] = useState<GeneratorRecordItem[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [generating, setGenerating] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [clearingAll, setClearingAll] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'all' | GeneratorRecordStatus>('all');
+  const [error, setError] = useState('');
+
   const [visiblePasswords, setVisiblePasswords] = useState<Record<string, boolean>>({});
-  const [savingId, setSavingId] = useState<string | null>(null);
+  const [emailDrafts, setEmailDrafts] = useState<Record<string, string>>({});
+  const [savingEmailId, setSavingEmailId] = useState<string | null>(null);
+  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [savingPanelId, setSavingPanelId] = useState<string | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [generatedLinks, setGeneratedLinks] = useState<Record<string, string>>({});
 
-  function sanitizePrefix(raw: string): string {
-    return raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '')
-      .slice(0, 24) || 'klient';
-  }
-
-  function sanitizeDomain(raw: string): string {
-    return raw
-      .trim()
-      .toLowerCase()
-      .replace(/[^a-z0-9.-]+/g, '')
-      .replace(/^\.+|\.+$/g, '')
-      .slice(0, 48);
-  }
-
-  function handleGenerate() {
-    const prefix = sanitizePrefix(loginPrefix);
-    const domain = sanitizeDomain(emailDomain);
-    const nowIso = new Date().toISOString();
-    const existingLogins = new Set(records.map((r) => r.login.toLowerCase()));
-    const existingCodes = new Set(records.map((r) => r.accountId.toUpperCase()));
-
-    const batch: GeneratedRecord[] = [];
-    for (let i = 0; i < recordCount; i++) {
-      let login = '';
-      let accountId = '';
-      for (let attempt = 0; attempt < 20; attempt++) {
-        const suffix = randomHex(3);
-        const candidateLogin = domain ? `${prefix}_${suffix}@${domain}` : `${prefix}_${suffix}`;
-        const candidateCode = `NUV-${randomHex(3).toUpperCase()}`;
-        if (!existingLogins.has(candidateLogin.toLowerCase()) && !existingCodes.has(candidateCode)) {
-          login = candidateLogin;
-          accountId = candidateCode;
-          existingLogins.add(candidateLogin.toLowerCase());
-          existingCodes.add(candidateCode);
-          break;
-        }
+  const syncEmailDrafts = useCallback((list: GeneratorRecordItem[]) => {
+    setEmailDrafts((prev) => {
+      const next: Record<string, string> = {};
+      for (const rec of list) {
+        next[rec.id] = prev[rec.id] !== undefined ? prev[rec.id]! : rec.email;
       }
-      if (!login) continue;
-      batch.push({
-        id: `${Date.now()}-${i}-${randomHex(2)}`,
-        login,
-        accountId,
-        password: generateStrongPassword(passwordLength),
-        createdAt: nowIso,
-      });
-    }
+      return next;
+    });
+  }, []);
 
-    setRecords((prev) => [...batch, ...prev]);
-    setConfirmClear(false);
-    onToast(`Wygenerowano ${batch.length} nowych rekordów.`);
+  const loadRecords = useCallback(async () => {
+    setLoading(true);
+    setError('');
+    try {
+      const res = await api.getGeneratorRecords();
+      setRecords(res.records);
+      setEmailDrafts(
+        Object.fromEntries(res.records.map((item) => [item.id, item.email])),
+      );
+    } catch (err) {
+      setError(
+        err instanceof ApiError
+          ? err.message
+          : 'Nie udało się pobrać listy wygenerowanych rekordów.',
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadRecords();
+  }, [loadRecords]);
+
+  async function handleGenerateBatch() {
+    if (generating) return;
+    setGenerating(true);
+    setError('');
+    try {
+      const res = await api.generateGeneratorRecords({
+        count: 10,
+        passwordLength,
+        prefix: loginPrefix.trim() || 'nuvio',
+        emailDomain: emailDomain.trim(),
+      });
+      setRecords(res.records);
+      syncEmailDrafts(res.records);
+      setConfirmClear(false);
+      onToast(`Wygenerowano ${res.createdCount} nowych zestawów kont i zapisano w bazie.`);
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : 'Nie udało się wygenerować rekordów.';
+      setError(msg);
+      onToast(msg, 'error');
+    } finally {
+      setGenerating(false);
+    }
   }
 
-  function handleExportCsv() {
+  async function handleSaveEmail(rec: GeneratorRecordItem) {
+    const draft = (emailDrafts[rec.id] ?? '').trim();
+    if (draft === rec.email) return;
+    setSavingEmailId(rec.id);
+    try {
+      const res = await api.updateGeneratorRecord(rec.id, { email: draft });
+      setRecords((prev) =>
+        prev.map((item) => (item.id === rec.id ? res.record : item)),
+      );
+      setEmailDrafts((prev) => ({ ...prev, [rec.id]: res.record.email }));
+      onToast(`Zapisano adres e-mail dla ${rec.login}.`);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się zapisać adresu e-mail.',
+        'error',
+      );
+      setEmailDrafts((prev) => ({ ...prev, [rec.id]: rec.email }));
+    } finally {
+      setSavingEmailId(null);
+    }
+  }
+
+  async function handleStatusChange(rec: GeneratorRecordItem, nextStatus: GeneratorRecordStatus) {
+    if (nextStatus === rec.status) return;
+    setUpdatingStatusId(rec.id);
+    try {
+      const res = await api.updateGeneratorRecord(rec.id, { status: nextStatus });
+      setRecords((prev) =>
+        prev.map((item) => (item.id === rec.id ? res.record : item)),
+      );
+      const label = STATUS_OPTIONS.find((s) => s.value === nextStatus)?.label ?? nextStatus;
+      onToast(`Zmieniono status ${rec.login} na „${label}”.`);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się zmienić statusu rekordu.',
+        'error',
+      );
+    } finally {
+      setUpdatingStatusId(null);
+    }
+  }
+
+  async function handleDeleteSingle(rec: GeneratorRecordItem) {
+    setDeletingId(rec.id);
+    try {
+      await api.deleteGeneratorRecord(rec.id);
+      setRecords((prev) => prev.filter((item) => item.id !== rec.id));
+      onToast(`Usunięto rekord ${rec.login}.`);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się usunąć rekordu.',
+        'error',
+      );
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
+  async function handleClearAll() {
+    setClearingAll(true);
+    try {
+      const res = await api.deleteAllGeneratorRecords();
+      setRecords([]);
+      setEmailDrafts({});
+      setVisiblePasswords({});
+      setConfirmClear(false);
+      onToast(`Usunięto wszystkie rekordy (${res.deletedCount}).`);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się usunąć wszystkich rekordów.',
+        'error',
+      );
+    } finally {
+      setClearingAll(false);
+    }
+  }
+
+  async function handleExportCsv() {
     if (records.length === 0) {
       onToast('Brak rekordów do eksportu.', 'error');
       return;
     }
-    const header = ['Login / E-mail', 'ID konta', 'Hasło', 'Status w panelu'].map(csvCell).join(',');
-    const rows = records.map((r) =>
-      [
-        r.login,
-        r.accountId,
-        r.password,
-        r.savedAccountId ? 'Zapisane w panelu' : 'Tylko wygenerowane',
-      ]
-        .map(csvCell)
-        .join(','),
-    );
-    const csv = `\uFEFF${[header, ...rows].join('\r\n')}\r\n`;
-    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = `nuvio-generator-${new Date().toISOString().slice(0, 10)}.csv`;
-    document.body.appendChild(link);
-    link.click();
-    link.remove();
-    URL.revokeObjectURL(url);
-    onToast(`Wyeksportowano ${records.length} rekordów do pliku CSV.`);
+    setExporting(true);
+    try {
+      await api.exportGeneratorCsv();
+      onToast(`Wyeksportowano ${records.length} rekordów do pliku CSV.`);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Eksport CSV nie powiódł się.',
+        'error',
+      );
+    } finally {
+      setExporting(false);
+    }
   }
 
   async function handleCopy(key: string, text: string, label: string) {
@@ -196,40 +237,31 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
     }
   }
 
-  async function handleCopyAll() {
-    if (records.length === 0) {
-      onToast('Brak rekordów do skopiowania.', 'error');
-      return;
-    }
-    const lines = records.map((r) => `${r.login}\t${r.accountId}\t${r.password}`);
-    await handleCopy('all', lines.join('\n'), `${records.length} rekordów`);
-  }
-
-  async function handleSaveToPanel(record: GeneratedRecord) {
-    if (record.savedAccountId || savingId) return;
-    setSavingId(record.id);
+  async function handleSaveToPanel(rec: GeneratorRecordItem) {
+    if (rec.savedAccountRefId || savingPanelId) return;
+    setSavingPanelId(rec.id);
     try {
-      const res = await api.quickCreateAccount({
-        login: record.login,
-        accountId: record.accountId,
-        password: record.password,
+      const loginToUse = (emailDrafts[rec.id] ?? rec.email).trim() || rec.login;
+      const created = await api.quickCreateAccount({
+        login: loginToUse,
+        accountId: rec.accountId,
+        password: rec.password,
         durationDays: defaultDurationDays,
         maxDevices: defaultMaxDevices,
-        notes: 'Utworzone z Generatora danych',
+        notes: 'Zapisano z Account Generator PRO',
+      });
+      const updated = await api.updateGeneratorRecord(rec.id, {
+        status: 'created',
+        savedAccountRefId: created.account.id,
       });
       setRecords((prev) =>
-        prev.map((item) =>
-          item.id === record.id
-            ? {
-                ...item,
-                savedAccountId: res.account.id,
-                allInOneManifestUrl: res.allInOneManifestUrl,
-                clientPortalUrl: res.clientPortalUrl,
-              }
-            : item,
-        ),
+        prev.map((item) => (item.id === rec.id ? updated.record : item)),
       );
-      onToast(`Zapisano gotowe konto „${record.login}” w panelu z linkiem All-in-One.`);
+      setGeneratedLinks((prev) => ({
+        ...prev,
+        [rec.id]: created.allInOneManifestUrl,
+      }));
+      onToast(`Zapisano konto „${loginToUse}” w panelu z linkiem All-in-One.`);
       onAccountSaved?.();
     } catch (err) {
       onToast(
@@ -237,65 +269,86 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
         'error',
       );
     } finally {
-      setSavingId(null);
+      setSavingPanelId(null);
     }
   }
 
-  function handleClearAll() {
-    setRecords([]);
-    setVisiblePasswords({});
-    setConfirmClear(false);
-    onToast('Usunięto wszystkie wygenerowane rekordy.');
-  }
+  const counts = {
+    all: records.length,
+    pending: records.filter((r) => r.status === 'pending').length,
+    created: records.filter((r) => r.status === 'created').length,
+    inactive: records.filter((r) => r.status === 'inactive').length,
+  };
+
+  const visibleRecords =
+    statusFilter === 'all' ? records : records.filter((r) => r.status === statusFilter);
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#E6ECF5]">
-          Generator danych
-        </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Pomocnik do przygotowania zestawów loginów, identyfikatorów i silnych haseł — z możliwością zapisania wybranych pozycji jako gotowych kont w panelu.
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div>
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-[#E6ECF5]">
+            Account Generator PRO
+          </h1>
+          <p className="text-sm text-slate-400 mt-1">
+            Jednorazowe generowanie 10 unikalnych zestawów loginów i silnych haseł z szyfrowanym zapisem w bazie, edycją e-maila, zmianą statusów i eksportem CSV.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => void loadRecords()}
+          disabled={loading}
+          className="min-h-[40px] px-3.5 py-2 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] text-xs font-medium text-slate-200 inline-flex items-center justify-center gap-1.5 self-start sm:self-center shrink-0 disabled:opacity-60"
+        >
+          <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+          Odśwież listę
+        </button>
       </div>
 
       {/* Honest limitation card */}
       <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-4 sm:p-5 flex items-start gap-3">
         <Info className="w-4 h-4 text-[#60A5FA] shrink-0 mt-0.5" aria-hidden="true" />
         <div className="space-y-1 text-xs leading-relaxed text-slate-300">
-          <div className="font-semibold text-[#E6ECF5]">Ważne ograniczenie</div>
+          <div className="font-semibold text-[#E6ECF5]">Informacja o bezpieczeństwie i działaniu</div>
           <p className="text-slate-400">
-            Bez oficjalnego API Nuvio i API dostawcy poczty generator nie tworzy zewnętrznych kont w chmurze Nuvio One ani skrzynek e-mail. Adresy z domeną{' '}
-            <span className="font-mono font-semibold text-slate-200">example.invalid</span> służą wyłącznie jako przykładowe identyfikatory. Po kliknięciu{' '}
-            <strong className="text-slate-200">Zapisz w panelu</strong> rekord staje się prawdziwym kontem w Twoim panelu (z linkiem All-in-One i dostępem do portalu <span className="font-mono text-slate-200">/klient</span>).
+            Moduł nie zakłada fikcyjnych kont w zewnętrznej chmurze Nuvio One ani fałszywych skrzynek e-mail. Każdy wygenerowany zestaw jest zapisywany bezpiecznie (hasła szyfrowane AES-256-GCM w bazie) ze statusem <strong className="text-slate-200">Do rejestracji</strong>, gotowy do ręcznej rejestracji lub zapisania w tym panelu przyciskiem <strong className="text-slate-200">Zapisz w panelu</strong>.
           </p>
         </div>
       </section>
 
-      {/* Controls card */}
-      <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-5 space-y-5">
-        <div className="flex items-center gap-2">
-          <Sparkles className="w-4 h-4 text-[#60A5FA]" />
-          <h2 className="text-sm font-semibold text-[#E6ECF5]">Parametry generowania</h2>
+      {error && (
+        <div className="rounded-xl bg-red-950/40 border border-red-800/70 px-4 py-3 text-xs text-red-200">
+          {error}
+        </div>
+      )}
+
+      {/* Generator controls */}
+      <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-4 sm:p-5 space-y-5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles className="w-4 h-4 text-[#60A5FA]" />
+            <h2 className="text-sm font-semibold text-[#E6ECF5]">Parametry partii (10 kont)</h2>
+          </div>
+          <span className="text-xs font-mono text-slate-400">
+            Stały rozmiar partii: 10 zestawów
+          </span>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div>
-            <label htmlFor="gen-count" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Liczba rekordów
+            <label htmlFor="gen-prefix" className="block text-xs font-medium text-slate-300 mb-1.5">
+              Prefiks loginu
             </label>
-            <select
-              id="gen-count"
-              value={recordCount}
-              onChange={(e) => setRecordCount(Number(e.target.value))}
-              className="w-full min-h-[42px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-sm text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
-            >
-              {RECORD_COUNT_OPTIONS.map((n) => (
-                <option key={n} value={n}>
-                  {n}
-                </option>
-              ))}
-            </select>
+            <input
+              id="gen-prefix"
+              type="text"
+              value={loginPrefix}
+              onChange={(e) => setLoginPrefix(e.target.value)}
+              placeholder="nuvio"
+              maxLength={24}
+              className="w-full min-h-[42px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-sm font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+            />
           </div>
 
           <div>
@@ -317,31 +370,16 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
           </div>
 
           <div>
-            <label htmlFor="gen-prefix" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Prefiks loginu
-            </label>
-            <input
-              id="gen-prefix"
-              type="text"
-              value={loginPrefix}
-              onChange={(e) => setLoginPrefix(e.target.value)}
-              placeholder="nuvio"
-              maxLength={24}
-              className="w-full min-h-[42px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-sm font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
-            />
-          </div>
-
-          <div>
             <label htmlFor="gen-domain" className="block text-xs font-medium text-slate-300 mb-1.5">
-              Domena (puste = sam login)
+              Domena e-mail (opcjonalnie)
             </label>
             <input
               id="gen-domain"
               type="text"
               value={emailDomain}
               onChange={(e) => setEmailDomain(e.target.value)}
-              placeholder="example.invalid"
-              maxLength={48}
+              placeholder="np. twojadomena.pl (puste = uzupełnisz ręcznie)"
+              maxLength={64}
               className="w-full min-h-[42px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-sm font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
             />
           </div>
@@ -350,13 +388,13 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
         <div className="pt-3 border-t border-[#1D2E4E] grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label htmlFor="gen-duration" className="block text-xs font-medium text-slate-400 mb-1.5">
-              Domyślny czas przy zapisie do panelu
+              Domyślny okres przy zapisie do panelu
             </label>
             <select
               id="gen-duration"
               value={defaultDurationDays}
               onChange={(e) => setDefaultDurationDays(Number(e.target.value))}
-              className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
+              className="w-full min-h-[40px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
             >
               {DURATION_OPTIONS.map((days) => (
                 <option key={days} value={days}>
@@ -373,7 +411,7 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
               id="gen-devices"
               value={defaultMaxDevices}
               onChange={(e) => setDefaultMaxDevices(Number(e.target.value))}
-              className="w-full min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
+              className="w-full min-h-[40px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
             >
               {DEVICE_LIMIT_OPTIONS.map((opt) => (
                 <option key={opt.value} value={opt.value}>
@@ -387,57 +425,51 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
         <div className="flex flex-wrap gap-2.5 pt-1">
           <button
             type="button"
-            onClick={handleGenerate}
-            className="min-h-[42px] px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white inline-flex items-center gap-1.5"
+            disabled={generating}
+            onClick={() => void handleGenerateBatch()}
+            className="min-h-[42px] px-4 py-2 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-xs font-semibold text-white inline-flex items-center gap-1.5"
           >
             <Sparkles className="w-4 h-4" />
-            Wygeneruj rekordy
+            {generating ? 'Generowanie...' : 'Wygeneruj 10 kont'}
           </button>
 
           <button
             type="button"
-            disabled={records.length === 0}
-            onClick={handleExportCsv}
+            disabled={records.length === 0 || exporting}
+            onClick={() => void handleExportCsv()}
             className="min-h-[42px] px-4 py-2 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] disabled:opacity-40 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5"
           >
             <Download className="w-4 h-4" />
-            Eksportuj CSV
-          </button>
-
-          <button
-            type="button"
-            disabled={records.length === 0}
-            onClick={() => void handleCopyAll()}
-            className="min-h-[42px] px-4 py-2 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] disabled:opacity-40 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5"
-          >
-            {copiedKey === 'all' ? <Check className="w-4 h-4" /> : <Copy className="w-4 h-4" />}
-            Kopiuj dane
+            {exporting ? 'Eksportowanie...' : 'Eksportuj CSV'}
           </button>
 
           {!confirmClear ? (
             <button
               type="button"
-              disabled={records.length === 0}
+              disabled={records.length === 0 || clearingAll}
               onClick={() => setConfirmClear(true)}
               className="min-h-[42px] px-4 py-2 rounded-lg bg-red-950/50 border border-red-800/70 hover:bg-red-950/80 disabled:opacity-40 text-xs font-semibold text-red-200 inline-flex items-center gap-1.5"
             >
               <Trash2 className="w-4 h-4" />
-              Usuń wszystkie rekordy
+              Usuń wszystkie
             </button>
           ) : (
-            <div className="flex items-center gap-2 rounded-lg bg-red-950/40 border border-red-800/70 px-3 py-1.5">
-              <span className="text-xs text-red-200">Na pewno wyczyścić listę?</span>
+            <div className="flex flex-wrap items-center gap-2 rounded-lg bg-red-950/40 border border-red-800/70 px-3 py-1.5">
+              <span className="text-xs text-red-200">
+                Usunąć wszystkie rekordy ({records.length})?
+              </span>
               <button
                 type="button"
-                onClick={handleClearAll}
-                className="min-h-[30px] px-2.5 rounded bg-red-600 hover:bg-red-500 text-[11px] font-semibold text-white"
+                disabled={clearingAll}
+                onClick={() => void handleClearAll()}
+                className="min-h-[32px] px-3 rounded bg-red-600 hover:bg-red-500 disabled:opacity-60 text-[11px] font-semibold text-white"
               >
-                Tak, usuń
+                {clearingAll ? 'Usuwanie...' : 'Tak, usuń'}
               </button>
               <button
                 type="button"
                 onClick={() => setConfirmClear(false)}
-                className="min-h-[30px] px-2.5 rounded border border-[#1D2E4E] text-[11px] text-slate-200 hover:bg-[#101A2E]"
+                className="min-h-[32px] px-3 rounded border border-[#1D2E4E] text-[11px] text-slate-200 hover:bg-[#101A2E]"
               >
                 Anuluj
               </button>
@@ -446,118 +478,221 @@ export function GeneratorView({ onToast, onAccountSaved }: GeneratorViewProps) {
         </div>
       </section>
 
-      {/* Generated records list */}
+      {/* Filter bar + summary */}
       <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] overflow-hidden">
-        <div className="px-5 py-4 border-b border-[#1D2E4E] flex items-center justify-between gap-2">
+        <div className="px-4 sm:px-5 py-4 border-b border-[#1D2E4E] flex flex-col md:flex-row md:items-center justify-between gap-3">
           <h2 className="text-sm font-semibold text-[#E6ECF5] flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-[#60A5FA]" />
-            Wygenerowane rekordy ({records.length})
+            Zapisane rekordy ({visibleRecords.length} z {counts.all})
           </h2>
-          {records.length > 0 && (
-            <span className="text-[11px] text-slate-500">
-              Dane są trzymane wyłącznie w pamięci tej karty — zapisz je lub wyeksportuj przed odświeżeniem.
-            </span>
-          )}
+
+          <div className="flex flex-wrap gap-1.5 text-xs">
+            {(
+              [
+                { id: 'all', label: `Wszystkie (${counts.all})` },
+                { id: 'pending', label: `Do rejestracji (${counts.pending})` },
+                { id: 'created', label: `Utworzone (${counts.created})` },
+                { id: 'inactive', label: `Nieaktywne (${counts.inactive})` },
+              ] as const
+            ).map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setStatusFilter(tab.id)}
+                className={`min-h-[34px] px-3 rounded-lg border text-xs font-medium transition-colors ${
+                  statusFilter === tab.id
+                    ? 'bg-[#12203B] border-[#2563EB] text-white'
+                    : 'bg-[#060A12] border-[#1D2E4E] text-slate-400 hover:text-slate-200'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
 
-        {records.length === 0 ? (
+        {loading ? (
+          <div className="px-5 py-10 text-center text-xs text-slate-400">
+            Wczytywanie rekordów z bazy danych...
+          </div>
+        ) : visibleRecords.length === 0 ? (
           <div className="px-5 py-10 text-center text-xs text-slate-500">
-            Brak rekordów. Wybierz liczbę oraz długość hasła i kliknij <strong className="text-slate-300">Wygeneruj rekordy</strong>.
+            {records.length === 0
+              ? 'Brak wygenerowanych rekordów. Kliknij „Wygeneruj 10 kont”, aby utworzyć nową partię.'
+              : 'Brak rekordów dla wybranego statusu.'}
           </div>
         ) : (
           <div className="divide-y divide-[#1D2E4E]">
-            {records.map((rec) => {
+            {visibleRecords.map((rec) => {
               const showPw = Boolean(visiblePasswords[rec.id]);
+              const emailVal = emailDrafts[rec.id] ?? rec.email;
+              const emailDirty = emailVal.trim() !== rec.email;
+              const manifestUrl = generatedLinks[rec.id];
+
               return (
-                <div
-                  key={rec.id}
-                  className="px-5 py-4 flex flex-col lg:flex-row lg:items-center justify-between gap-3"
-                >
-                  <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-sm font-semibold text-[#E6ECF5] break-all">
-                        {rec.login}
-                      </span>
-                      <span className="font-mono text-xs text-slate-400">
-                        {rec.accountId}
-                      </span>
-                      {rec.savedAccountId && (
-                        <span className="px-2 py-0.5 rounded-full bg-emerald-950/60 border border-emerald-700/70 text-[11px] font-semibold text-emerald-200">
-                          Zapisane w panelu
+                <div key={rec.id} className="p-4 sm:px-5 space-y-3">
+                  <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-mono text-sm font-semibold text-[#E6ECF5] break-all">
+                          {rec.login}
+                        </span>
+                        <span className="font-mono text-xs text-slate-400">
+                          {rec.accountId}
+                        </span>
+                        <span
+                          className={`px-2 py-0.5 rounded-md border text-[11px] font-semibold ${getStatusBadgeClass(rec.status)}`}
+                        >
+                          {STATUS_OPTIONS.find((s) => s.value === rec.status)?.label}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void handleCopy(`login-${rec.id}`, rec.login, 'login')}
+                          aria-label={`Kopiuj login ${rec.login}`}
+                          className="text-slate-400 hover:text-[#93C5FD] text-[11px] inline-flex items-center gap-1"
+                        >
+                          {copiedKey === `login-${rec.id}` ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          Kopiuj login
+                        </button>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="text-slate-500">Hasło:</span>
+                        <code className="font-mono text-[#93C5FD] select-all break-all">
+                          {showPw ? rec.password : '•'.repeat(Math.min(rec.password.length || 16, 16))}
+                        </code>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setVisiblePasswords((prev) => ({
+                              ...prev,
+                              [rec.id]: !prev[rec.id],
+                            }))
+                          }
+                          aria-label={showPw ? 'Ukryj hasło' : 'Pokaż hasło'}
+                          className="p-1.5 rounded text-slate-400 hover:text-[#E6ECF5]"
+                        >
+                          {showPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(`pw-${rec.id}`, rec.password, 'hasło')
+                          }
+                          className="text-slate-400 hover:text-[#93C5FD] text-[11px] inline-flex items-center gap-1"
+                        >
+                          {copiedKey === `pw-${rec.id}` ? (
+                            <Check className="w-3 h-3" />
+                          ) : (
+                            <Copy className="w-3 h-3" />
+                          )}
+                          Kopiuj
+                        </button>
+                        <span className="text-[11px] text-slate-500">
+                          · {formatDateTimePl(rec.createdAt)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <select
+                        aria-label={`Status rekordu ${rec.login}`}
+                        value={rec.status}
+                        disabled={updatingStatusId === rec.id}
+                        onChange={(e) =>
+                          void handleStatusChange(rec, e.target.value as GeneratorRecordStatus)
+                        }
+                        className="min-h-[38px] px-2.5 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-medium text-[#E6ECF5] focus:outline-none focus:border-[#2563EB] disabled:opacity-60"
+                      >
+                        {STATUS_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+
+                      {manifestUrl ? (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleCopy(`link-${rec.id}`, manifestUrl, 'link All-in-One')
+                          }
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] inline-flex items-center gap-1.5"
+                        >
+                          {copiedKey === `link-${rec.id}` ? (
+                            <Check className="w-3.5 h-3.5" />
+                          ) : (
+                            <Copy className="w-3.5 h-3.5" />
+                          )}
+                          Kopiuj link
+                        </button>
+                      ) : !rec.savedAccountRefId ? (
+                        <button
+                          type="button"
+                          disabled={savingPanelId === rec.id}
+                          onClick={() => void handleSaveToPanel(rec)}
+                          className="min-h-[38px] px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          {savingPanelId === rec.id ? 'Zapisywanie...' : 'Zapisz w panelu'}
+                        </button>
+                      ) : (
+                        <span className="min-h-[38px] px-3 rounded-lg border border-emerald-800/70 bg-emerald-950/40 text-xs font-medium text-emerald-200 inline-flex items-center">
+                          W panelu
                         </span>
                       )}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2 text-xs">
-                      <span className="text-slate-500">Hasło:</span>
-                      <code className="font-mono text-[#93C5FD] select-all">
-                        {showPw ? rec.password : '•'.repeat(Math.min(rec.password.length, 16))}
-                      </code>
+
                       <button
                         type="button"
-                        onClick={() =>
-                          setVisiblePasswords((prev) => ({ ...prev, [rec.id]: !prev[rec.id] }))
-                        }
-                        aria-label={showPw ? 'Ukryj hasło' : 'Pokaż hasło'}
-                        className="text-slate-400 hover:text-[#E6ECF5] p-1"
+                        disabled={deletingId === rec.id}
+                        onClick={() => void handleDeleteSingle(rec)}
+                        aria-label={`Usuń rekord ${rec.login}`}
+                        className="min-h-[38px] px-3 py-1.5 rounded-lg border border-red-900/60 hover:bg-red-950/40 disabled:opacity-50 text-red-400 inline-flex items-center justify-center"
                       >
-                        {showPw ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopy(`pw-${rec.id}`, rec.password, 'hasło')
-                        }
-                        className="text-slate-400 hover:text-[#93C5FD] text-[11px] inline-flex items-center gap-1"
-                      >
-                        {copiedKey === `pw-${rec.id}` ? (
-                          <Check className="w-3 h-3" />
-                        ) : (
-                          <Copy className="w-3 h-3" />
-                        )}
-                        Kopiuj
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {rec.allInOneManifestUrl ? (
-                      <button
-                        type="button"
-                        onClick={() =>
-                          void handleCopy(
-                            `link-${rec.id}`,
-                            rec.allInOneManifestUrl!,
-                            'link All-in-One',
-                          )
+                  {/* Editable email row */}
+                  <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-1">
+                    <label
+                      htmlFor={`gen-email-${rec.id}`}
+                      className="text-[11px] font-medium text-slate-400 sm:w-20 shrink-0"
+                    >
+                      E-mail:
+                    </label>
+                    <input
+                      id={`gen-email-${rec.id}`}
+                      type="email"
+                      value={emailVal}
+                      onChange={(e) =>
+                        setEmailDrafts((prev) => ({ ...prev, [rec.id]: e.target.value }))
+                      }
+                      onBlur={() => void handleSaveEmail(rec)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void handleSaveEmail(rec);
                         }
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg border border-[#2563EB]/70 hover:bg-[#101E38] text-xs font-semibold text-[#93C5FD] inline-flex items-center gap-1.5"
-                      >
-                        {copiedKey === `link-${rec.id}` ? (
-                          <Check className="w-3.5 h-3.5" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        Kopiuj link Nuvio
-                      </button>
-                    ) : (
+                      }}
+                      placeholder="Opcjonalnie wpisz adres e-mail..."
+                      className="flex-1 min-w-0 min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs font-mono text-[#E6ECF5] placeholder:text-slate-600 focus:outline-none focus:border-[#2563EB]"
+                    />
+                    {emailDirty && (
                       <button
                         type="button"
-                        disabled={savingId === rec.id}
-                        onClick={() => void handleSaveToPanel(rec)}
-                        className="min-h-[36px] px-3 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-60 text-xs font-semibold text-white inline-flex items-center gap-1.5"
+                        disabled={savingEmailId === rec.id}
+                        onClick={() => void handleSaveEmail(rec)}
+                        className="min-h-[38px] px-3 rounded-lg bg-[#12203B] border border-[#2563EB] hover:bg-[#192D54] disabled:opacity-60 text-xs font-semibold text-[#93C5FD] shrink-0"
                       >
-                        <Plus className="w-3.5 h-3.5" />
-                        {savingId === rec.id ? 'Zapisywanie...' : 'Zapisz w panelu'}
+                        {savingEmailId === rec.id ? 'Zapisywanie...' : 'Zapisz e-mail'}
                       </button>
                     )}
-                    <button
-                      type="button"
-                      onClick={() => setRecords((prev) => prev.filter((item) => item.id !== rec.id))}
-                      aria-label={`Usuń rekord ${rec.login}`}
-                      className="min-h-[36px] px-2.5 py-1.5 rounded-lg border border-red-900/60 hover:bg-red-950/40 text-red-400"
-                    >
-                      <Trash2 className="w-3.5 h-3.5" />
-                    </button>
                   </div>
                 </div>
               );

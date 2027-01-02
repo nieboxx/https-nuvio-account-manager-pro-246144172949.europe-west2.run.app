@@ -68,6 +68,7 @@ import {
   type TmdbCatalogKind,
 } from '../services/tmdbService.ts';
 import {
+  buildTorboxM3uPlaylist,
   formatBytesPl,
   getTorboxLibrary,
   getTorboxStreamRedirectUrl,
@@ -75,6 +76,7 @@ import {
   isValidInfoHash,
   resolveAndPlayByHash,
   searchTorboxCombined,
+  type TorboxM3uCategory,
   type TorboxTorrentItem,
 } from '../services/torboxService.ts';
 import { Readable } from 'node:stream';
@@ -2710,6 +2712,51 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   }
 
   router.get('/:token/torbox/stream/:type/:id.json', resolveAddonToken, handleTorboxStream);
+
+  router.get('/:token/torbox/playlist.m3u', resolveAddonToken, async (req: AddonRequest, res) => {
+    try {
+      const account = req.addonAccount!;
+      if (!isAccountActive(account)) {
+        res.status(403).type('text/plain; charset=utf-8').send('#EXTM3U\n# Konto wygasło lub zostało zablokowane.\n');
+        return;
+      }
+      if (!isTorboxConfigured()) {
+        res.status(503).type('text/plain; charset=utf-8').send('#EXTM3U\n# TorBox API nie jest skonfigurowany na serwerze.\n');
+        return;
+      }
+
+      const rawCategory = typeof req.query.category === 'string' ? req.query.category.trim() : 'all';
+      const category: TorboxM3uCategory | 'all' =
+        rawCategory === 'Filmy' || rawCategory === 'Seriale' || rawCategory === 'Inne'
+          ? rawCategory
+          : 'all';
+      const forceRefresh = req.query.refresh === 'true';
+      const token = String(req.params.token || '');
+
+      const [savedPublicUrl, items] = await Promise.all([
+        resolveSavedAddonPublicUrl(db),
+        getTorboxLibrary(forceRefresh),
+      ]);
+      const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const { m3u, counts } = buildTorboxM3uPlaylist(
+        items,
+        (torrentId, fileId) =>
+          `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play/${torrentId}/${fileId}`,
+        { category },
+      );
+
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+      res.setHeader('Content-Disposition', 'inline; filename="torbox-playlist.m3u"');
+      res.setHeader('X-Torbox-Counts', JSON.stringify(counts));
+      res.send(m3u);
+    } catch (err) {
+      res
+        .status(502)
+        .type('text/plain; charset=utf-8')
+        .send(`#EXTM3U\n# Błąd pobierania biblioteki TorBox: ${err instanceof Error ? err.message : 'nieznany'}\n`);
+    }
+  });
 
   router.get('/:token/torbox/play/:torrentId/:fileId', resolveAddonToken, async (req: AddonRequest, res) => {
     try {

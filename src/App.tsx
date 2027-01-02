@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Bell,
   Clapperboard,
+  Cloud,
   HardDrive,
   History,
   KeyRound,
@@ -50,6 +51,7 @@ import { AddonView } from './components/views/AddonView';
 import { WebdavView } from './components/views/WebdavView';
 import { IptvView } from './components/views/IptvView';
 import { VodView } from './components/views/VodView';
+import { TorboxView } from './components/views/TorboxView';
 import { GeneratorView } from './components/views/GeneratorView';
 import { ToolsView } from './components/views/ToolsView';
 import { IntegrationView } from './components/views/IntegrationView';
@@ -58,13 +60,14 @@ import { SettingsView } from './components/views/SettingsView';
 const NAV_ITEMS: Array<{ id: ActiveTab; label: string; icon: typeof LayoutDashboard }> = [
   { id: 'dashboard', label: 'Pulpit', icon: LayoutDashboard },
   { id: 'accounts', label: 'Konta', icon: Users },
-  { id: 'generator', label: 'Generator', icon: Sparkles },
+  { id: 'generator', label: 'Account Generator PRO', icon: Sparkles },
   { id: 'history', label: 'Historia', icon: History },
   { id: 'notifications', label: 'Powiadomienia', icon: Bell },
   { id: 'tools', label: 'Alerty, Limity i Kopia', icon: SlidersHorizontal },
   { id: 'webdav', label: 'WebDAV', icon: HardDrive },
   { id: 'iptv', label: 'IPTV', icon: Tv },
   { id: 'vod', label: 'VOD', icon: Clapperboard },
+  { id: 'torbox', label: 'TorBox', icon: Cloud },
   { id: 'addon', label: 'Dodatek Nuvio', icon: Puzzle },
   { id: 'api', label: 'API', icon: KeyRound },
   { id: 'integration', label: 'Integracja Nuvio', icon: PlugZap },
@@ -728,6 +731,13 @@ function AdminApp() {
 
           {activeTab === 'vod' && (
             <VodView
+              onCreateAccount={() => setAccountModal({ mode: 'create' })}
+              onToast={showToast}
+            />
+          )}
+
+          {activeTab === 'torbox' && (
+            <TorboxView
               onCreateAccount={() => setAccountModal({ mode: 'create' })}
               onToast={showToast}
             />
