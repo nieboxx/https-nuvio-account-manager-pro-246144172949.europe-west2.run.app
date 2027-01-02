@@ -107,7 +107,7 @@ import { recordAccountWatchEvent } from '../services/watchHistoryService.ts';
 import { getBannerPng, getLogoPng, getPosterPng } from './addonPng.ts';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-const MAX_PROXY_RESPONSE_BYTES = 5 * 1024 * 1024;
+const MAX_PROXY_RESPONSE_BYTES = 10 * 1024 * 1024;
 const ALLOWED_PROXY_RESOURCES = new Set(['catalog', 'meta', 'stream', 'subtitles', 'addon_catalog']);
 
 export function validateUpstreamManifestUrl(rawUrl: string): {
@@ -115,6 +115,7 @@ export function validateUpstreamManifestUrl(rawUrl: string): {
   reason?: string;
   manifestUrl?: string;
   upstreamBaseUrl?: string;
+  upstreamSearch?: string;
   host?: string;
 } {
   let trimmed = rawUrl.trim();
@@ -144,13 +145,27 @@ export function validateUpstreamManifestUrl(rawUrl: string): {
     valid: true,
     manifestUrl,
     upstreamBaseUrl,
+    upstreamSearch: parsed.search || '',
     host: parsed.hostname,
   };
 }
 
+function encodeStremioPathSegment(segment: string): string {
+  // Stremio/AIOStreams expect literal ':' in series/episode IDs (e.g. tt1234567:1:2)
+  return encodeURIComponent(segment).replaceAll('%3A', ':');
+}
+
+function safeUpstreamHost(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).hostname;
+  } catch {
+    return 'unknown';
+  }
+}
+
 export async function fetchUpstreamJson(
   url: string,
-  timeoutMs = 10_000,
+  timeoutMs = 12_000,
 ): Promise<{
   ok: boolean;
   status?: number;
@@ -159,17 +174,81 @@ export async function fetchUpstreamJson(
   latencyMs: number;
 }> {
   const started = Date.now();
+  const maxRedirects = 3;
+  let currentUrl = url;
+
   try {
-    const response = await fetch(url, {
-      method: 'GET',
-      headers: {
-        Accept: 'application/json',
-        'User-Agent': 'Nuvio-Account-Manager-Proxy/1.0',
-      },
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    let response: globalThis.Response | null = null;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      const elapsed = Date.now() - started;
+      const remainingMs = timeoutMs - elapsed;
+      if (remainingMs <= 250) {
+        return {
+          ok: false,
+          status: 504,
+          latencyMs: elapsed,
+          error: 'Przekroczono limit czasu odpowiedzi serwera źródłowego.',
+        };
+      }
+
+      response = await fetch(currentUrl, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json, */*',
+          'Accept-Language': 'pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7',
+          'User-Agent': 'Mozilla/5.0 (compatible; Stremio/4.4)',
+        },
+        redirect: 'manual',
+        signal: AbortSignal.timeout(remainingMs),
+      });
+
+      if (
+        response.status === 301 ||
+        response.status === 302 ||
+        response.status === 303 ||
+        response.status === 307 ||
+        response.status === 308
+      ) {
+        const location = response.headers.get('location');
+        if (!location || hop === maxRedirects) {
+          return {
+            ok: false,
+            status: 502,
+            latencyMs: Date.now() - started,
+            error: 'Serwer źródłowy zwrócił zbyt wiele przekierowań.',
+          };
+        }
+        let resolvedNext = '';
+        try {
+          resolvedNext = new URL(location, currentUrl).toString();
+        } catch {
+          return {
+            ok: false,
+            status: 502,
+            latencyMs: Date.now() - started,
+            error: 'Nieprawidłowy adres przekierowania serwera źródłowego.',
+          };
+        }
+        const redirectCheck = validateExternalHttpsUrl(resolvedNext);
+        if (!redirectCheck.valid || !redirectCheck.url) {
+          return {
+            ok: false,
+            status: 502,
+            latencyMs: Date.now() - started,
+            error: 'Zablokowano niebezpieczne przekierowanie serwera źródłowego.',
+          };
+        }
+        currentUrl = redirectCheck.url.toString();
+        continue;
+      }
+
+      break;
+    }
+
     const latencyMs = Date.now() - started;
+    if (!response) {
+      return { ok: false, status: 502, latencyMs, error: 'Brak odpowiedzi z serwera źródłowego.' };
+    }
 
     if (!response.ok) {
       return {
@@ -186,7 +265,7 @@ export async function fetchUpstreamJson(
         ok: false,
         status: 502,
         latencyMs,
-        error: 'Odpowiedź serwera źródłowego przekracza limit 5 MB.',
+        error: 'Odpowiedź serwera źródłowego przekracza limit 10 MB.',
       };
     }
 
@@ -207,7 +286,7 @@ export async function fetchUpstreamJson(
             ok: false,
             status: 502,
             latencyMs,
-            error: 'Odpowiedź serwera źródłowego przekracza limit 5 MB.',
+            error: 'Odpowiedź serwera źródłowego przekracza limit 10 MB.',
           };
         }
         chunks.push(value);
@@ -1240,9 +1319,9 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       if (!proxyRow) return;
 
       const resource = String(req.params.resource || '').trim();
-      const type = String(req.params.type || '').trim();
-      const itemId = String(req.params.id || '').trim();
-      const extra = req.params.extra !== undefined ? String(req.params.extra) : null;
+      const type = safeDecodeParam(req.params.type).trim();
+      const itemId = safeDecodeParam(req.params.id).trim();
+      const extra = req.params.extra !== undefined ? safeDecodeParam(req.params.extra) : null;
 
       if (!ALLOWED_PROXY_RESOURCES.has(resource)) {
         res.status(404).json({ error: 'Nieobsługiwany zasób dodatku.' });
@@ -1297,19 +1376,28 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
-      const encodedParts = [encodeURIComponent(resource), encodeURIComponent(type), encodeURIComponent(itemId)];
+      const encodedParts = [
+        encodeStremioPathSegment(resource),
+        encodeStremioPathSegment(type),
+        encodeStremioPathSegment(itemId),
+      ];
       if (extra !== null) {
-        encodedParts.push(encodeURIComponent(extra));
+        encodedParts.push(encodeStremioPathSegment(extra));
       }
-      const targetUrl = `${upstreamCheck.upstreamBaseUrl}/${encodedParts.join('/')}.json`;
+      const upstreamSearch = upstreamCheck.upstreamSearch || '';
+      const targetUrl = `${upstreamCheck.upstreamBaseUrl}/${encodedParts.join('/')}.json${upstreamSearch}`;
 
       if (!targetUrl.startsWith(`${upstreamCheck.upstreamBaseUrl}/`)) {
         res.status(400).json({ error: 'Nieprawidłowa ścieżka źródłowa.' });
         return;
       }
 
-      const upstream = await fetchUpstreamJson(targetUrl, 10_000);
+      const timeoutMs = resource === 'stream' ? 25_000 : 12_000;
+      const upstream = await fetchUpstreamJson(targetUrl, timeoutMs);
       if (!upstream.ok || upstream.data === undefined) {
+        console.warn(
+          `[Proxy ${resource}] ${safeUpstreamHost(upstreamCheck.upstreamBaseUrl)} -> HTTP ${upstream.status ?? 502} (${upstream.latencyMs}ms): ${upstream.error || 'błąd'}`,
+        );
         res
           .status(upstream.status || 502)
           .json({ error: upstream.error || 'Błąd komunikacji z dodatkiem źródłowym.' });
@@ -2713,6 +2801,67 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
   router.get('/:token/torbox/stream/:type/:id.json', resolveAddonToken, handleTorboxStream);
 
+  const torboxM3uPosterCache = new Map<string, { url: string; expiresAt: number }>();
+  const MAX_TORBOX_POSTER_CACHE = 500;
+
+  async function resolveTorboxM3uPosters(
+    items: TorboxTorrentItem[],
+    fallbackPosterUrl: string,
+  ): Promise<Record<number, string>> {
+    const posters: Record<number, string> = {};
+    if (!isTmdbConfigured()) {
+      for (const item of items) {
+        if (item.downloadFinished || item.cached) {
+          posters[item.id] = fallbackPosterUrl;
+        }
+      }
+      return posters;
+    }
+
+    const now = Date.now();
+    const pending: TorboxTorrentItem[] = [];
+    for (const item of items) {
+      if (!item.downloadFinished && !item.cached) continue;
+      if (item.videoFiles.length === 0) continue;
+      const cacheKey = item.name.trim().toLowerCase();
+      const cached = torboxM3uPosterCache.get(cacheKey);
+      if (cached && cached.expiresAt > now) {
+        posters[item.id] = cached.url || fallbackPosterUrl;
+      } else {
+        pending.push(item);
+      }
+    }
+
+    // Cap uncached TMDB lookups per request so large libraries stay fast
+    const toLookup = pending.slice(0, 40);
+    const batchSize = 6;
+    for (let i = 0; i < toLookup.length; i += batchSize) {
+      const batch = toLookup.slice(i, i + batchSize);
+      await Promise.all(
+        batch.map(async (item) => {
+          const cacheKey = item.name.trim().toLowerCase();
+          const match = await findTmdbMatchForRelease(item.name).catch(() => null);
+          const posterUrl = match?.poster || '';
+          if (torboxM3uPosterCache.size >= MAX_TORBOX_POSTER_CACHE) {
+            const oldest = torboxM3uPosterCache.keys().next().value;
+            if (oldest !== undefined) torboxM3uPosterCache.delete(oldest);
+          }
+          torboxM3uPosterCache.set(cacheKey, {
+            url: posterUrl,
+            expiresAt: Date.now() + (posterUrl ? 12 * 60 * 60 * 1000 : 60 * 60 * 1000),
+          });
+          posters[item.id] = posterUrl || fallbackPosterUrl;
+        }),
+      );
+    }
+
+    for (const item of pending.slice(40)) {
+      posters[item.id] = fallbackPosterUrl;
+    }
+
+    return posters;
+  }
+
   router.get('/:token/torbox/playlist.m3u', resolveAddonToken, async (req: AddonRequest, res) => {
     try {
       const account = req.addonAccount!;
@@ -2738,11 +2887,15 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         getTorboxLibrary(forceRefresh),
       ]);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+      const postersByTorrentId = await resolveTorboxM3uPosters(
+        items,
+        `${baseUrl}/addon/poster-active.png`,
+      );
       const { m3u, counts } = buildTorboxM3uPlaylist(
         items,
         (torrentId, fileId) =>
           `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play/${torrentId}/${fileId}`,
-        { category },
+        { category, postersByTorrentId },
       );
 
       res.setHeader('Cache-Control', 'no-store');
@@ -3263,6 +3416,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     Array<{
       proxy: ProxiedAddonRecord;
       upstreamBaseUrl: string;
+      upstreamSearch: string;
       manifest: Record<string, unknown> | null;
       resources: Set<string>;
     }>
@@ -3277,20 +3431,32 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       enabledProxies.map(async (proxy) => {
         const validated = validateUpstreamManifestUrl(proxy.upstreamManifestUrl);
         if (!validated.valid || !validated.manifestUrl || !validated.upstreamBaseUrl) {
-          return { proxy, upstreamBaseUrl: '', manifest: null, resources: new Set<string>() };
+          return {
+            proxy,
+            upstreamBaseUrl: '',
+            upstreamSearch: '',
+            manifest: null,
+            resources: new Set<string>(),
+          };
         }
+        const upstreamSearch = validated.upstreamSearch || '';
         const cached = proxyManifestCache.get(proxy.id);
         let manifest: Record<string, unknown> | null = null;
         if (cached && cached.expiresAt > Date.now() && cached.upstreamBaseUrl === validated.upstreamBaseUrl) {
           manifest = cached.manifest;
         } else {
-          const fetched = await fetchUpstreamJson(validated.manifestUrl, 4500);
+          const fetched = await fetchUpstreamJson(validated.manifestUrl, 10_000);
           manifest =
             fetched.ok && fetched.data && typeof fetched.data === 'object'
               ? (fetched.data as Record<string, unknown>)
               : null;
+          if (!manifest) {
+            console.warn(
+              `[Proxy manifest] ${safeUpstreamHost(validated.upstreamBaseUrl)} -> HTTP ${fetched.status ?? 502} (${fetched.latencyMs}ms): ${fetched.error || 'błąd'}`,
+            );
+          }
           proxyManifestCache.set(proxy.id, {
-            expiresAt: Date.now() + (manifest ? 5 * 60 * 1000 : 60 * 1000),
+            expiresAt: Date.now() + (manifest ? 5 * 60 * 1000 : 15 * 1000),
             manifest,
             upstreamBaseUrl: validated.upstreamBaseUrl,
           });
@@ -3304,7 +3470,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
             resources.add((r as { name: string }).name);
           }
         }
-        return { proxy, upstreamBaseUrl: validated.upstreamBaseUrl, manifest, resources };
+        return { proxy, upstreamBaseUrl: validated.upstreamBaseUrl, upstreamSearch, manifest, resources };
       }),
     );
   }
@@ -3313,29 +3479,37 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
     type: string,
     rawId: string,
   ): Promise<Array<Record<string, unknown>>> {
-    const cacheKey = `stream:${type}:${rawId}`;
-    const cached = getCachedProxyResource<Array<Record<string, unknown>>>(cacheKey);
-    if (cached) return cached;
-
     const loaded = await loadEnabledProxyManifests();
     const streamProxies = loaded.filter(
       (entry) => entry.upstreamBaseUrl && (entry.resources.size === 0 || entry.resources.has('stream')),
     );
     if (streamProxies.length === 0) return [];
-    let anySucceeded = false;
+
+    const proxySignature = streamProxies.map((entry) => entry.proxy.id).join(',');
+    const cacheKey = `stream:${proxySignature}:${type}:${rawId}`;
+    const cached = getCachedProxyResource<Array<Record<string, unknown>>>(cacheKey);
+    if (cached) return cached;
+
+    let allSucceeded = true;
     const results = await Promise.all(
       streamProxies.map(async (entry) => {
-        const targetUrl = `${entry.upstreamBaseUrl}/stream/${encodeURIComponent(type)}/${encodeURIComponent(rawId)}.json`;
-        const fetched = await fetchUpstreamJson(targetUrl, 8000);
-        if (!fetched.ok || !fetched.data || typeof fetched.data !== 'object') return [];
-        anySucceeded = true;
+        const targetUrl = `${entry.upstreamBaseUrl}/stream/${encodeStremioPathSegment(type)}/${encodeStremioPathSegment(rawId)}.json${entry.upstreamSearch}`;
+        const fetched = await fetchUpstreamJson(targetUrl, 25_000);
+        if (!fetched.ok || !fetched.data || typeof fetched.data !== 'object') {
+          allSucceeded = false;
+          console.warn(
+            `[AIO stream] ${safeUpstreamHost(entry.upstreamBaseUrl)} -> HTTP ${fetched.status ?? 502} (${fetched.latencyMs}ms): ${fetched.error || 'błąd'}`,
+          );
+          return [];
+        }
         const streams = (fetched.data as { streams?: unknown }).streams;
         return Array.isArray(streams) ? (streams as Array<Record<string, unknown>>) : [];
       }),
     );
     const merged = results.flat();
-    if (anySucceeded && merged.length > 0) {
-      setCachedProxyResource(cacheKey, merged, 45 * 1000);
+    // Only cache when every upstream succeeded so a slow/failing scraper never locks in partial results
+    if (allSucceeded && merged.length > 0) {
+      setCachedProxyResource(cacheKey, merged, 30 * 1000);
     }
     return merged;
   }
@@ -4004,6 +4178,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   }
 
   router.get('/:token/all/stream/:type/:id.json', resolveAddonToken, handleUnifiedStream);
+  router.get('/:token/all/stream/:type/:id/:extra.json', resolveAddonToken, handleUnifiedStream);
 
   router.get('/:token/all/subtitles/:type/:id.json', resolveAddonToken, handleSubtitlesRequest);
   router.get('/:token/all/subtitles/:type/:id/:extra.json', resolveAddonToken, handleSubtitlesRequest);

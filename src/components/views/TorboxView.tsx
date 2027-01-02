@@ -516,6 +516,11 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
             <strong className="text-slate-200">
               {m3uCategory === 'all' ? 'Wszystkie (Filmy, Seriale, Inne)' : m3uCategory}
             </strong>
+            {' · '}
+            Plakaty TMDB:{' '}
+            <strong className={status?.tmdbConfigured ? 'text-emerald-400' : 'text-amber-300'}>
+              {status?.tmdbConfigured ? 'Aktywne (tvg-logo)' : 'Wymaga TMDB_API_KEY na serwerze'}
+            </strong>
           </span>
           {lastRefreshedAt && (
             <span>Ostatnie odświeżenie: {formatDateTimePl(lastRefreshedAt)}</span>

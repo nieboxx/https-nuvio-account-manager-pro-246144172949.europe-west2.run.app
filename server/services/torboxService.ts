@@ -936,19 +936,30 @@ export function classifyTorboxCategory(
 export function buildTorboxM3uPlaylist(
   items: TorboxTorrentItem[],
   buildStreamUrl: (torrentId: number, fileId: number) => string,
-  options?: { category?: TorboxM3uCategory | 'all' },
+  options?: {
+    category?: TorboxM3uCategory | 'all';
+    postersByTorrentId?: Record<number, string>;
+  },
 ): {
   m3u: string;
   counts: { Filmy: number; Seriale: number; Inne: number; total: number };
 } {
   const filterCategory = options?.category && options.category !== 'all' ? options.category : null;
+  const posters = options?.postersByTorrentId;
   const counts = { Filmy: 0, Seriale: 0, Inne: 0, total: 0 };
-  const entries: Array<{ category: TorboxM3uCategory; title: string; url: string; id: string }> = [];
+  const entries: Array<{
+    category: TorboxM3uCategory;
+    title: string;
+    url: string;
+    id: string;
+    logoUrl: string;
+  }> = [];
 
   for (const item of items) {
     if (!item.downloadFinished && !item.cached) continue;
     const usableFiles = item.videoFiles.filter((vf) => !SAMPLE_FILE_RE.test(vf.shortName));
     if (usableFiles.length === 0) continue;
+    const itemLogo = posters?.[item.id] || '';
 
     for (const vf of usableFiles) {
       const category = classifyTorboxCategory(item, vf);
@@ -973,6 +984,7 @@ export function buildTorboxM3uPlaylist(
         title: title || `TorBox #${item.id}`,
         url: buildStreamUrl(item.id, vf.id),
         id: `torbox-${item.id}-${vf.id}`,
+        logoUrl: itemLogo,
       });
     }
   }
@@ -990,8 +1002,9 @@ export function buildTorboxM3uPlaylist(
 
   const lines = ['#EXTM3U'];
   for (const entry of entries) {
+    const logoAttr = entry.logoUrl ? ` tvg-logo="${escapeM3uAttr(entry.logoUrl)}"` : '';
     lines.push(
-      `#EXTINF:-1 tvg-id="${escapeM3uAttr(entry.id)}" tvg-name="${escapeM3uAttr(entry.title)}" group-title="${escapeM3uAttr(entry.category)}",${entry.title}`,
+      `#EXTINF:-1 tvg-id="${escapeM3uAttr(entry.id)}" tvg-name="${escapeM3uAttr(entry.title)}"${logoAttr} group-title="${escapeM3uAttr(entry.category)}",${entry.title}`,
     );
     lines.push(entry.url);
   }
