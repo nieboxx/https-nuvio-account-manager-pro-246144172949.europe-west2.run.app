@@ -152,6 +152,10 @@ export function getEventTypeLabel(eventType: string): string {
       return 'Wygenerowano rekordy (Account Generator PRO)';
     case 'GENERATOR_RECORDS_CLEARED':
       return 'Wyczyszczono rekordy generatora';
+    case 'TORBOX_DUPLICATES_CLEANED':
+      return 'Usunięto duplikaty z TorBox';
+    case 'TORBOX_LIST_LOCK_UPDATED':
+      return 'Zmieniono blokadę czasową listy TorBox';
     default:
       return eventType;
   }

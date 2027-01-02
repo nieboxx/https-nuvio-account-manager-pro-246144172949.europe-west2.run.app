@@ -933,26 +933,135 @@ export function classifyTorboxCategory(
   return 'Inne';
 }
 
+const DEDUPE_NOISE_RE =
+  /\b(?:2160p|1080p|720p|480p|576p|4k|uhd|fhd|hd|sd|bluray|blu\s+ray|bdrip|brrip|web\s+dl|webdl|webrip|web|hdtv|hdrip|dvdrip|remux|hdr10|hdr|dv|dovi|dolby|vision|atmos|x264|x265|h264|h265|hevc|av1|xvid|aac|ac3|eac3|dts|truehd|flac|ddp\d?|dd\d?|multi|dual|pl|pol|polish|eng|lektor|dubbing|dub|napisy|sub|subs|subbed|amzn|nf|dsnp|hmax|atvp|proper|repack|internal|limited|extended|unrated|imax|pldub|plsub)\b/gi;
+
+function normalizeTitleForDedupe(raw: string): string {
+  const withoutExt = raw.replace(/\.(mp4|mkv|avi|mov|wmv|webm|m4v|ts|m2ts|mpg|mpeg)$/i, '');
+  const yearMatch = withoutExt.match(/(?:^|[\s._\-(\[])((?:19|20)\d{2})(?:[\s._\-)\]]|$)/);
+  const year = yearMatch?.[1] || '';
+  const epMatch = withoutExt.match(/\b(s\d{1,2}\s*e\d{1,3})\b/i);
+  const ep = epMatch ? epMatch[1]!.replace(/\s+/g, '').toLowerCase() : '';
+
+  let cleaned = withoutExt
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[._()\-+]+/g, ' ')
+    .replace(DEDUPE_NOISE_RE, ' ');
+  if (year) {
+    cleaned = cleaned.replace(new RegExp(`\\b${year}\\b`, 'g'), ' ');
+  }
+  if (ep) {
+    cleaned = cleaned.replace(/\bs\d{1,2}\s*e\d{1,3}\b/gi, ' ');
+  }
+  cleaned = cleaned
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replaceAll('ł', 'l')
+    .replaceAll('Ł', 'L')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length < 2) {
+    cleaned = withoutExt.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  }
+  return [cleaned, year, ep].filter(Boolean).join('|');
+}
+
+function scoreTorboxItem(item: TorboxTorrentItem, file?: TorboxFileEntry): number {
+  let score = 0;
+  if (item.downloadFinished) score += 1000;
+  else if (item.cached) score += 700;
+
+  const tag = file?.polishTag ?? item.polishTag;
+  if (tag === 'lektor') score += 400;
+  else if (tag === 'dubbing') score += 350;
+  else if (tag === 'napisy') score += 250;
+  else if (tag === 'pl') score += 150;
+
+  score += item.resolutionRank * 25;
+  if (item.hasPolishSubtitleFile) score += 20;
+
+  const sizeMb = (file?.sizeBytes ?? item.sizeBytes) / (1024 * 1024);
+  score += Math.min(15, Math.log10(Math.max(10, sizeMb)) * 3);
+  return score;
+}
+
+export interface TorboxDuplicateGroup {
+  key: string;
+  displayTitle: string;
+  keep: TorboxTorrentItem;
+  duplicates: TorboxTorrentItem[];
+}
+
+export function findTorboxDuplicates(items: TorboxTorrentItem[]): {
+  groups: TorboxDuplicateGroup[];
+  duplicateCount: number;
+  reclaimableBytes: number;
+} {
+  const byKey = new Map<string, TorboxTorrentItem[]>();
+
+  for (const item of items) {
+    const baseName = item.name || item.videoFiles[0]?.shortName || '';
+    const key = normalizeTitleForDedupe(baseName) || (item.hash ? `hash:${item.hash.toLowerCase()}` : `id:${item.id}`);
+    const list = byKey.get(key);
+    if (list) {
+      list.push(item);
+    } else {
+      byKey.set(key, [item]);
+    }
+  }
+
+  const groups: TorboxDuplicateGroup[] = [];
+  let duplicateCount = 0;
+  let reclaimableBytes = 0;
+
+  for (const [key, list] of byKey.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => scoreTorboxItem(b) - scoreTorboxItem(a));
+    const keep = sorted[0]!;
+    const duplicates = sorted.slice(1);
+    duplicateCount += duplicates.length;
+    for (const dup of duplicates) {
+      reclaimableBytes += dup.sizeBytes || 0;
+    }
+    groups.push({
+      key,
+      displayTitle: cleanM3uDisplayTitle(keep.name),
+      keep,
+      duplicates,
+    });
+  }
+
+  groups.sort((a, b) => b.duplicates.length - a.duplicates.length || a.displayTitle.localeCompare(b.displayTitle, 'pl'));
+  return { groups, duplicateCount, reclaimableBytes };
+}
+
 export function buildTorboxM3uPlaylist(
   items: TorboxTorrentItem[],
   buildStreamUrl: (torrentId: number, fileId: number) => string,
   options?: {
     category?: TorboxM3uCategory | 'all';
     postersByTorrentId?: Record<number, string>;
+    dedupe?: boolean;
   },
 ): {
   m3u: string;
-  counts: { Filmy: number; Seriale: number; Inne: number; total: number };
+  counts: { Filmy: number; Seriale: number; Inne: number; total: number; dedupedCount: number };
 } {
   const filterCategory = options?.category && options.category !== 'all' ? options.category : null;
   const posters = options?.postersByTorrentId;
-  const counts = { Filmy: 0, Seriale: 0, Inne: 0, total: 0 };
-  const entries: Array<{
+  const shouldDedupe = options?.dedupe !== false;
+  const counts = { Filmy: 0, Seriale: 0, Inne: 0, total: 0, dedupedCount: 0 };
+  const rawEntries: Array<{
     category: TorboxM3uCategory;
     title: string;
     url: string;
     id: string;
     logoUrl: string;
+    dedupeKey: string;
+    qualityScore: number;
   }> = [];
 
   for (const item of items) {
@@ -963,10 +1072,6 @@ export function buildTorboxM3uPlaylist(
 
     for (const vf of usableFiles) {
       const category = classifyTorboxCategory(item, vf);
-      counts[category] += 1;
-      counts.total += 1;
-      if (filterCategory && category !== filterCategory) continue;
-
       const baseTitle =
         usableFiles.length === 1
           ? cleanM3uDisplayTitle(item.name || vf.shortName)
@@ -979,14 +1084,43 @@ export function buildTorboxM3uPlaylist(
       const plBadge = vf.polishTag !== 'none' ? ` [${vf.polishTag.toUpperCase()}]` : '';
       const title = `${baseTitle}${hasEpisodeInTitle ? '' : episodeBadge}${plBadge}`.trim();
 
-      entries.push({
+      const dedupeSource =
+        usableFiles.length === 1 ? item.name || vf.shortName : `${vf.shortName}${episodeBadge}`;
+      const dedupeKey = `${category}:${normalizeTitleForDedupe(dedupeSource)}`;
+
+      rawEntries.push({
         category,
         title: title || `TorBox #${item.id}`,
         url: buildStreamUrl(item.id, vf.id),
         id: `torbox-${item.id}-${vf.id}`,
         logoUrl: itemLogo,
+        dedupeKey,
+        qualityScore: scoreTorboxItem(item, vf),
       });
     }
+  }
+
+  let selectedEntries = rawEntries;
+  if (shouldDedupe) {
+    const bestByKey = new Map<string, (typeof rawEntries)[number]>();
+    for (const entry of rawEntries) {
+      const existing = bestByKey.get(entry.dedupeKey);
+      if (!existing || entry.qualityScore > existing.qualityScore) {
+        if (existing) counts.dedupedCount += 1;
+        bestByKey.set(entry.dedupeKey, entry);
+      } else {
+        counts.dedupedCount += 1;
+      }
+    }
+    selectedEntries = Array.from(bestByKey.values());
+  }
+
+  const entries: typeof rawEntries = [];
+  for (const entry of selectedEntries) {
+    counts[entry.category] += 1;
+    counts.total += 1;
+    if (filterCategory && entry.category !== filterCategory) continue;
+    entries.push(entry);
   }
 
   const orderRank: Record<TorboxM3uCategory, number> = {

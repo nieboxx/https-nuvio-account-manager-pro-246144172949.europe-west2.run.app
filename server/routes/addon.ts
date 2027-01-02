@@ -79,6 +79,10 @@ import {
   type TorboxM3uCategory,
   type TorboxTorrentItem,
 } from '../services/torboxService.ts';
+import {
+  computeTorboxListLockStatus,
+  loadTorboxListLock,
+} from '../services/torboxLockService.ts';
 import { Readable } from 'node:stream';
 import {
   decodeWebdavPathId,
@@ -322,6 +326,76 @@ function isSafePathSegment(segment: string): boolean {
     return false;
   }
   return true;
+}
+
+const torboxM3uPosterCache = new Map<string, { url: string; expiresAt: number }>();
+const MAX_TORBOX_POSTER_CACHE = 800;
+
+export function clearTorboxM3uPosterCache(): void {
+  torboxM3uPosterCache.clear();
+}
+
+export async function resolveTorboxM3uPosters(
+  items: TorboxTorrentItem[],
+  fallbackPosterUrl: string,
+): Promise<{
+  posters: Record<number, string>;
+  matchedCount: number;
+  eligibleCount: number;
+}> {
+  const posters: Record<number, string> = {};
+  const now = Date.now();
+  const pending: TorboxTorrentItem[] = [];
+  let eligibleCount = 0;
+  let matchedCount = 0;
+
+  for (const item of items) {
+    if (!item.downloadFinished && !item.cached) continue;
+    if (item.videoFiles.length === 0) continue;
+    eligibleCount += 1;
+    const cacheKey = item.name.trim().toLowerCase();
+    const cached = torboxM3uPosterCache.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      if (cached.url) matchedCount += 1;
+      posters[item.id] = cached.url || fallbackPosterUrl;
+    } else {
+      pending.push(item);
+    }
+  }
+
+  // Cap uncached lookups per request at 120 with concurrency 8 so large libraries stay fast
+  const toLookup = pending.slice(0, 120);
+  const batchSize = 8;
+  for (let i = 0; i < toLookup.length; i += batchSize) {
+    const batch = toLookup.slice(i, i + batchSize);
+    await Promise.all(
+      batch.map(async (item) => {
+        const cacheKey = item.name.trim().toLowerCase();
+        let match = await findTmdbMatchForRelease(item.name).catch(() => null);
+        const firstVideo = item.videoFiles[0]?.shortName;
+        if (!match && firstVideo && firstVideo !== item.name) {
+          match = await findTmdbMatchForRelease(firstVideo).catch(() => null);
+        }
+        const posterUrl = match?.poster || '';
+        if (torboxM3uPosterCache.size >= MAX_TORBOX_POSTER_CACHE) {
+          const oldest = torboxM3uPosterCache.keys().next().value;
+          if (oldest !== undefined) torboxM3uPosterCache.delete(oldest);
+        }
+        torboxM3uPosterCache.set(cacheKey, {
+          url: posterUrl,
+          expiresAt: Date.now() + (posterUrl ? 24 * 60 * 60 * 1000 : 5 * 60 * 1000),
+        });
+        if (posterUrl) matchedCount += 1;
+        posters[item.id] = posterUrl || fallbackPosterUrl;
+      }),
+    );
+  }
+
+  for (const item of pending.slice(120)) {
+    posters[item.id] = fallbackPosterUrl;
+  }
+
+  return { posters, matchedCount, eligibleCount };
 }
 
 export async function resolveSavedAddonPublicUrl(db: AppDatabase): Promise<string | null> {
@@ -2493,9 +2567,12 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
   async function enrichMetaWithTmdb(
     meta: Record<string, unknown>,
     rawName: string,
+    fallbackFileName?: string,
   ): Promise<Record<string, unknown>> {
-    if (!isTmdbConfigured()) return meta;
-    const match = await findTmdbMatchForRelease(rawName).catch(() => null);
+    let match = await findTmdbMatchForRelease(rawName).catch(() => null);
+    if (!match && fallbackFileName && fallbackFileName !== rawName) {
+      match = await findTmdbMatchForRelease(fallbackFileName).catch(() => null);
+    }
     if (!match) return meta;
     const existingDesc = typeof meta.description === 'string' ? meta.description : '';
     const existingGenres = Array.isArray(meta.genres) ? (meta.genres as string[]) : [];
@@ -2598,7 +2675,13 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
       const pageItems = filtered.slice(extra.skip, extra.skip + 20);
       const metas = await Promise.all(
-        pageItems.map((item) => enrichMetaWithTmdb(mapTorboxItemToMeta(item, baseUrl, false), item.name)),
+        pageItems.map((item) =>
+          enrichMetaWithTmdb(
+            mapTorboxItemToMeta(item, baseUrl, false),
+            item.name,
+            item.videoFiles[0]?.shortName,
+          ),
+        ),
       );
       res.json({ metas });
     } catch (err) {
@@ -2640,7 +2723,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         return;
       }
 
-      const meta = await enrichMetaWithTmdb(mapTorboxItemToMeta(item, baseUrl, true), item.name);
+      const meta = await enrichMetaWithTmdb(
+        mapTorboxItemToMeta(item, baseUrl, true),
+        item.name,
+        item.videoFiles[0]?.shortName,
+      );
       res.json({ meta });
     } catch (err) {
       next(err);
@@ -2801,67 +2888,6 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
 
   router.get('/:token/torbox/stream/:type/:id.json', resolveAddonToken, handleTorboxStream);
 
-  const torboxM3uPosterCache = new Map<string, { url: string; expiresAt: number }>();
-  const MAX_TORBOX_POSTER_CACHE = 500;
-
-  async function resolveTorboxM3uPosters(
-    items: TorboxTorrentItem[],
-    fallbackPosterUrl: string,
-  ): Promise<Record<number, string>> {
-    const posters: Record<number, string> = {};
-    if (!isTmdbConfigured()) {
-      for (const item of items) {
-        if (item.downloadFinished || item.cached) {
-          posters[item.id] = fallbackPosterUrl;
-        }
-      }
-      return posters;
-    }
-
-    const now = Date.now();
-    const pending: TorboxTorrentItem[] = [];
-    for (const item of items) {
-      if (!item.downloadFinished && !item.cached) continue;
-      if (item.videoFiles.length === 0) continue;
-      const cacheKey = item.name.trim().toLowerCase();
-      const cached = torboxM3uPosterCache.get(cacheKey);
-      if (cached && cached.expiresAt > now) {
-        posters[item.id] = cached.url || fallbackPosterUrl;
-      } else {
-        pending.push(item);
-      }
-    }
-
-    // Cap uncached TMDB lookups per request so large libraries stay fast
-    const toLookup = pending.slice(0, 40);
-    const batchSize = 6;
-    for (let i = 0; i < toLookup.length; i += batchSize) {
-      const batch = toLookup.slice(i, i + batchSize);
-      await Promise.all(
-        batch.map(async (item) => {
-          const cacheKey = item.name.trim().toLowerCase();
-          const match = await findTmdbMatchForRelease(item.name).catch(() => null);
-          const posterUrl = match?.poster || '';
-          if (torboxM3uPosterCache.size >= MAX_TORBOX_POSTER_CACHE) {
-            const oldest = torboxM3uPosterCache.keys().next().value;
-            if (oldest !== undefined) torboxM3uPosterCache.delete(oldest);
-          }
-          torboxM3uPosterCache.set(cacheKey, {
-            url: posterUrl,
-            expiresAt: Date.now() + (posterUrl ? 12 * 60 * 60 * 1000 : 60 * 60 * 1000),
-          });
-          posters[item.id] = posterUrl || fallbackPosterUrl;
-        }),
-      );
-    }
-
-    for (const item of pending.slice(40)) {
-      posters[item.id] = fallbackPosterUrl;
-    }
-
-    return posters;
-  }
-
   router.get('/:token/torbox/playlist.m3u', resolveAddonToken, async (req: AddonRequest, res) => {
     try {
       const account = req.addonAccount!;
@@ -2869,6 +2895,16 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         res.status(403).type('text/plain; charset=utf-8').send('#EXTM3U\n# Konto wygasło lub zostało zablokowane.\n');
         return;
       }
+
+      const lockStatus = computeTorboxListLockStatus(await loadTorboxListLock(db));
+      if (lockStatus.effectivelyLocked) {
+        res
+          .status(403)
+          .type('text/plain; charset=utf-8')
+          .send(`#EXTM3U\n# ${lockStatus.message}\n`);
+        return;
+      }
+
       if (!isTorboxConfigured()) {
         res.status(503).type('text/plain; charset=utf-8').send('#EXTM3U\n# TorBox API nie jest skonfigurowany na serwerze.\n');
         return;
@@ -2879,6 +2915,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         rawCategory === 'Filmy' || rawCategory === 'Seriale' || rawCategory === 'Inne'
           ? rawCategory
           : 'all';
+      const dedupe = req.query.dedupe !== 'false';
       const forceRefresh = req.query.refresh === 'true';
       const token = String(req.params.token || '');
 
@@ -2887,7 +2924,7 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         getTorboxLibrary(forceRefresh),
       ]);
       const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
-      const postersByTorrentId = await resolveTorboxM3uPosters(
+      const { posters: postersByTorrentId, matchedCount } = await resolveTorboxM3uPosters(
         items,
         `${baseUrl}/addon/poster-active.png`,
       );
@@ -2895,13 +2932,13 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
         items,
         (torrentId, fileId) =>
           `${baseUrl}/addon/${encodeURIComponent(token)}/torbox/play/${torrentId}/${fileId}`,
-        { category, postersByTorrentId },
+        { category, postersByTorrentId, dedupe },
       );
 
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
       res.setHeader('Content-Disposition', 'inline; filename="torbox-playlist.m3u"');
-      res.setHeader('X-Torbox-Counts', JSON.stringify(counts));
+      res.setHeader('X-Torbox-Counts', JSON.stringify({ ...counts, posterMatchedCount: matchedCount }));
       res.send(m3u);
     } catch (err) {
       res
@@ -2916,6 +2953,11 @@ export function createAddonRouter({ db, nuvioAdapter }: AddonRouterDeps) {
       const account = req.addonAccount!;
       if (!isAccountActive(account)) {
         res.status(403).json({ error: 'Abonament wygasł lub konto zostało zablokowane.' });
+        return;
+      }
+      const lockStatus = computeTorboxListLockStatus(await loadTorboxListLock(db));
+      if (lockStatus.effectivelyLocked) {
+        res.status(403).json({ error: lockStatus.message });
         return;
       }
       const torrentId = Number(req.params.torrentId);

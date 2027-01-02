@@ -602,122 +602,312 @@ export async function testTmdbConnection(): Promise<{
   }
 }
 
-const RELEASE_STOP_TOKEN_RE =
-  /^(?:2160p|1080p|720p|480p|4k|uhd|fhd|hd|sd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|hdtv|dvdrip|remux|hdr|hdr10|hdr10\+|dv|dovi|dolby|vision|atmos|x264|x265|h264|h265|hevc|av1|xvid|aac|ac3|eac3|dts|dtshd|truehd|flac|mp3|ddp|dd5|multi|dual|pl|pol|polish|eng|lektor|dubbing|dub|napisy|sub|subs|subbed|nf|netflix|amzn|amazon|dsnp|disney|hmax|max|atvp|apple|pcok|sky|canal|player|tvp|hbo|proper|repack|extended|unrated|directors|imax|extended|cut|internal|limited|readnfo|complete|season|sezon|s\d{1,2}|s\d{1,2}e\d{1,2}|e\d{1,3})$/i;
+const HARD_RELEASE_STOP_TOKEN_RE =
+  /^(?:2160p|1080p|720p|480p|576p|360p|4k|uhd|fhd|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdtv|hdrip|dvdrip|dvdscr|remux|hdr|hdr10|hdr10\+|dv|dovi|dolby|atmos|x264|x265|h264|h265|hevc|av1|xvid|divx|aac|ac3|eac3|dts|dtshd|truehd|flac|mp3|ddp|ddp5|dd5|5\.1|7\.1|2\.0|10bit|8bit|multi|dual|pol|polish|lektor|dubbing|dub|napisy|sub|subs|subbed|amzn|amazon|dsnp|disney|hmax|atvp|pcok|proper|repack|internal|limited|readnfo|complete|season|sezon|odcinek|odc|pldub|plsub|pl|nf|hbo|s\d{1,2}|s\d{1,2}e\d{1,3}|e\d{1,3})$/i;
+
+const SOFT_RELEASE_STOP_TOKEN_RE = /^(?:hd|sd|max|sky|cut|eng|vision|apple|player|canal|tvp|extended|unrated|directors|imax)$/i;
+
+const LEADING_NOISE_TOKEN_RE =
+  /^(?:pl|pol|polish|eng|lektor|dubbing|dub|napisy|sub|subbed|multi|dual|4k|uhd|fhd|hd|1080p|720p|2160p|dvdrip|webrip|web-dl|bluray|film|serial|bajka|pldub|plsub)$/i;
+
+function stripDiacritics(input: string): string {
+  return input
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replaceAll('ł', 'l')
+    .replaceAll('Ł', 'L');
+}
+
+function cleanSingleSegmentTitle(segment: string): string {
+  const tokens = segment
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/[._]+/g, ' ')
+    .replace(/[()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+
+  // Drop leading language/quality noise tokens like "[PL] Lektor Incepcja"
+  while (tokens.length > 1 && LEADING_NOISE_TOKEN_RE.test(tokens[0]!)) {
+    tokens.shift();
+  }
+
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i]!;
+    if (/^(?:19|20)\d{2}$/.test(tok) && kept.length > 0) break;
+    if (/^s\d{1,2}(?:e\d{1,3})?$/i.test(tok) && kept.length > 0) break;
+    if (/^\d{1,2}x\d{1,2}$/i.test(tok) && kept.length > 0) break;
+    if (/^(?:sezon|season|odcinek)\s*\d*/i.test(tok) && kept.length > 0) break;
+    if (kept.length > 0 && HARD_RELEASE_STOP_TOKEN_RE.test(tok)) break;
+    if (
+      kept.length > 0 &&
+      SOFT_RELEASE_STOP_TOKEN_RE.test(tok) &&
+      i + 1 < tokens.length &&
+      (HARD_RELEASE_STOP_TOKEN_RE.test(tokens[i + 1]!) || /^(?:19|20)\d{2}$/.test(tokens[i + 1]!))
+    ) {
+      break;
+    }
+    if (
+      kept.length > 0 &&
+      (tok === '-' || tok === '–' || tok === '—') &&
+      i + 1 < tokens.length &&
+      (HARD_RELEASE_STOP_TOKEN_RE.test(tokens[i + 1]!) ||
+        SOFT_RELEASE_STOP_TOKEN_RE.test(tokens[i + 1]!) ||
+        /^(?:19|20)\d{2}$/.test(tokens[i + 1]!))
+    ) {
+      break;
+    }
+    if (tok === '-' || tok === '–' || tok === '—') {
+      if (kept.length > 0 && /^[a-z0-9]{2,}$/i.test(tokens[i + 1] || '') && i === tokens.length - 2) {
+        // Likely "-GROUP" release tag at end
+        break;
+      }
+      continue;
+    }
+    kept.push(tok);
+    if (kept.length >= 10) break;
+  }
+
+  return kept.join(' ').replace(/\s*[-–—:,]+\s*$/, '').trim();
+}
+
+export function buildReleaseTitleCandidates(rawName: string): {
+  candidates: string[];
+  year?: string;
+  isSeries: boolean;
+} {
+  const withoutExt = rawName
+    .replace(/\.(mp4|mkv|avi|mov|wmv|webm|m4v|ts|m2ts|mpg|mpeg)$/i, '')
+    .replace(/^(?:https?:\/\/)?(?:www\.)?[a-z0-9-]+\.[a-z]{2,6}\s*[-–—_:]\s*/i, '')
+    .trim();
+
+  const isSeries =
+    /(?:^|[\s._\-[])(?:s\d{1,2}\s*e\d{1,3}|s\d{1,2}(?:[\s._\-]|$)|sezon\s*\d{1,2}|season\s*\d{1,2}|\d{1,2}x\d{1,2}|complete[\s._-]+series)(?:[\s._\-\]]|$)/i.test(
+      withoutExt,
+    );
+
+  const yearMatch = withoutExt.match(/(?:^|[\s._\-(\[])((?:19|20)\d{2})(?:[\s._\-)\]]|$)/);
+  const year = yearMatch?.[1];
+
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  const push = (val: string) => {
+    const clean = val.replace(/\s+/g, ' ').trim();
+    if (clean.length < 2) return;
+    const key = clean.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      candidates.push(clean);
+    }
+  };
+
+  // Full name cleaned
+  const mainTitle = cleanSingleSegmentTitle(withoutExt);
+  push(mainTitle);
+
+  // Split dual titles like "Król Lew / The Lion King (1994)" or "Incepcja - Inception (2010)"
+  const splitParts = withoutExt.split(/\s*(?:\/|\||\s-\s)\s*/);
+  if (splitParts.length >= 2) {
+    for (const part of splitParts.slice(0, 3)) {
+      push(cleanSingleSegmentTitle(part));
+    }
+  }
+
+  // Diacritics-free fallback for Polish titles
+  if (mainTitle) {
+    push(stripDiacritics(mainTitle));
+  }
+
+  // First 3 words fallback if title is unusually long (e.g. appended torrent group junk)
+  const words = mainTitle.split(/\s+/).filter(Boolean);
+  if (words.length >= 5) {
+    push(words.slice(0, 4).join(' '));
+    push(words.slice(0, 3).join(' '));
+  }
+
+  return {
+    candidates: candidates.length > 0 ? candidates : [withoutExt.slice(0, 60).trim()].filter(Boolean),
+    year,
+    isSeries,
+  };
+}
 
 export function parseReleaseTitleForTmdb(rawName: string): {
   title: string;
   year?: string;
   isSeries: boolean;
 } {
-  const withoutExt = rawName
-    .replace(/\.(mp4|mkv|avi|mov|wmv|webm|m4v|ts|m2ts|mpg|mpeg)$/i, '')
-    .trim();
-
-  const isSeries =
-    /(?:^|[\s._\-[])(?:s\d{1,2}\s*e\d{1,3}|s\d{1,2}(?:[\s._\-]|$)|sezon\s*\d{1,2}|season\s*\d{1,2}|\d{1,2}x\d{1,2})(?:[\s._\-\]]|$)/i.test(
-      withoutExt,
-    );
-
-  // Strip bracketed tags like [PL], [1080p], (2024) -> keep year if present
-  const yearMatch = withoutExt.match(/(?:^|[\s._\-(\[])((?:19|20)\d{2})(?:[\s._\-)\]]|$)/);
-  const year = yearMatch?.[1];
-
-  const cleaned = withoutExt
-    .replace(/\[[^\]]*\]/g, ' ')
-    .replace(/[._]+/g, ' ')
-    .replace(/[()]/g, ' ')
-    .trim();
-
-  const rawTokens = cleaned.split(/\s+/).filter(Boolean);
-  const titleTokens: string[] = [];
-
-  for (const tok of rawTokens) {
-    if (/^(?:19|20)\d{2}$/.test(tok) && titleTokens.length > 0) break;
-    if (/^s\d{1,2}(?:e\d{1,3})?$/i.test(tok) && titleTokens.length > 0) break;
-    if (/^\d{1,2}x\d{1,2}$/i.test(tok) && titleTokens.length > 0) break;
-    if (titleTokens.length > 0 && RELEASE_STOP_TOKEN_RE.test(tok)) break;
-    if (tok === '-' && titleTokens.length > 0) break;
-    titleTokens.push(tok);
-    if (titleTokens.length >= 10) break;
-  }
-
-  const title = titleTokens.join(' ').replace(/\s*[-–—:]\s*$/, '').trim();
-  return { title: title || withoutExt.slice(0, 60).trim(), year, isSeries };
+  const { candidates, year, isSeries } = buildReleaseTitleCandidates(rawName);
+  return { title: candidates[0] || '', year, isSeries };
 }
 
-export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMetaSummary | null> {
-  if (!isTmdbConfigured()) return null;
-  const parsed = parseReleaseTitleForTmdb(rawName);
-  if (!parsed.title || parsed.title.length < 2) return null;
+export function clearReleaseMatchCache(): void {
+  for (const key of Array.from(cache.keys())) {
+    if (key.startsWith('match:') || key.startsWith('cinemeta:')) {
+      cache.delete(key);
+    }
+  }
+}
 
-  const cacheKey = `match:${parsed.isSeries ? 'tv' : 'movie'}:${parsed.year || ''}:${parsed.title.toLowerCase()}`;
+async function fetchCinemetaPosterMatch(
+  query: string,
+  primaryType: 'movie' | 'series',
+  year?: string,
+): Promise<TmdbMetaSummary | null> {
+  const cacheKey = `cinemeta:${primaryType}:${year || ''}:${query.toLowerCase()}`;
   const cached = getCached<{ item: TmdbMetaSummary | null }>(cacheKey);
   if (cached) return cached.item;
 
-  try {
-    const primaryType: 'movie' | 'series' = parsed.isSeries ? 'series' : 'movie';
-    const mediaPath = primaryType === 'series' ? 'tv' : 'movie';
-    const params: Record<string, string | number | undefined> = {
-      query: parsed.title,
-      include_adult: 'false',
-      page: 1,
-    };
-    if (parsed.year) {
-      params[primaryType === 'series' ? 'first_air_date_year' : 'year'] = parsed.year;
-    }
+  const typesToTry: Array<'movie' | 'series'> =
+    primaryType === 'series' ? ['series', 'movie'] : ['movie', 'series'];
 
-    const [genres, primaryRes] = await Promise.all([
-      getTmdbGenres(primaryType).catch(() => []),
-      tmdbFetchJson<TmdbListResponse>(`/search/${mediaPath}`, params).catch(() => ({ results: [] })),
-    ]);
+  for (const mediaType of typesToTry) {
+    try {
+      const url = `https://v3-cinemeta.strem.io/catalog/${mediaType}/top/search=${encodeURIComponent(query)}.json`;
+      const response = await fetch(url, {
+        method: 'GET',
+        headers: {
+          Accept: 'application/json',
+          'User-Agent': 'Mozilla/5.0 (compatible; Stremio/4.4)',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!response.ok) continue;
+      const json = (await response.json()) as {
+        metas?: Array<{
+          id?: string;
+          type?: string;
+          name?: string;
+          poster?: string;
+          background?: string;
+          releaseInfo?: string;
+          imdbRating?: string;
+          description?: string;
+          genres?: string[];
+        }>;
+      };
+      const metas = Array.isArray(json.metas) ? json.metas : [];
+      const withPoster = metas.filter((m) => typeof m?.poster === 'string' && m.poster.startsWith('http'));
+      if (withPoster.length === 0) continue;
 
-    let chosenType: 'movie' | 'series' = primaryType;
-    let firstRaw = (primaryRes.results || []).find(
-      (r) => typeof r?.poster_path === 'string' && r.poster_path,
-    ) || (primaryRes.results || [])[0];
-
-    // Retry without year filter if year didn't match
-    if (!firstRaw && parsed.year) {
-      const noYearRes = await tmdbFetchJson<TmdbListResponse>(`/search/${mediaPath}`, {
-        query: parsed.title,
-        include_adult: 'false',
-        page: 1,
-      }).catch(() => ({ results: [] }));
-      firstRaw = (noYearRes.results || []).find(
-        (r) => typeof r?.poster_path === 'string' && r.poster_path,
-      ) || (noYearRes.results || [])[0];
-    }
-
-    // Fallback to multi-search (e.g. series without explicit S01E01 marker)
-    if (!firstRaw) {
-      const multiRes = await tmdbFetchJson<TmdbListResponse>('/search/multi', {
-        query: parsed.title,
-        include_adult: 'false',
-        page: 1,
-      }).catch(() => ({ results: [] }));
-      const candidate = (multiRes.results || []).find(
-        (r) => (r?.media_type === 'movie' || r?.media_type === 'tv') && r?.id,
-      );
-      if (candidate) {
-        chosenType = candidate.media_type === 'tv' ? 'series' : 'movie';
-        firstRaw = candidate;
+      let chosen = withPoster[0]!;
+      if (year) {
+        const yearHit = withPoster.find(
+          (m) => typeof m.releaseInfo === 'string' && m.releaseInfo.includes(year),
+        );
+        if (yearHit) chosen = yearHit;
       }
-    }
 
-    if (!firstRaw) {
-      setCached(cacheKey, { item: null }, 60 * 60 * 1000);
-      return null;
+      const summary: TmdbMetaSummary = {
+        id: chosen.id || `cm:${mediaType}:${query}`,
+        tmdbId: 0,
+        imdbId: typeof chosen.id === 'string' && chosen.id.startsWith('tt') ? chosen.id : null,
+        type: mediaType,
+        name: chosen.name || query,
+        poster: chosen.poster!,
+        background: chosen.background || chosen.poster!,
+        description: chosen.description || '',
+        releaseInfo: chosen.releaseInfo || year || '',
+        imdbRating: chosen.imdbRating || '',
+        genres: Array.isArray(chosen.genres) ? chosen.genres.slice(0, 6) : [],
+      };
+      setCached(cacheKey, { item: summary }, 24 * 60 * 60 * 1000);
+      return summary;
+    } catch {
+      // Try next type silently
     }
-
-    const finalGenres =
-      chosenType === primaryType ? genres : await getTmdbGenres(chosenType).catch(() => []);
-    const genreMap = new Map(finalGenres.map((g) => [g.id, g.name]));
-    const summary = mapRawItemToSummary(firstRaw, chosenType, genreMap);
-    setCached(cacheKey, { item: summary }, 6 * 60 * 60 * 1000);
-    return summary;
-  } catch {
-    setCached(cacheKey, { item: null }, 15 * 60 * 1000);
-    return null;
   }
+
+  setCached(cacheKey, { item: null }, 5 * 60 * 1000);
+  return null;
+}
+
+export async function findTmdbMatchForRelease(rawName: string): Promise<TmdbMetaSummary | null> {
+  const { candidates, year, isSeries } = buildReleaseTitleCandidates(rawName);
+  const primaryTitle = candidates[0];
+  if (!primaryTitle || primaryTitle.length < 2) return null;
+
+  const primaryType: 'movie' | 'series' = isSeries ? 'series' : 'movie';
+  const cacheKey = `match:${primaryType}:${year || ''}:${primaryTitle.toLowerCase()}`;
+  const cached = getCached<{ item: TmdbMetaSummary | null }>(cacheKey);
+  if (cached) return cached.item;
+
+  // 1) Try TMDB API first if configured (multi-candidate, pl-PL then en-US)
+  if (isTmdbConfigured()) {
+    try {
+      const mediaPath = primaryType === 'series' ? 'tv' : 'movie';
+      const genres = await getTmdbGenres(primaryType).catch(() => []);
+
+      const searchOne = async (
+        query: string,
+        language: string,
+        withYear: boolean,
+        useMulti: boolean,
+      ): Promise<{ raw: Record<string, unknown>; type: 'movie' | 'series' } | null> => {
+        const params: Record<string, string | number | undefined> = {
+          query,
+          include_adult: 'false',
+          page: 1,
+          language,
+        };
+        if (withYear && year && !useMulti) {
+          params[primaryType === 'series' ? 'first_air_date_year' : 'year'] = year;
+        }
+        const path = useMulti ? '/search/multi' : `/search/${mediaPath}`;
+        const res = await tmdbFetchJson<TmdbListResponse>(path, params).catch(() => ({ results: [] }));
+        const list = (res.results || []).filter((r) =>
+          useMulti ? (r?.media_type === 'movie' || r?.media_type === 'tv') && r?.id : Boolean(r?.id),
+        );
+        const picked = list.find((r) => typeof r?.poster_path === 'string' && r.poster_path);
+        if (!picked) return null;
+        const resolvedType: 'movie' | 'series' = useMulti
+          ? picked.media_type === 'tv'
+            ? 'series'
+            : 'movie'
+          : primaryType;
+        return { raw: picked, type: resolvedType };
+      };
+
+      let found: { raw: Record<string, unknown>; type: 'movie' | 'series' } | null = null;
+      for (const cand of candidates.slice(0, 4)) {
+        if (year) {
+          found = await searchOne(cand, 'pl-PL', true, false);
+          if (found) break;
+        }
+        found = await searchOne(cand, 'pl-PL', false, false);
+        if (found) break;
+        found = await searchOne(cand, 'en-US', false, false);
+        if (found) break;
+        found = await searchOne(cand, 'pl-PL', false, true);
+        if (found) break;
+      }
+
+      if (found) {
+        const finalGenres =
+          found.type === primaryType ? genres : await getTmdbGenres(found.type).catch(() => []);
+        const genreMap = new Map(finalGenres.map((g) => [g.id, g.name]));
+        const summary = mapRawItemToSummary(found.raw, found.type, genreMap);
+        if (summary?.poster) {
+          setCached(cacheKey, { item: summary }, 24 * 60 * 60 * 1000);
+          return summary;
+        }
+      }
+    } catch {
+      // Fall through to Cinemeta fallback
+    }
+  }
+
+  // 2) Free Cinemeta (IMDb/Metahub) poster fallback — works even without TMDB_API_KEY
+  for (const cand of candidates.slice(0, 3)) {
+    const cm = await fetchCinemetaPosterMatch(cand, primaryType, year);
+    if (cm?.poster) {
+      setCached(cacheKey, { item: cm }, 24 * 60 * 60 * 1000);
+      return cm;
+    }
+  }
+
+  setCached(cacheKey, { item: null }, 5 * 60 * 1000);
+  return null;
 }

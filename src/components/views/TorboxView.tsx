@@ -5,18 +5,23 @@ import {
   Copy,
   FileJson,
   HardDrive,
+  Image as ImageIcon,
   Link2,
   ListVideo,
+  Lock,
   Magnet,
   Plus,
   RefreshCw,
   Search,
   Trash2,
+  Unlock,
   X,
 } from 'lucide-react';
 import type {
   AddonLinkInfo,
   TorboxAccountStatus,
+  TorboxDuplicateGroup,
+  TorboxListLockStatus,
   TorboxPolishTag,
   TorboxSearchCandidate,
   TorboxTorrentItem,
@@ -126,10 +131,28 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
     Seriale: number;
     Inne: number;
     total: number;
-  }>({ Filmy: 0, Seriale: 0, Inne: 0, total: 0 });
+    dedupedCount?: number;
+  }>({ Filmy: 0, Seriale: 0, Inne: 0, total: 0, dedupedCount: 0 });
   const [m3uCategory, setM3uCategory] = useState<'all' | 'Filmy' | 'Seriale' | 'Inne'>('all');
+  const [m3uDedupe, setM3uDedupe] = useState(true);
   const [autoRefreshMinutes, setAutoRefreshMinutes] = useState<number>(5);
   const [lastRefreshedAt, setLastRefreshedAt] = useState<string | null>(null);
+  const [refreshingPosters, setRefreshingPosters] = useState(false);
+  const [posterStats, setPosterStats] = useState<{ matched: number; eligible: number } | null>(null);
+
+  // Duplicates cleanup
+  const [dupGroups, setDupGroups] = useState<TorboxDuplicateGroup[]>([]);
+  const [dupCount, setDupCount] = useState(0);
+  const [dupBytes, setDupBytes] = useState(0);
+  const [confirmCleanupDups, setConfirmCleanupDups] = useState(false);
+  const [cleaningDups, setCleaningDups] = useState(false);
+
+  // Global TorBox M3U list lock timer
+  const [listLock, setListLock] = useState<TorboxListLockStatus | null>(null);
+  const [lockBusy, setLockBusy] = useState(false);
+  const [lockDateInput, setLockDateInput] = useState('');
+  const [lockTickMs, setLockTickMs] = useState(() => Date.now());
+  const [accountActionBusyId, setAccountActionBusyId] = useState<string | null>(null);
 
   const loadData = useCallback(async (forceRefresh = false) => {
     if (forceRefresh) {
@@ -139,11 +162,13 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
     }
     setError('');
     try {
-      const [statusRes, libRes, linksRes, m3uRes] = await Promise.all([
+      const [statusRes, libRes, linksRes, m3uRes, dupRes, lockRes] = await Promise.all([
         api.getTorboxStatus(forceRefresh),
         api.getTorboxLibrary({ refresh: forceRefresh }),
         api.getAddonLinks(),
-        api.getTorboxPlaylistSummary(forceRefresh).catch(() => null),
+        api.getTorboxPlaylistSummary(forceRefresh, m3uDedupe).catch(() => null),
+        api.getTorboxDuplicates(forceRefresh).catch(() => null),
+        api.getTorboxListLock().catch(() => null),
       ]);
       setStatus(statusRes);
       setLibrary(libRes.items);
@@ -151,6 +176,14 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
       setLibraryPlCount(libRes.plCount ?? libRes.items.filter((i) => i.polishTag !== 'none').length);
       if (m3uRes) {
         setM3uCounts(m3uRes.counts);
+      }
+      if (dupRes) {
+        setDupGroups(dupRes.groups);
+        setDupCount(dupRes.duplicateCount);
+        setDupBytes(dupRes.reclaimableBytes);
+      }
+      if (lockRes) {
+        setListLock(lockRes.lock);
       }
       setLastRefreshedAt(new Date().toISOString());
       setLinks(linksRes.links);
@@ -165,11 +198,16 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
       setLoading(false);
       setRefreshing(false);
     }
-  }, []);
+  }, [m3uDedupe]);
 
   useEffect(() => {
     void loadData(false);
   }, [loadData]);
+
+  useEffect(() => {
+    const tick = window.setInterval(() => setLockTickMs(Date.now()), 1000);
+    return () => window.clearInterval(tick);
+  }, []);
 
   useEffect(() => {
     if (autoRefreshMinutes <= 0) return;
@@ -180,6 +218,135 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
     }, autoRefreshMinutes * 60 * 1000);
     return () => window.clearInterval(timer);
   }, [autoRefreshMinutes, loadData]);
+
+  function formatRemainingShort(targetIso: string | null, nowMs: number): string {
+    if (!targetIso) return 'Bez limitu';
+    const diff = Date.parse(targetIso) - nowMs;
+    if (!Number.isFinite(diff) || diff <= 0) return 'Wygasło (zablokowana)';
+    const totalSec = Math.floor(diff / 1000);
+    const d = Math.floor(totalSec / 86400);
+    const h = Math.floor((totalSec % 86400) / 3600);
+    const m = Math.floor((totalSec % 3600) / 60);
+    const s = totalSec % 60;
+    if (d > 0) return `${d} d ${h} godz. ${m} min`;
+    if (h > 0) return `${h} godz. ${m} min ${s} s`;
+    return `${m} min ${s} s`;
+  }
+
+  async function handleRefreshPosters() {
+    if (refreshingPosters) return;
+    setRefreshingPosters(true);
+    try {
+      const res = await api.refreshTorboxPosters();
+      setPosterStats({ matched: res.matchedCount, eligible: res.eligibleCount });
+      onToast(
+        `Odświeżono plakaty: dopasowano ${res.matchedCount} z ${res.eligibleCount} pozycji (TMDB + Cinemeta).`,
+        'info',
+      );
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się odświeżyć plakatów.',
+        'error',
+      );
+    } finally {
+      setRefreshingPosters(false);
+    }
+  }
+
+  async function handleCleanupAllDuplicates() {
+    const ids = dupGroups.flatMap((g) => g.duplicates.map((d) => d.id));
+    if (ids.length === 0 || cleaningDups) return;
+    setCleaningDups(true);
+    try {
+      const res = await api.cleanupTorboxDuplicates(ids);
+      setDupGroups(res.groups);
+      setDupCount(res.duplicateCount);
+      setDupBytes(res.reclaimableBytes);
+      setConfirmCleanupDups(false);
+      onToast(
+        `Usunięto ${res.deletedCount} duplikatów z TorBox${res.failedCount > 0 ? ` (błędy: ${res.failedCount})` : ''}.`,
+        res.failedCount > 0 ? 'error' : 'info',
+      );
+      await loadData(true);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się usunąć duplikatów.',
+        'error',
+      );
+    } finally {
+      setCleaningDups(false);
+    }
+  }
+
+  async function handleLockAction(payload: {
+    action: 'lock' | 'unlock' | 'set_duration' | 'add_duration' | 'set_expires_at' | 'clear_timer';
+    durationMinutes?: number;
+    expiresAt?: string;
+    reason?: string;
+  }) {
+    setLockBusy(true);
+    try {
+      const res = await api.updateTorboxListLock(payload);
+      setListLock(res.lock);
+      onToast(res.lock.message, 'info');
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się zmienić blokady listy.',
+        'error',
+      );
+    } finally {
+      setLockBusy(false);
+    }
+  }
+
+  async function handleQuickAccountTime(item: AddonLinkInfo, hours: number) {
+    setAccountActionBusyId(item.accountRefId);
+    try {
+      await api.renewAccount(item.accountRefId, {
+        durationDays: hours >= 24 ? Math.floor(hours / 24) : 0,
+        durationHours: hours < 24 ? hours : hours % 24,
+        mode: 'extend',
+      });
+      onToast(`Dodano +${hours >= 24 ? `${hours / 24} dni` : `${hours} godz.`} dla ${item.login}.`, 'info');
+      await loadData(false);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się przedłużyć czasu konta.',
+        'error',
+      );
+    } finally {
+      setAccountActionBusyId(null);
+    }
+  }
+
+  async function handleQuickAccountLock(item: AddonLinkInfo) {
+    setAccountActionBusyId(item.accountRefId);
+    const nextStatus: 'active' | 'suspended' =
+      item.accountStatus === 'active' ? 'suspended' : 'active';
+    try {
+      await api.changeAccountStatus(item.accountRefId, {
+        status: nextStatus,
+        reason:
+          nextStatus === 'suspended'
+            ? 'Blokada listy z zakładki TorBox'
+            : 'Odblokowanie listy z zakładki TorBox',
+      });
+      onToast(
+        nextStatus === 'suspended'
+          ? `Zablokowano listę dla konta ${item.login}.`
+          : `Odblokowano listę dla konta ${item.login}.`,
+        'info',
+      );
+      await loadData(false);
+    } catch (err) {
+      onToast(
+        err instanceof ApiError ? err.message : 'Nie udało się zmienić blokady konta.',
+        'error',
+      );
+    } finally {
+      setAccountActionBusyId(null);
+    }
+  }
 
   const filteredLibrary = library.filter((item) => {
     if (libPlOnly && item.polishTag === 'none') return false;
@@ -302,10 +469,11 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
       const fallbackUrl = res.manifestUrl.replace(/\/manifest\.json$/, '/torbox/manifest.json');
       const fallbackM3u = res.manifestUrl.replace(/\/manifest\.json$/, '/torbox/playlist.m3u');
       const baseM3u = res.torboxM3uUrl || fallbackM3u;
-      const categoryM3u =
-        m3uCategory === 'all'
-          ? baseM3u
-          : `${baseM3u}?category=${encodeURIComponent(m3uCategory)}`;
+      const m3uParams = new URLSearchParams();
+      if (m3uCategory !== 'all') m3uParams.set('category', m3uCategory);
+      if (!m3uDedupe) m3uParams.set('dedupe', 'false');
+      const m3uQs = m3uParams.toString();
+      const categoryM3u = m3uQs ? `${baseM3u}?${m3uQs}` : baseM3u;
       setGeneratedModal({
         login: res.accountLogin,
         torboxManifestUrl: res.torboxManifestUrl || fallbackUrl,
@@ -510,26 +678,260 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
           ))}
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-400">
-          <span>
-            Wybrana kategoria linku M3U:{' '}
-            <strong className="text-slate-200">
-              {m3uCategory === 'all' ? 'Wszystkie (Filmy, Seriale, Inne)' : m3uCategory}
-            </strong>
-            {' · '}
-            Plakaty TMDB:{' '}
-            <strong className={status?.tmdbConfigured ? 'text-emerald-400' : 'text-amber-300'}>
-              {status?.tmdbConfigured ? 'Aktywne (tvg-logo)' : 'Wymaga TMDB_API_KEY na serwerze'}
-            </strong>
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+            <span>
+              Wybrana kategoria:{' '}
+              <strong className="text-slate-200">
+                {m3uCategory === 'all' ? 'Wszystkie' : m3uCategory}
+              </strong>
+            </span>
+            <span>·</span>
+            <span>
+              Plakaty:{' '}
+              <strong className="text-emerald-400">
+                {status?.tmdbConfigured ? 'TMDB + Cinemeta' : 'Cinemeta (bez klucza)'}
+              </strong>
+              {posterStats && (
+                <span className="ml-1 font-mono text-slate-200">
+                  ({posterStats.matched}/{posterStats.eligible})
+                </span>
+              )}
+            </span>
+            {m3uCounts.dedupedCount ? (
+              <>
+                <span>·</span>
+                <span className="text-amber-300">
+                  Ukryto duplikatów: {m3uCounts.dedupedCount}
+                </span>
+              </>
+            ) : null}
+          </div>
           {lastRefreshedAt && (
-            <span>Ostatnie odświeżenie: {formatDateTimePl(lastRefreshedAt)}</span>
+            <span className="text-xs text-slate-500">
+              Ostatnie odświeżenie: {formatDateTimePl(lastRefreshedAt)}
+            </span>
           )}
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#1D2E4E]">
+          <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={m3uDedupe}
+              onChange={(e) => setM3uDedupe(e.target.checked)}
+              className="rounded border-[#1D2E4E] bg-[#060A12] text-[#2563EB]"
+            />
+            Ukryj powtarzające się filmy na liście M3U (zostaw najlepszą jakość / PL)
+          </label>
+          <button
+            type="button"
+            disabled={refreshingPosters || !status?.configured}
+            onClick={() => void handleRefreshPosters()}
+            className="min-h-[36px] px-3.5 py-1.5 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] disabled:opacity-50 text-xs font-semibold text-slate-200 inline-flex items-center gap-1.5"
+          >
+            <ImageIcon className={`w-3.5 h-3.5 text-[#60A5FA] ${refreshingPosters ? 'animate-pulse' : ''}`} />
+            {refreshingPosters ? 'Szukam plakatów...' : 'Odśwież plakaty'}
+          </button>
+        </div>
+
         <p className="text-[11px] text-slate-500">
           Aby pobrać gotowy link M3U dla wybranej kategorii, kliknij <strong className="text-slate-300">Generuj link TorBox</strong> przy wybranym koncie poniżej.
         </p>
       </section>
+
+      {/* Global TorBox M3U list lock timer */}
+      <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] p-5 space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div>
+            <h2 className="text-sm font-semibold text-[#E6ECF5] flex items-center gap-2">
+              {listLock?.isLocked ||
+              (listLock?.expiresAt && Date.parse(listLock.expiresAt) <= lockTickMs) ? (
+                <Lock className="w-4 h-4 text-red-400" />
+              ) : (
+                <Unlock className="w-4 h-4 text-emerald-400" />
+              )}
+              Blokada czasowa listy M3U TorBox
+            </h2>
+            <p className="text-xs text-slate-400 mt-0.5">
+              Ustaw czas działania listy M3U i odtwarzania — po upływie czasu lista zablokuje się automatycznie.
+            </p>
+          </div>
+          <div className="text-xs font-semibold shrink-0">
+            {listLock?.isLocked ? (
+              <span className="text-red-400">Zablokowana ręcznie</span>
+            ) : listLock?.expiresAt ? (
+              Date.parse(listLock.expiresAt) <= lockTickMs ? (
+                <span className="text-red-400">Zablokowana po czasie</span>
+              ) : (
+                <span className="text-emerald-400 font-mono">
+                  Pozostało: {formatRemainingShort(listLock.expiresAt, lockTickMs)}
+                </span>
+              )
+            ) : (
+              <span className="text-emerald-400">Aktywna bez limitu czasu</span>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          {[
+            { label: '+15 min', mins: 15 },
+            { label: '+30 min', mins: 30 },
+            { label: '+1 godz.', mins: 60 },
+            { label: '+6 godz.', mins: 360 },
+            { label: '+24 godz.', mins: 1440 },
+            { label: '+7 dni', mins: 7 * 1440 },
+            { label: '+30 dni', mins: 30 * 1440 },
+          ].map((preset) => (
+            <button
+              key={preset.mins}
+              type="button"
+              disabled={lockBusy}
+              onClick={() =>
+                void handleLockAction({ action: 'add_duration', durationMinutes: preset.mins })
+              }
+              className="min-h-[36px] px-3 rounded-lg border border-[#1D2E4E] bg-[#060A12] hover:bg-[#101A2E] disabled:opacity-50 text-xs font-medium text-slate-200"
+            >
+              {preset.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-col sm:flex-row sm:items-center gap-2 pt-2 border-t border-[#1D2E4E]">
+          <input
+            type="datetime-local"
+            value={lockDateInput}
+            onChange={(e) => setLockDateInput(e.target.value)}
+            aria-label="Data automatycznej blokady listy TorBox"
+            className="min-h-[38px] px-3 rounded-lg bg-[#060A12] border border-[#1D2E4E] text-xs text-[#E6ECF5] focus:outline-none focus:border-[#2563EB]"
+          />
+          <button
+            type="button"
+            disabled={lockBusy || !lockDateInput}
+            onClick={() =>
+              void handleLockAction({
+                action: 'set_expires_at',
+                expiresAt: new Date(lockDateInput).toISOString(),
+              })
+            }
+            className="min-h-[38px] px-3.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] disabled:opacity-50 text-xs font-semibold text-white"
+          >
+            Ustaw termin blokady
+          </button>
+          <button
+            type="button"
+            disabled={lockBusy}
+            onClick={() => void handleLockAction({ action: 'lock' })}
+            className="min-h-[38px] px-3.5 rounded-lg bg-red-950/60 border border-red-800/70 hover:bg-red-950/90 disabled:opacity-50 text-xs font-semibold text-red-200 inline-flex items-center justify-center gap-1.5"
+          >
+            <Lock className="w-3.5 h-3.5" />
+            Zablokuj teraz
+          </button>
+          <button
+            type="button"
+            disabled={lockBusy}
+            onClick={() => void handleLockAction({ action: 'unlock' })}
+            className="min-h-[38px] px-3.5 rounded-lg border border-emerald-800/70 bg-emerald-950/40 hover:bg-emerald-950/70 disabled:opacity-50 text-xs font-semibold text-emerald-200 inline-flex items-center justify-center gap-1.5"
+          >
+            <Unlock className="w-3.5 h-3.5" />
+            Odblokuj
+          </button>
+          {listLock?.expiresAt && (
+            <button
+              type="button"
+              disabled={lockBusy}
+              onClick={() => void handleLockAction({ action: 'clear_timer' })}
+              className="min-h-[38px] px-3 rounded-lg border border-[#1D2E4E] hover:bg-[#101A2E] disabled:opacity-50 text-xs text-slate-300"
+            >
+              Usuń limit
+            </button>
+          )}
+        </div>
+        {listLock?.expiresAt && (
+          <div className="text-[11px] text-slate-400">
+            Automatyczna blokada: <strong className="text-slate-200">{formatDateTimePl(listLock.expiresAt)}</strong>
+          </div>
+        )}
+      </section>
+
+      {/* Duplicate movies cleanup */}
+      {status?.configured && (
+        <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] overflow-hidden">
+          <div className="px-5 py-4 border-b border-[#1D2E4E] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-semibold text-[#E6ECF5]">
+                Powtarzające się filmy i seriale ({dupCount})
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                {dupCount > 0
+                  ? `Wykryto ${dupGroups.length} grup duplikatów (do odzyskania ok. ${formatBytes(dupBytes)}). Zachowujemy najlepszą wersję (PL + najwyższa jakość).`
+                  : 'Brak wykrytych duplikatów w chmurze TorBox.'}
+              </p>
+            </div>
+            {dupCount > 0 &&
+              (!confirmCleanupDups ? (
+                <button
+                  type="button"
+                  disabled={cleaningDups}
+                  onClick={() => setConfirmCleanupDups(true)}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-red-950/60 border border-red-800/70 hover:bg-red-950/90 text-xs font-semibold text-red-200 inline-flex items-center gap-1.5 shrink-0"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Usuń duplikaty ({dupCount})
+                </button>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 rounded-lg bg-red-950/40 border border-red-800/70 px-3 py-1.5">
+                  <span className="text-xs text-red-200">Usunąć {dupCount} kopii z TorBox?</span>
+                  <button
+                    type="button"
+                    disabled={cleaningDups}
+                    onClick={() => void handleCleanupAllDuplicates()}
+                    className="min-h-[30px] px-2.5 rounded bg-red-600 hover:bg-red-500 text-[11px] font-semibold text-white"
+                  >
+                    {cleaningDups ? 'Usuwanie...' : 'Tak, usuń'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmCleanupDups(false)}
+                    className="min-h-[30px] px-2.5 rounded border border-[#1D2E4E] text-[11px] text-slate-200"
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              ))}
+          </div>
+          {dupGroups.length > 0 && (
+            <div className="divide-y divide-[#1D2E4E] max-h-80 overflow-y-auto">
+              {dupGroups.slice(0, 30).map((grp) => (
+                <div key={grp.key} className="px-5 py-3 space-y-1.5 text-xs">
+                  <div className="font-semibold text-[#E6ECF5] break-all">{grp.displayTitle}</div>
+                  <div className="flex flex-wrap items-center gap-2 text-[11px] text-emerald-300">
+                    <span className="px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/70 font-semibold">
+                      ZOSTAJE
+                    </span>
+                    <span className="truncate max-w-md">{grp.keep.name}</span>
+                    <span className="font-mono text-slate-400">
+                      ({grp.keep.polishLabel}, {grp.keep.qualityLabel}, {formatBytes(grp.keep.sizeBytes)})
+                    </span>
+                  </div>
+                  {grp.duplicates.map((dup) => (
+                    <div key={dup.id} className="flex flex-wrap items-center gap-2 text-[11px] text-red-300">
+                      <span className="px-1.5 py-0.5 rounded bg-red-950/70 border border-red-800/70 font-semibold">
+                        DUPLIKAT
+                      </span>
+                      <span className="truncate max-w-md">{dup.name}</span>
+                      <span className="font-mono text-slate-400">
+                        ({dup.polishLabel}, {dup.qualityLabel}, {formatBytes(dup.sizeBytes)})
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+      )}
 
       {/* Unified Search (Library + External with PL priority) */}
       <section className="rounded-xl bg-[#0B1323] border border-[#1D2E4E] overflow-hidden">
@@ -890,15 +1292,54 @@ export function TorboxView({ onCreateAccount, onToast }: TorboxViewProps) {
                     Ważne do: {formatDateTimePl(item.endDate)}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  disabled={busyAccountId === item.accountRefId}
-                  onClick={() => void handleGenerateTorboxLink(item)}
-                  className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
-                >
-                  <Link2 className="w-3.5 h-3.5" />
-                  {busyAccountId === item.accountRefId ? 'Generowanie...' : 'Generuj link TorBox'}
-                </button>
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {[
+                    { label: '+1 godz.', hours: 1 },
+                    { label: '+24 godz.', hours: 24 },
+                    { label: '+7 dni', hours: 168 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.hours}
+                      type="button"
+                      disabled={accountActionBusyId === item.accountRefId}
+                      onClick={() => void handleQuickAccountTime(item, opt.hours)}
+                      className="min-h-[34px] px-2.5 rounded-lg border border-[#1D2E4E] bg-[#060A12] hover:bg-[#101A2E] disabled:opacity-50 text-[11px] font-medium text-slate-200"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={accountActionBusyId === item.accountRefId}
+                    onClick={() => void handleQuickAccountLock(item)}
+                    className={`min-h-[34px] px-2.5 rounded-lg border text-[11px] font-semibold inline-flex items-center gap-1 disabled:opacity-50 ${
+                      item.accountStatus === 'active'
+                        ? 'border-red-800/70 bg-red-950/50 text-red-200 hover:bg-red-950/80'
+                        : 'border-emerald-800/70 bg-emerald-950/50 text-emerald-200 hover:bg-emerald-950/80'
+                    }`}
+                  >
+                    {item.accountStatus === 'active' ? (
+                      <>
+                        <Lock className="w-3 h-3" />
+                        Zablokuj
+                      </>
+                    ) : (
+                      <>
+                        <Unlock className="w-3 h-3" />
+                        Odblokuj
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={busyAccountId === item.accountRefId}
+                    onClick={() => void handleGenerateTorboxLink(item)}
+                    className="min-h-[38px] px-3.5 py-1.5 rounded-lg bg-[#2563EB] hover:bg-[#1D4ED8] text-xs font-semibold text-white inline-flex items-center justify-center gap-1.5 whitespace-nowrap shrink-0 disabled:opacity-60"
+                  >
+                    <Link2 className="w-3.5 h-3.5" />
+                    {busyAccountId === item.accountRefId ? 'Generowanie...' : 'Generuj link TorBox'}
+                  </button>
+                </div>
               </div>
             ))}
           </div>

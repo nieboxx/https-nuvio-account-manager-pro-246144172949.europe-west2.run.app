@@ -56,11 +56,13 @@ import {
   buildTmdbManifest,
   buildTorboxManifest,
   buildVodManifest,
+  clearTorboxM3uPosterCache,
   createAddonRouter,
   fetchUpstreamJson,
   isPrivateOrAuthGatedBaseUrl,
   normalizePublicBaseUrl,
   resolveSavedAddonPublicUrl,
+  resolveTorboxM3uPosters,
   validateUpstreamManifestUrl,
 } from './server/routes/addon.ts';
 import { createApiV1Router } from './server/routes/apiV1.ts';
@@ -96,6 +98,7 @@ import {
 } from './server/services/watchHistoryService.ts';
 import {
   BUILT_IN_TMDB_CATALOGS,
+  clearReleaseMatchCache,
   fetchTmdbCatalog,
   fetchTmdbCustomList,
   fetchTmdbMeta,
@@ -109,11 +112,17 @@ import {
   addTorboxMagnet,
   buildTorboxM3uPlaylist,
   deleteTorboxTorrent,
+  findTorboxDuplicates,
   getTorboxAccountStatus,
   getTorboxLibrary,
   isTorboxConfigured,
   searchTorboxCombined,
 } from './server/services/torboxService.ts';
+import {
+  computeTorboxListLockStatus,
+  loadTorboxListLock,
+  saveTorboxListLock,
+} from './server/services/torboxLockService.ts';
 import {
   generateAddonToken,
   generateApiKey,
@@ -4945,22 +4954,219 @@ app.get('/api/torbox/playlist-summary', requireAdmin, async (req: AuthRequest, r
     if (!isTorboxConfigured()) {
       res.json({
         configured: false,
-        counts: { Filmy: 0, Seriale: 0, Inne: 0, total: 0 },
+        counts: { Filmy: 0, Seriale: 0, Inne: 0, total: 0, dedupedCount: 0 },
+        duplicateCount: 0,
         serverTime: new Date().toISOString(),
       });
       return;
     }
 
     const refresh = req.query.refresh === 'true';
+    const dedupe = req.query.dedupe !== 'false';
     const items = await getTorboxLibrary(refresh);
     const { counts } = buildTorboxM3uPlaylist(
       items,
       (torrentId, fileId) => `https://placeholder.invalid/${torrentId}/${fileId}`,
+      { dedupe },
     );
+    const dupSummary = findTorboxDuplicates(items);
 
     res.json({
       configured: true,
       counts,
+      duplicateCount: dupSummary.duplicateCount,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/torbox/posters/refresh', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.json({ configured: false, matchedCount: 0, eligibleCount: 0, serverTime: new Date().toISOString() });
+      return;
+    }
+    clearReleaseMatchCache();
+    clearTorboxM3uPosterCache();
+    const savedPublicUrl = await resolveSavedAddonPublicUrl(db);
+    const baseUrl = buildAddonBaseUrl(req, null, savedPublicUrl);
+    const items = await getTorboxLibrary(true);
+    const result = await resolveTorboxM3uPosters(items, `${baseUrl}/addon/poster-active.png`);
+    res.json({
+      configured: true,
+      matchedCount: result.matchedCount,
+      eligibleCount: result.eligibleCount,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/torbox/duplicates', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.json({
+        configured: false,
+        groups: [],
+        duplicateCount: 0,
+        reclaimableBytes: 0,
+        serverTime: new Date().toISOString(),
+      });
+      return;
+    }
+    const refresh = req.query.refresh === 'true';
+    const items = await getTorboxLibrary(refresh);
+    const dup = findTorboxDuplicates(items);
+    res.json({
+      configured: true,
+      groups: dup.groups,
+      duplicateCount: dup.duplicateCount,
+      reclaimableBytes: dup.reclaimableBytes,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.post('/api/torbox/duplicates/cleanup', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    if (!isTorboxConfigured()) {
+      res.status(400).json({ error: 'Najpierw ustaw zmienną TORBOX_API_KEY po stronie serwera.' });
+      return;
+    }
+    const rawIds = req.body?.torrentIds;
+    if (!Array.isArray(rawIds) || rawIds.length === 0 || rawIds.length > 100) {
+      res.status(400).json({ error: 'Wybierz od 1 do 100 duplikatów do usunięcia.' });
+      return;
+    }
+    const torrentIds = Array.from(
+      new Set(rawIds.map((v) => Number(v)).filter((n) => Number.isInteger(n) && n > 0)),
+    );
+    if (torrentIds.length === 0) {
+      res.status(400).json({ error: 'Brak prawidłowych identyfikatorów torrentów do usunięcia.' });
+      return;
+    }
+
+    let deletedCount = 0;
+    const errors: Array<{ torrentId: number; message: string }> = [];
+    for (const tid of torrentIds) {
+      try {
+        await deleteTorboxTorrent(tid);
+        deletedCount += 1;
+      } catch (err) {
+        errors.push({
+          torrentId: tid,
+          message: err instanceof Error ? err.message : 'Nie udało się usunąć pozycji.',
+        });
+      }
+    }
+
+    await createAuditLog(db, {
+      eventType: 'TORBOX_DUPLICATES_CLEANED',
+      actor: getActor(req),
+      summary: `Usunięto ${deletedCount} duplikatów z chmury TorBox${errors.length > 0 ? ` (błędy: ${errors.length})` : ''}.`,
+      details: { deletedCount, failedCount: errors.length, torrentIds },
+    });
+
+    const refreshedItems = await getTorboxLibrary(true).catch(() => []);
+    const dupAfter = findTorboxDuplicates(refreshedItems);
+
+    res.json({
+      deletedCount,
+      failedCount: errors.length,
+      errors,
+      groups: dupAfter.groups,
+      duplicateCount: dupAfter.duplicateCount,
+      reclaimableBytes: dupAfter.reclaimableBytes,
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.get('/api/torbox/list-lock', requireAdmin, async (_req: AuthRequest, res, next) => {
+  try {
+    const stored = await loadTorboxListLock(db);
+    res.json({
+      lock: computeTorboxListLockStatus(stored),
+      serverTime: new Date().toISOString(),
+    });
+  } catch (err) {
+    next(err);
+  }
+});
+
+app.put('/api/torbox/list-lock', requireAdmin, async (req: AuthRequest, res, next) => {
+  try {
+    const action = typeof req.body?.action === 'string' ? req.body.action : '';
+    const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim().slice(0, 200) : '';
+    const current = await loadTorboxListLock(db);
+    const nowMs = Date.now();
+    let nextState = { isLocked: current.isLocked, expiresAt: current.expiresAt, reason: reason || current.reason };
+
+    if (action === 'lock') {
+      nextState = { isLocked: true, expiresAt: current.expiresAt, reason: reason || 'Blokada ręczna' };
+    } else if (action === 'unlock') {
+      const currentExpMs = current.expiresAt ? Date.parse(current.expiresAt) : NaN;
+      nextState = {
+        isLocked: false,
+        expiresAt: Number.isFinite(currentExpMs) && currentExpMs <= nowMs ? null : current.expiresAt,
+        reason: '',
+      };
+    } else if (action === 'clear_timer') {
+      nextState = { isLocked: false, expiresAt: null, reason: '' };
+    } else if (action === 'add_duration') {
+      const mins = Math.min(365 * 24 * 60, Math.max(1, Math.floor(Number(req.body?.durationMinutes) || 0)));
+      if (!Number.isFinite(mins) || mins <= 0) {
+        res.status(400).json({ error: 'Podaj poprawny czas w minutach.' });
+        return;
+      }
+      const existingExpMs = current.expiresAt ? Date.parse(current.expiresAt) : NaN;
+      const baseMs = Number.isFinite(existingExpMs) && existingExpMs > nowMs ? existingExpMs : nowMs;
+      nextState = {
+        isLocked: false,
+        expiresAt: new Date(baseMs + mins * 60 * 1000).toISOString(),
+        reason: '',
+      };
+    } else if (action === 'set_duration') {
+      const mins = Math.min(365 * 24 * 60, Math.max(1, Math.floor(Number(req.body?.durationMinutes) || 0)));
+      nextState = {
+        isLocked: false,
+        expiresAt: new Date(nowMs + mins * 60 * 1000).toISOString(),
+        reason: '',
+      };
+    } else if (action === 'set_expires_at') {
+      const rawDate = typeof req.body?.expiresAt === 'string' ? req.body.expiresAt : '';
+      const parsedMs = Date.parse(rawDate);
+      if (!Number.isFinite(parsedMs)) {
+        res.status(400).json({ error: 'Podaj poprawną datę i godzinę wygaśnięcia listy.' });
+        return;
+      }
+      nextState = {
+        isLocked: false,
+        expiresAt: new Date(parsedMs).toISOString(),
+        reason: '',
+      };
+    } else {
+      res.status(400).json({ error: 'Nieprawidłowa akcja blokady listy.' });
+      return;
+    }
+
+    const updated = await saveTorboxListLock(db, nextState, getActor(req));
+    await createAuditLog(db, {
+      eventType: 'TORBOX_LIST_LOCK_UPDATED',
+      actor: getActor(req),
+      summary: `Zaktualizowano blokadę listy TorBox M3U (${action}).`,
+      details: { action, isLocked: updated.isLocked, expiresAt: updated.expiresAt },
+    });
+
+    res.json({
+      lock: updated,
       serverTime: new Date().toISOString(),
     });
   } catch (err) {

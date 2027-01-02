@@ -441,6 +441,25 @@ export interface TorboxSearchCandidate {
   episode: number | null;
 }
 
+export interface TorboxDuplicateGroup {
+  key: string;
+  displayTitle: string;
+  keep: TorboxTorrentItem;
+  duplicates: TorboxTorrentItem[];
+}
+
+export interface TorboxListLockStatus {
+  isLocked: boolean;
+  expiresAt: string | null;
+  reason: string;
+  updatedAt: string;
+  updatedBy: string;
+  effectivelyLocked: boolean;
+  lockReason: 'manual' | 'expired' | null;
+  remainingMs: number | null;
+  message: string;
+}
+
 export interface DebridlinkAccountStatus {
   configured: boolean;
   reachable: boolean;

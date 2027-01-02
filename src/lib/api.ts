@@ -24,6 +24,8 @@ import type {
   TmdbBuiltInCatalog,
   TmdbCustomList,
   TorboxAccountStatus,
+  TorboxDuplicateGroup,
+  TorboxListLockStatus,
   TorboxSearchCandidate,
   TorboxTorrentItem,
   VodItem,
@@ -1030,12 +1032,58 @@ export const api = {
       effectiveBaseUrl: string;
     }>('/api/torbox/preview'),
 
-  getTorboxPlaylistSummary: (refresh = false) =>
+  getTorboxPlaylistSummary: (refresh = false, dedupe = true) =>
     request<{
       configured: boolean;
-      counts: { Filmy: number; Seriale: number; Inne: number; total: number };
+      counts: { Filmy: number; Seriale: number; Inne: number; total: number; dedupedCount?: number };
+      duplicateCount?: number;
       serverTime: string;
-    }>(`/api/torbox/playlist-summary${refresh ? '?refresh=true' : ''}`),
+    }>(`/api/torbox/playlist-summary?refresh=${refresh ? 'true' : 'false'}&dedupe=${dedupe ? 'true' : 'false'}`),
+
+  refreshTorboxPosters: () =>
+    request<{
+      configured: boolean;
+      matchedCount: number;
+      eligibleCount: number;
+      serverTime: string;
+    }>('/api/torbox/posters/refresh', { method: 'POST' }),
+
+  getTorboxDuplicates: (refresh = false) =>
+    request<{
+      configured: boolean;
+      groups: TorboxDuplicateGroup[];
+      duplicateCount: number;
+      reclaimableBytes: number;
+      serverTime: string;
+    }>(`/api/torbox/duplicates${refresh ? '?refresh=true' : ''}`),
+
+  cleanupTorboxDuplicates: (torrentIds: number[]) =>
+    request<{
+      deletedCount: number;
+      failedCount: number;
+      errors: Array<{ torrentId: number; message: string }>;
+      groups: TorboxDuplicateGroup[];
+      duplicateCount: number;
+      reclaimableBytes: number;
+      serverTime: string;
+    }>('/api/torbox/duplicates/cleanup', {
+      method: 'POST',
+      body: JSON.stringify({ torrentIds }),
+    }),
+
+  getTorboxListLock: () =>
+    request<{ lock: TorboxListLockStatus; serverTime: string }>('/api/torbox/list-lock'),
+
+  updateTorboxListLock: (payload: {
+    action: 'lock' | 'unlock' | 'set_duration' | 'add_duration' | 'set_expires_at' | 'clear_timer';
+    durationMinutes?: number;
+    expiresAt?: string;
+    reason?: string;
+  }) =>
+    request<{ lock: TorboxListLockStatus; serverTime: string }>('/api/torbox/list-lock', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   // Account Generator PRO
   getGeneratorRecords: () =>
